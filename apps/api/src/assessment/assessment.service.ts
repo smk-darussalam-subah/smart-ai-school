@@ -24,6 +24,7 @@ import { Observable } from 'rxjs';
 import { createHash, randomUUID } from 'crypto';
 import { validateQuestionMedia } from '../question-bank/question-media';
 import { PrismaService } from '../prisma/prisma.service';
+import { allocateAssessmentWeights } from '@smk/types';
 import { assertFreshMutationAuthority } from '../common/helpers/identity-mutation-lock';
 import { programAuthority, requireProgramStaff } from './assessment-program-authority';
 import { resolveOwnTeachingRead } from '../common/helpers/own-teaching-read';
@@ -32,6 +33,7 @@ import {
   AutosaveResponseDto,
   AssessmentRuntimeSignalDto,
   CancelRemedialSessionDto,
+  CorrectionWeightsDto,
   CreateRemedialSessionDto,
   CreateAssessmentSessionDto,
   FinalizeRemedialParticipantDto,
@@ -44,12 +46,14 @@ import {
   SubmitResponseDto,
   UpdateAssessmentSessionDto,
   UpdateRemedialSessionDto,
+  weightConfigSchema,
 } from './dto/assessment.dto';
 import { EVENTS, GradeSubmittedPayload, AssessmentCompletedPayload } from '../events/events.types';
 import { ListSubmissionsQuery } from './dto/submission.dto';
 import {
   AssessmentAnswerMap,
   AssessmentItemScore,
+  ItemScoresSchema,
   StoredQuestionSnapshot,
 } from './assessment-contract';
 import {
@@ -58,6 +62,7 @@ import {
   parseSnapshotQuestions,
   sanitizeQuestionForStudent,
   scoreAnswers,
+  countSavedAnswers,
   shuffleQuestionIds,
   validateAnswersForSnapshot,
   assertSecureStudentQuestions,
@@ -943,6 +948,9 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
                   semester: dto.semester,
                   durationMinutes: dto.durationMinutes ?? null,
                   randomizeOrder: dto.randomizeOrder ?? false,
+                  ...(dto.weightConfig ? { weightConfig: dto.weightConfig.mode === 'auto' ? {
+                    ...dto.weightConfig, locked: Object.fromEntries(Object.entries(dto.weightConfig.locked).sort(([a], [b]) => a.localeCompare(b))),
+                  } : dto.weightConfig } : {}),
                   questions: [...dto.questionSelections]
                     .sort((a, b) => a.order - b.order)
                     .map(({ questionId, points, order }) => [questionId, points, order]),
@@ -985,6 +993,12 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
           dto.questionSelections,
           tx,
         );
+        if (dto.weightConfig) {
+          const weights = allocateAssessmentWeights(snapshot, dto.weightConfig);
+          if (!weights.ok) throw new BadRequestException(weights.message);
+          if (snapshot.some(question => question.points !== weights.points[question.id]))
+            throw new BadRequestException('Bobot soal perlu diselaraskan dengan konfigurasi yang dipilih.');
+        }
         const draft = await tx.assessmentSession.create({
           data: {
             moduleId: dto.moduleId,
@@ -996,6 +1010,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
             status: 'draft',
             purpose: 'regular',
             questions: snapshot as Prisma.InputJsonValue,
+            ...(dto.weightConfig ? { weightConfig: dto.weightConfig } : {}),
             gradeTarget,
             academicYear: mod.academicYear,
             semester: mod.semester,
@@ -1408,7 +1423,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
         data: {
           ...(dto.title !== undefined ? { title: dto.title } : {}),
           teachingAssignmentId: assignment.id,
-          ...(snapshot !== undefined ? { questions: snapshot as Prisma.InputJsonValue } : {}),
+          ...(snapshot !== undefined ? { questions: snapshot as Prisma.InputJsonValue, weightConfig: Prisma.DbNull } : {}),
           ...(gradeTarget !== undefined ? { gradeTarget } : {}),
           // U2 Wave 1: timer + randomization
           ...(dto.durationMinutes !== undefined ? { durationMinutes: dto.durationMinutes } : {}),
@@ -1494,6 +1509,115 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
         where: { id },
         select: SESSION_SELECT,
       });
+    });
+  }
+
+  private async loadCorrectionWeights(
+    id: string,
+    user: AuthUser,
+    db: Prisma.TransactionClient | PrismaService,
+  ) {
+    const teacherId = await this.resolveTeacherId(user.keycloakId, db);
+    const session = await db.assessmentSession.findFirst({
+      where: { id, teacherId },
+      select: {
+        status: true, purpose: true, gradeTarget: true, schoolProgram: true, classId: true,
+        academicYear: true, semester: true, dueAt: true, questions: true, weightConfig: true,
+        correctionWeightRevision: true,
+        teachingAssignment: { select: { subject: true } },
+        module: { select: { subject: true } },
+        examSchedule: { select: examAccessSelect },
+      },
+    });
+    if (!session) throw new NotFoundException('Sesi asesmen tidak ditemukan.');
+    if (session.purpose !== 'regular' || session.schoolProgram || !session.examSchedule || !session.gradeTarget)
+      throw new ConflictException('Editor koreksi tersedia untuk ujian terjadwal dengan target Gradebook.');
+    if (session.status !== 'active')
+      throw new ConflictException('Bobot hanya dapat diubah sebelum sesi diselesaikan.');
+    const { examSchedule } = session;
+    if (!examSchedule.publishedAt || examSchedule.cancelledAt ||
+        new Date() < effectiveExamClose(examSchedule.closesAt, session.dueAt))
+      throw new ConflictException('Bobot dapat diubah setelah waktu ujian ditutup.');
+    const subject = session.teachingAssignment?.subject ?? session.module?.subject;
+    if (!session.classId || !subject) throw new ConflictException('Konteks kelas dan mapel belum lengkap.');
+    await this.assertTeachingScope(teacherId, subject, session.classId, session.academicYear, session.semester, db);
+    const questions = parseSnapshotQuestions(session.questions);
+    const storedConfig = weightConfigSchema.safeParse(session.weightConfig);
+    const config: CorrectionWeightsDto['config'] = storedConfig.success ? storedConfig.data : {
+      mode: 'auto',
+      maximum: Math.round(questions.reduce((sum, { points }) => sum + points, 0) * 100) / 100,
+      locked: Object.fromEntries(questions.map(({ id: questionId, points }) => [questionId, points])),
+    };
+    const version = createHash('sha256')
+      .update(JSON.stringify([id, session.correctionWeightRevision]))
+      .digest('hex');
+    return { session, questions, config, version };
+  }
+
+  async getCorrectionWeights(id: string, user: AuthUser) {
+    const { questions, config, version } = await this.loadCorrectionWeights(id, user, this.prisma);
+    return { questions: questions.map(({ id, type, points }) => ({ id, type, points })), config, version };
+  }
+
+  async updateCorrectionWeights(id: string, dto: CorrectionWeightsDto, user: AuthUser) {
+    return this.prisma.$transaction(async (tx) => {
+      await this.lockAssessmentSession(tx, id);
+      const { session, questions, config, version } = await this.loadCorrectionWeights(id, user, tx);
+      await this.assertWritablePeriodInTransaction(tx, session);
+      if (!this.permissions) throw new ForbiddenException('Izin pembobotan tidak dapat diverifikasi.');
+      await assertFreshMutationAuthority(tx, this.permissions, user.keycloakId, 'lms.own.manage', ['GURU']);
+      if (version !== dto.version) throw new ConflictException('Bobot sudah berubah. Muat ulang bobot sebelum menyimpan.');
+      const [pending, official] = await Promise.all([
+        tx.assessmentResponse.count({ where: { sessionId: id, startedAt: { not: null }, submittedAt: null } }),
+        tx.grade.findFirst({ where: { sourceAssessmentSessionId: id }, select: { id: true } }),
+      ]);
+      if (pending) throw new ConflictException('Server masih menyelesaikan jawaban. Coba kembali.');
+      if (official) throw new ConflictException('Sesi sudah memiliki nilai resmi di Gradebook.');
+
+      const allocation = allocateAssessmentWeights(questions, dto.config);
+      if (!allocation.ok) throw new BadRequestException(allocation.message);
+      const adjusted = questions.map((question) => ({ ...question, points: allocation.points[question.id]! }));
+      const responses = await tx.assessmentResponse.findMany({
+        where: { sessionId: id, submittedAt: { not: null },
+          OR: [{ lateSubmissionStatus: null }, { lateSubmissionStatus: 'accepted' }] },
+        select: { id: true, answers: true, itemScores: true },
+      });
+      if (!responses.length) throw new ConflictException('Belum ada jawaban terkirim untuk dikoreksi.');
+      const updates = responses.map(({ id, answers, itemScores }) => {
+        const previous = ItemScoresSchema.safeParse(itemScores ?? []);
+        if (!previous.success || previous.data.some((item) => item.status === 'manual_scored' && item.scorePct === null))
+          throw new ConflictException('Rincian nilai tersimpan tidak dapat dihitung ulang.');
+        const scored = scoreAnswers((answers ?? {}) as AssessmentAnswerMap, adjusted, previous.data);
+        return { id, score: scored.score, item_scores: scored.itemScores };
+      });
+
+      // One write for the roster, inside the same session lock as grading and finalization.
+      const updated = await tx.$executeRaw(Prisma.sql`
+        UPDATE academic.assessment_responses AS response
+        SET score = result.score, item_scores = result.item_scores, updated_at = CURRENT_TIMESTAMP
+        FROM jsonb_to_recordset(${JSON.stringify(updates)}::jsonb) AS result(id uuid, score integer, item_scores jsonb)
+        WHERE response.id = result.id AND response.session_id = ${id}::uuid
+      `);
+      if (updated !== updates.length) throw new ConflictException('Daftar jawaban berubah. Muat ulang hasil sesi.');
+      await tx.assessmentSession.update({
+        where: { id },
+        data: { questions: adjusted as Prisma.InputJsonValue, weightConfig: dto.config,
+          correctionWeightRevision: { increment: 1 } },
+      });
+      await tx.auditLog.create({
+        data: {
+          actorId: user.keycloakId, actorRoles: user.roles, action: 'assessment.correction.weights.update',
+          resourceType: 'AssessmentSession', resourceId: id, method: 'PATCH',
+          path: '/assessment/sessions/:id/correction-weights', statusCode: 200, outcome: 'success',
+          metadata: {
+            reason: dto.reason, recalculatedCount: updates.length,
+            beforeRevision: session.correctionWeightRevision, afterRevision: session.correctionWeightRevision + 1,
+            before: { config, points: Object.fromEntries(questions.map(({ id, points }) => [id, points])) },
+            after: { config: dto.config, points: allocation.points },
+          },
+        },
+      });
+      return { recalculatedCount: updates.length };
     });
   }
 
@@ -2298,6 +2422,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
         where: { id: existing.id, submittedAt: null, clientRevision: { lt: dto.revision } },
         data: {
           answers: dto.answers as Prisma.InputJsonValue,
+          answeredCount: countSavedAnswers(dto.answers),
           clientRevision: dto.revision,
           lastMutationId: dto.mutationId,
           lastSavedAt: new Date(),
@@ -2600,6 +2725,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
             lastHeartbeatAt: now,
             lateSubmissionStatus: 'pending',
             lateAnswers: dto.answers as Prisma.InputJsonValue,
+            answeredCount: countSavedAnswers(dto.answers),
             lateRevision: dto.revision,
             lateMutationId: dto.mutationId,
             lateSubmittedAt: now,
@@ -2662,6 +2788,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
         },
         data: {
           answers: dto.answers as Prisma.InputJsonValue,
+          answeredCount: countSavedAnswers(dto.answers),
           submittedAt: now,
           timeSpentSec,
           score: session.program?.kind.category === 'profile' ? null : scored.score,
@@ -2748,7 +2875,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
       await this.lockAssessmentSession(tx, sessionId);
       const currentSession = await tx.assessmentSession.findUnique({
         where: { id: sessionId },
-        select: { status: true },
+        select: { status: true, questions: true },
       });
       if (!currentSession) throw new NotFoundException('Sesi asesmen tidak ditemukan');
       await this.assertWritablePeriodInTransaction(tx, {
@@ -2786,7 +2913,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
       let score: number | null = null;
       let itemScores: AssessmentItemScore[] | null = null;
       if (dto.decision === 'accept') {
-        const questions = parseSnapshotQuestions(session.questions);
+        const questions = parseSnapshotQuestions(currentSession.questions);
         const answers = response.lateAnswers as unknown as AssessmentAnswerMap;
         validateAnswersForSnapshot(answers, questions, true);
         const scored = scoreAnswers(answers, questions, []);
@@ -2800,6 +2927,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
           dto.decision === 'accept'
             ? {
                 answers: response.lateAnswers as Prisma.InputJsonValue,
+                answeredCount: countSavedAnswers(response.lateAnswers as unknown as AssessmentAnswerMap),
                 score,
                 itemScores: itemScores as unknown as Prisma.InputJsonValue,
                 lateSubmissionStatus: 'accepted',
@@ -3079,8 +3207,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
       if (classId) await this.assertTeachingScope(teacherId, subject, classId, session.academicYear, session.semester);
     }
 
-    const questions = parseSnapshotQuestions(session.questions);
-    const question = questions.find((item) => item.id === dto.questionId);
+    const question = parseSnapshotQuestions(session.questions).find((item) => item.id === dto.questionId);
     if (!question || question.type !== 'essay')
       throw new NotFoundException('Soal esai tidak ditemukan dalam snapshot sesi');
     const rubric = question.rubric;
@@ -3111,9 +3238,12 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
       await this.lockAssessmentSession(tx, sessionId);
       const currentSession = await tx.assessmentSession.findUnique({
         where: { id: sessionId },
-        select: { status: true },
+        select: { status: true, questions: true },
       });
       if (!currentSession) throw new NotFoundException('Sesi asesmen tidak ditemukan');
+      const questions = parseSnapshotQuestions(currentSession.questions);
+      const currentQuestion = questions.find((item) => item.id === dto.questionId);
+      if (currentQuestion?.type !== 'essay') throw new ConflictException('Soal esai sudah berubah. Buka kembali koreksi.');
       await this.assertWritablePeriodInTransaction(tx, {
         academicYear: session.academicYear,
         semester: session.semester,
@@ -3176,8 +3306,8 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
         questionId: question.id,
         type: 'essay',
         status: 'manual_scored',
-        points: Math.round((totalScore / 100) * question.points * 100) / 100,
-        maxPoints: question.points,
+        points: Math.round(totalScore * currentQuestion.points) / 100,
+        maxPoints: currentQuestion.points,
         scorePct: totalScore,
         rubricScores: Object.fromEntries(
           Object.entries(criteriaResults).map(([id, value]) => [id, value.score]),

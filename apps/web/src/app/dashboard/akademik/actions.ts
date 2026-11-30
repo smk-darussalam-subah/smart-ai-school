@@ -1,6 +1,6 @@
 'use server';
 
-import type { AssessmentQuestion } from '@smk/types';
+import type { AssessmentQuestion, AssessmentWeightConfig } from '@smk/types';
 import { z } from 'zod';
 import { getActionSession as getServerSession } from '@/lib/action-session';
 import { authOptions } from '@/lib/auth';
@@ -580,6 +580,7 @@ export interface CreateAssessmentSessionData {
   title: string;
   type: 'diagnostik' | 'formatif' | 'sumatif';
   questionSelections: QuestionSelectionData[];
+  weightConfig?: AssessmentWeightConfig;
   gradeTarget?: 'uh' | 'uts' | 'uas' | null;
   classId?: string | null;
   academicYear: string;
@@ -938,6 +939,9 @@ export interface AssessmentSessionData {
     gradeTarget: string | null;
   };
   dueAt?: string | null;
+  createdAt?: string;
+  examSchedule?: { opensAt?: string; publishedAt: string | null; cancelledAt: string | null } | null;
+  program?: { id: string } | null;
   instructions?: string | null;
   remedialParticipants?: RemedialParticipantData[];
   durationMinutes: number | null;

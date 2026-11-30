@@ -1989,7 +1989,7 @@ describe('AssessmentService grading and analysis', () => {
             gradeTarget: 'uh',
             module: { subject: 'Pemrograman Web', teacherId: 'teacher-1' },
           })
-          .mockResolvedValueOnce({ status: 'completed' }),
+          .mockResolvedValueOnce({ status: 'completed', questions: [{ ...mcQuestion, points: 40 }] }),
       },
       assessmentResponse: {
         findUnique: jest.fn().mockResolvedValue({

@@ -1,3 +1,4 @@
+import { regularKbmInterruption } from './regular-kbm-calendar';
 import { Prisma } from '@prisma/client';
 import { ConflictException } from '@nestjs/common';
 import { BellScheduleService } from '../../bell-schedule/bell-schedule.service';
@@ -166,7 +167,7 @@ export async function sessionAlertSuppression(
     await tx.academicCalendar.findFirst({
       where: {
         academicYearId: session.academicYearId,
-        type: { in: ['holiday', 'break'] },
+        ...regularKbmInterruption,
         startDate: { lte: session.serviceDate },
         endDate: { gte: session.serviceDate },
       },

@@ -39,6 +39,8 @@ import { SharedAssessmentBudget } from '../common/guards/api-throttler.guard';
 import {
   AssessmentRuntimeSignalSchema,
   AutosaveResponseSchema,
+  CorrectionWeightsSchema,
+  type CorrectionWeightsDto,
   CreateAssessmentSessionSchema,
   GradeEssaySchema,
   ListAssessmentSessionSchema,
@@ -195,6 +197,24 @@ export class AssessmentController {
     void reply.header('Cache-Control', 'private, no-store');
     void reply.header('X-Content-Type-Options', 'nosniff');
     return new StreamableFile(photo.bytes);
+  }
+
+  @Roles('GURU')
+  @RequirePermission('lms.own.manage')
+  @Get(':id/correction-weights')
+  getCorrectionWeights(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser) {
+    return this.service.getCorrectionWeights(id, user);
+  }
+
+  @Roles('GURU')
+  @RequirePermission('lms.own.manage')
+  @Patch(':id/correction-weights')
+  updateCorrectionWeights(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body(ZodPipe(CorrectionWeightsSchema)) dto: CorrectionWeightsDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.service.updateCorrectionWeights(id, dto, user);
   }
 
   // U2 Wave 2: GURU menilai essay dengan rubrik (per-criteria weighted scoring)

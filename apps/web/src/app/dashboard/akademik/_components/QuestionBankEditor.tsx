@@ -97,7 +97,7 @@ interface Props {
   onClose: () => void;
   selectable?: boolean;
   selectedPoints?: Record<string, number>;
-  onSelectedPointsChange?: (next: Record<string, number>, questions?: QuestionRecord[]) => void;
+  onSelectedPointsChange?: (next: Record<string, number>, questions?: QuestionRecord[], manuallyChangedId?: string) => void;
   onQuestionsLoaded?: (questions: QuestionRecord[]) => void;
   moduleId?: string;
   rppId?: string;
@@ -861,7 +861,7 @@ function QuestionBankWorkspace({
 
   const updatePoints = (questionId: string, value: string) => {
     const points = Math.max(1, Math.min(100, Number(value) || 1));
-    onSelectedPointsChange?.({ ...selectedPoints, [questionId]: points });
+    onSelectedPointsChange?.({ ...selectedPoints, [questionId]: points }, undefined, questionId);
   };
 
   const handleDelete = () => {

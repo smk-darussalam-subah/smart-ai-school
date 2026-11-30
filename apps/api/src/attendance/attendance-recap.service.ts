@@ -1,3 +1,4 @@
+import { regularKbmInterruption } from '../common/helpers/regular-kbm-calendar';
 import { ConflictException, ForbiddenException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import type { AuthUser } from '@smk/auth';
@@ -219,7 +220,7 @@ export class AttendanceRecapService {
           tx.academicCalendar.findMany({
             where: {
               academicYearId: period.academicYear.id,
-              type: { in: ['holiday', 'break'] },
+              ...regularKbmInterruption,
               startDate: { lte: new Date(to) },
               endDate: { gte: new Date(from) },
             },

@@ -319,30 +319,33 @@ export function AttendanceEngine({
         gateway,
       }}
     >
-      {children}
       {enabled &&
         autoPrompt &&
         context?.eligible &&
         !context.receipt &&
         step === 'IDLE' &&
         !coolingDown() && (
-          <div className="fixed bottom-5 right-5 z-40 max-w-sm rounded-2xl border border-blue-100 bg-white p-4 shadow-xl">
-            <p className="text-sm font-semibold text-slate-900">
-              Anda belum presensi masuk hari ini
-            </p>
-            <p className="mt-1 text-xs leading-relaxed text-slate-500">
-              Sudah tiba di sekolah? Periksa lokasi untuk mencatat kehadiran.
-            </p>
-            <div className="mt-3 flex gap-2">
-              <Button size="sm" onClick={() => void openPrompt()}>
+          <aside aria-label="Pengingat presensi"
+            className="mx-3 my-2 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-blue-100 bg-white p-4 dark:border-slate-700 dark:bg-slate-900 sm:mx-4">
+            <div>
+              <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Anda belum presensi masuk hari ini
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                Sudah tiba di sekolah? Periksa lokasi untuk mencatat kehadiran.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" className="min-h-11" onClick={() => void openPrompt()}>
                 Periksa lokasi
               </Button>
-              <Button size="sm" variant="ghost" onClick={snooze}>
+              <Button size="sm" variant="ghost" className="min-h-11" onClick={snooze}>
                 Nanti
               </Button>
             </div>
-          </div>
+          </aside>
         )}
+      {children}
       <Dialog
         open={step !== 'IDLE'}
         onOpenChange={(value: boolean) => {
