@@ -5,6 +5,9 @@ import Link from 'next/link';
 import { useEffect, useMemo, useRef, useState, useTransition } from 'react';
 import { useDialogReturnFocus } from '@/lib/use-dialog-return-focus';
 import QuestionContent from '@/components/learning/QuestionContent';
+import { allocateAssessmentWeights, type AssessmentWeightConfig } from '@smk/types';
+import AssessmentWeightPanel, { assessmentWeightField, formatAssessmentPoints } from './AssessmentWeightPanel';
+import AssessmentCorrectionWeights from './AssessmentCorrectionWeights';
 import { learningRecordStatus } from '@/lib/learning-recap';
 import {
   Activity,
@@ -124,6 +127,11 @@ export default function PenilaianSesiModal({
     questions: ReadonlyMap<string, QuestionRecord>;
   }>({ points: {}, questions: new Map() });
   const { points: selectedPoints, questions: selectedQuestions } = selection;
+  const [weightMode, setWeightMode] = useState<AssessmentWeightConfig['mode']>('auto');
+  const [maximum, setMaximum] = useState(100);
+  const [lockedPoints, setLockedPoints] = useState<Record<string, number>>({});
+  const [objectivePercent, setObjectivePercent] = useState(50);
+  const [essayPercent, setEssayPercent] = useState(50);
   const [bankOpen, setBankOpen] = useState(false);
   const [pickedModuleId, setPickedModuleId] = useState<string>();
   const pickedModule = moduleOptions.find((option) => option.id === pickedModuleId);
@@ -192,14 +200,25 @@ export default function PenilaianSesiModal({
     });
   };
 
+  const weightQuestions = useMemo(() => Object.keys(selectedPoints).map(id =>
+    ({ id, type: selectedQuestions.get(id)?.type ?? 'unknown' })), [selectedPoints, selectedQuestions]);
+  const hasEssay = weightQuestions.some(question => question.type === 'essay');
+  const hasObjective = weightQuestions.some(question => question.type !== 'essay');
+  const weightConfig = useMemo<AssessmentWeightConfig>(() => weightMode === 'auto'
+    ? { mode: 'auto', maximum, locked: lockedPoints }
+    : { mode: 'groups', maximum, objectivePercent: hasObjective ? (hasEssay ? objectivePercent : 100) : 0,
+        essayPercent: hasEssay ? (hasObjective ? essayPercent : 100) : 0 },
+    [weightMode, maximum, lockedPoints, hasObjective, hasEssay, objectivePercent, essayPercent]);
+  const allocation = useMemo(() => allocateAssessmentWeights(weightQuestions, weightConfig), [weightQuestions, weightConfig]);
+  const effectivePoints = allocation.ok ? allocation.points : selectedPoints;
   const selectedList = useMemo(
     () =>
-      Object.entries(selectedPoints).map(([questionId, points], order) => ({
+      Object.entries(effectivePoints).map(([questionId, points], order) => ({
         questionId,
         points,
         order,
       })),
-    [selectedPoints],
+    [effectivePoints],
   );
   const draftDirty =
     !workingSessionId &&
@@ -275,7 +294,12 @@ export default function PenilaianSesiModal({
     });
   };
 
-  const changeSelection = (points: Record<string, number>, details: QuestionRecord[] = []) => {
+  const changeSelection = (points: Record<string, number>, details: QuestionRecord[] = [], manuallyChangedId?: string) => {
+    setLockedPoints(previous => {
+      const next = Object.fromEntries(Object.entries(previous).filter(([id]) => Object.hasOwn(points, id)));
+      if (manuallyChangedId && weightMode === 'auto') next[manuallyChangedId] = points[manuallyChangedId]!;
+      return next;
+    });
     setSelection((previous) => {
       const questions = new Map(previous.questions);
       for (const detail of details) questions.set(detail.id, detail);
@@ -369,6 +393,10 @@ export default function PenilaianSesiModal({
       toast.error('Pilih minimal satu soal dari Bank Soal.');
       return;
     }
+    if (!allocation.ok && !draftAttempt.current) {
+      toast.error(allocation.message);
+      return;
+    }
     if (missingPreviewCount > 0) {
       toast.error('Rincian beberapa soal belum lengkap. Buka Bank Soal untuk memuatnya kembali.');
       return;
@@ -383,6 +411,7 @@ export default function PenilaianSesiModal({
         type: config.type,
         gradeTarget: config.gradeTarget,
         questionSelections: selectedList,
+        weightConfig,
         academicYear,
         semester,
         ...(durationMinutes ? { durationMinutes: Number(durationMinutes) } : {}),
@@ -674,7 +703,8 @@ export default function PenilaianSesiModal({
                       <Database className="h-4 w-4 text-emerald-600" />
                       Pilih dari Bank Soal ({selectedList.length})
                     </button>
-                    <div className="rounded-lg border border-[#dfe9e4]">
+                    <div className="grid gap-3 xl:grid-cols-[minmax(0,3fr)_minmax(235px,2fr)]">
+                    <div className="min-w-0 rounded-lg border border-[#dfe9e4]">
                       <div className="border-b border-[#dfe9e4] bg-[#f9fbfa] px-3 py-2 text-[11px] font-bold uppercase tracking-wide text-[#6b8079]">
                         Soal terpilih
                       </div>
@@ -703,10 +733,29 @@ export default function PenilaianSesiModal({
                                   </p>
                                 )}
                               </div>
+                              {weightMode === 'auto' && <label className="grid w-24 shrink-0 gap-1 text-xs font-semibold">
+                                Bobot soal {index + 1}
+                                <input type="number" min={0.01} max={100} step={0.01} placeholder="Otomatis"
+                                  className={assessmentWeightField + ' w-full'}
+                                  value={lockedPoints[selection.questionId] ?? ''}
+                                  onChange={event => {
+                                    const value = event.currentTarget.value;
+                                    setLockedPoints(previous => {
+                                      const next = { ...previous };
+                                      if (value === '') delete next[selection.questionId];
+                                      else next[selection.questionId] = Number(value);
+                                      return next;
+                                    });
+                                  }} />
+                              </label>}
                             </div>
                           );
                         })
                       )}
+                    </div>
+                    <AssessmentWeightPanel config={weightConfig} setMode={setWeightMode} setMaximum={setMaximum}
+                      mixed={hasEssay && hasObjective} allocation={allocation}
+                      setGroupPercent={(group, value) => group === 'essay' ? setEssayPercent(value) : setObjectivePercent(value)} />
                     </div>
                     <div className="flex justify-between gap-2">
                       <button
@@ -719,7 +768,7 @@ export default function PenilaianSesiModal({
                       <button
                         type="button"
                         onClick={() => setStudioStep('review')}
-                        disabled={selectedList.length === 0}
+                        disabled={!allocation.ok}
                         className="rounded-lg bg-emerald-600 px-4 py-2 text-[12px] font-bold text-white disabled:opacity-50"
                       >
                         Lanjut Review
@@ -732,7 +781,7 @@ export default function PenilaianSesiModal({
                   <section className="space-y-3 rounded-lg border border-[#dfe9e4] p-3">
                     <div className="rounded-lg bg-[#f9fbfa] px-3 py-2 text-[12px] font-bold text-[#0f2e25]">
                       {assessmentConfigFromTab(tab).label} - {selectedList.length} soal -{' '}
-                      {selectedList.reduce((sum, item) => sum + item.points, 0)} poin -{' '}
+                      {allocation.ok ? formatAssessmentPoints.format(allocation.total) : '—'} poin -{' '}
                       {durationMinutes ? `${durationMinutes} menit` : 'tanpa timer'}
                     </div>
                     {missingPreviewCount > 0 && (
@@ -765,6 +814,7 @@ export default function PenilaianSesiModal({
                         disabled={
                           saving ||
                           selectedList.length === 0 ||
+                          (!allocation.ok && !draftUncertain) ||
                           !moduleId ||
                           missingPreviewCount > 0
                         }
@@ -1068,6 +1118,18 @@ export default function PenilaianSesiModal({
         )}
         {mode === 'analysis' && (
           <div className="mt-4 space-y-3">
+            {workingSessionId && sessionData?.status === 'active' && sessionData.gradeTarget &&
+              sessionData.examSchedule?.publishedAt && !sessionData.examSchedule.cancelledAt && !sessionData.program && (
+                <AssessmentCorrectionWeights
+                  key={workingSessionId}
+                  sessionId={workingSessionId}
+                  sessionTitle={sessionData.title}
+                  onSaved={() => {
+                    loadResults();
+                    setAnalysisVersion((version) => version + 1);
+                  }}
+                />
+              )}
             {pendingEssayCorrections.length > 0 && !resultsError && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2">
                 <div className="text-[12px] font-bold text-amber-800">
@@ -1103,7 +1165,7 @@ export default function PenilaianSesiModal({
           academicYear={academicYear}
           semester={semester}
           selectable
-          selectedPoints={selectedPoints}
+          selectedPoints={effectivePoints}
           onSelectedPointsChange={changeSelection}
           onQuestionsLoaded={updateSelectedQuestions}
           onClose={() => setBankOpen(false)}

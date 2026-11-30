@@ -11,13 +11,15 @@ export class AssessmentRequestError extends Error {
   }
 }
 
-export async function assessmentRequest<T>(path: string, method = 'GET', payload?: unknown): Promise<T> {
-  const response = await fetch('/api/backend/' + path, { method, cache: 'no-store',
+export async function assessmentRequest<T>(path: string, method = 'GET', payload?: unknown, signal?: AbortSignal): Promise<T> {
+  const response = await fetch('/api/backend/' + path, { method, cache: 'no-store', signal,
     ...(payload === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }) });
   if (response.redirected) throw new AssessmentRequestError(401, 'Masuk kembali untuk melanjutkan.');
   const body = await response.json().catch(() => null);
   if (!response.ok) {
-    throw new AssessmentRequestError(response.status, typeof body?.message === 'string' ? body.message : 'Permintaan belum berhasil.');
+    const message = body?.message;
+    throw new AssessmentRequestError(response.status, typeof message === 'string' ? message :
+      Array.isArray(message) ? message.filter((item: unknown) => typeof item === 'string').join('. ') : 'Permintaan belum berhasil.');
   }
   return body as T;
 }
