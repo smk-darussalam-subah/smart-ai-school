@@ -2,6 +2,7 @@
 
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { learningDate, learningRecordStatus, learningTime } from '@/lib/learning-recap';
 import {
   LayoutDashboard,
   CalendarClock,
@@ -297,7 +298,7 @@ export default function AkademikWorkspace({
   );
   const inputAssignmentId =
     matchingInputAssignments.length === 1 ? matchingInputAssignments[0]!.id : undefined;
-  const savedAssessmentCards = useMemo<TodayClass[]>(
+  const savedAssessmentCards = useMemo(
     () =>
       buildAssessmentSessionCards({
         assessmentSessions: sessionRegistry,
@@ -1036,22 +1037,32 @@ export default function AkademikWorkspace({
                   correctionAssessmentCards.map((item) => (
                     <article
                       key={`${item.assessmentSessionId}-correction`}
+                      aria-labelledby={`correction-title-${item.assessmentSessionId}`}
                       className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#e6efea] px-3 py-2"
                     >
-                      <div>
-                        <div className="text-[12.5px] font-bold text-[#0f2e25]">
-                          {item.subject} - {item.className}
-                        </div>
-                        <div className="text-[11px] font-semibold text-[#6b8079]">
-                          Buka analisis untuk koreksi esai pending.
-                        </div>
+                      <div className="min-w-0 space-y-1">
+                        <h3 id={`correction-title-${item.assessmentSessionId}`}
+                          className="break-words text-sm font-bold text-[var(--staff-text,#0f2e25)]">
+                          {item.assessmentTitle}
+                        </h3>
+                        <p id={`correction-meta-${item.assessmentSessionId}`}
+                          className="text-xs font-semibold text-[var(--staff-muted,#475569)]">
+                          {item.subject} - {item.className} · {learningRecordStatus(item.assessmentStatus)}
+                          {item.assessmentTime && (
+                            <> · <time dateTime={item.assessmentTime}>
+                              {learningDate(item.assessmentTime)}, {learningTime(item.assessmentTime)} WIB
+                            </time></>
+                          )}
+                        </p>
                       </div>
                       <button
                         type="button"
+                        aria-label={`Buka Koreksi ${item.assessmentTitle}`}
+                        aria-describedby={`correction-meta-${item.assessmentSessionId}`}
                         onClick={() =>
                           setPenilaian({ session: item, mode: 'analysis', tab: 'form' })
                         }
-                        className="rounded-lg bg-amber-500 px-3 py-2 text-[11.5px] font-bold text-white"
+                        className="min-h-11 rounded-lg bg-amber-700 px-3 py-2 text-xs font-bold text-white hover:bg-amber-800"
                       >
                         Buka Koreksi
                       </button>

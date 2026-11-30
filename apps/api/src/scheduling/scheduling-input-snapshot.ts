@@ -111,7 +111,8 @@ export async function captureSchedulingInput(tx: Prisma.TransactionClient, scope
       'holidays',COALESCE((SELECT jsonb_agg(jsonb_build_object(
         'startDate',h.start_date,'endDate',h.end_date
       ) ORDER BY h.start_date,h.end_date,h.id) FROM school.academic_calendar h
-        WHERE h.academic_year_id=${scope.academicYearId}::uuid AND h.type IN ('holiday','break')
+        WHERE h.academic_year_id=${scope.academicYearId}::uuid
+          AND (h.type IN ('holiday','break') OR (h.type = 'exam' AND h.kbm_suspended))
           AND h.start_date <= ${until}::date AND h.end_date >= ${from}::date), '[]'::jsonb)
     ) AS snapshot
   `);

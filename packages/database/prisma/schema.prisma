@@ -1159,6 +1159,8 @@ model AssessmentSession {
   status       AssessmentSessionStatus @default(draft)
   purpose      AssessmentSessionPurpose @default(regular)
   questions    Json                  @db.JsonB
+  weightConfig Json?                 @map("weight_config") @db.JsonB
+  correctionWeightRevision Int      @default(0) @map("correction_weight_revision")
   gradeTarget  GradeType?            @map("grade_target")
   durationMinutes Int?               @map("duration_minutes") // U2: timer durasi pengerjaan (menit)
   randomizeOrder Boolean   @default(false) @map("randomize_order") // U2: randomisasi urutan soal
@@ -1197,6 +1199,7 @@ model AssessmentSession {
 }
 
 model AssessmentResponse {
+  answeredCount Int? @map("answered_count")
   answerPhotos AssessmentAnswerPhoto[]
   id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   sessionId   String    @map("session_id") @db.Uuid
@@ -1883,6 +1886,7 @@ model AcademicCalendar {
   startDate      DateTime     @map("start_date") @db.Date
   endDate        DateTime     @map("end_date") @db.Date
   type           CalendarType                          // holiday, exam, event, break
+  kbmSuspended   Boolean      @default(false) @map("kbm_suspended")
   description    String?      @db.Text
   startAt        DateTime?    @map("start_at") @db.Timestamptz(3)
   endAt          DateTime?    @map("end_at") @db.Timestamptz(3)
@@ -2287,6 +2291,7 @@ model ExamPackage {
   subject     String @db.VarChar(100)
   version     Int
   questions   Json @db.JsonB
+  weightConfig Json? @map("weight_config") @db.JsonB
   createdAt   DateTime @default(now()) @map("created_at")
   teacher     Teacher @relation(fields: [teacherId], references: [id], onDelete: Restrict)
   schedules   ExamSchedule[]
@@ -2306,6 +2311,7 @@ model ExamAgenda {
   semester     Int
   opensAt      DateTime  @map("opens_at") @db.Timestamptz(3)
   closesAt     DateTime  @map("closes_at") @db.Timestamptz(3)
+  revision     Int       @default(0)
   schedules    ExamSchedule[]
   slots        ExamRoomSlot[]
   proctors     ExamCohortProctor[]
@@ -2508,6 +2514,11 @@ model ExamParticipant {
   extraMinutes  Int @default(0) @map("extra_minutes")
   deviceHash    String? @map("device_hash") @db.Char(64)
   deviceVersion Int @default(1) @map("device_version")
+  attendanceStatus AttendanceStatus? @map("attendance_status")
+  attendanceRevision Int @default(0) @map("attendance_revision")
+  attendanceRecordedAt DateTime? @map("attendance_recorded_at") @db.Timestamptz(3)
+  deviceRecovery Json? @map("device_recovery") @db.JsonB
+  incidents ExamIncident[]
   makeupSourceGradeId String? @map("makeup_source_grade_id") @db.Uuid
   makeupGradeSnapshot Json? @map("makeup_grade_snapshot")
   schedule      ExamSchedule @relation(fields: [sessionId], references: [sessionId], onDelete: Restrict)
@@ -2538,6 +2549,7 @@ model ExamProctor {
 model ExamIncident {
   id          String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   sessionId   String @map("session_id") @db.Uuid
+  studentId   String? @map("student_id") @db.Uuid
   kind        String @db.VarChar(24)
   reason      String @db.VarChar(500)
   createdBy   String @map("created_by")
@@ -2547,8 +2559,10 @@ model ExamIncident {
   resolvedBy  String? @map("resolved_by")
   resolvedAt  DateTime? @map("resolved_at") @db.Timestamptz(3)
   schedule    ExamSchedule @relation(fields: [sessionId], references: [sessionId], onDelete: Restrict)
+  participant ExamParticipant? @relation(fields: [sessionId, studentId], references: [sessionId, studentId], onDelete: Restrict)
 
   @@index([sessionId, createdAt])
+  @@index([sessionId, studentId, createdAt])
   @@map("exam_incidents")
   @@schema("academic")
 }

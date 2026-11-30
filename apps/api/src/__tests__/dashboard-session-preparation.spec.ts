@@ -75,7 +75,7 @@ function setup() {
         },
       ]),
     },
-    academicCalendar: { findFirst: jest.fn().mockResolvedValue(null) },
+    academicCalendar: { findFirst: jest.fn().mockResolvedValue(null), findMany: jest.fn().mockResolvedValue([]) },
     schedule: { findMany: jest.fn().mockResolvedValue(schedules) },
     classSession: {
       findMany: jest.fn().mockResolvedValue([]),
@@ -227,7 +227,9 @@ describe('manual session preparation', () => {
       ...['mine', 'other'].map((keycloakId, index) => ({
         id: index ? 'foreign' : 'owned',
         semesterId: 'semester',
+        academicYearId: 'year',
         serviceDate: new Date(date),
+        status: 'SCHEDULED',
         assignedTeacher: {
           deletedAt: null,
           user: {
@@ -246,18 +248,31 @@ describe('manual session preparation', () => {
       {
         id: 'owned',
         semesterId: 'semester',
+        academicYearId: 'year',
         serviceDate: new Date(date),
+        status: 'SCHEDULED',
         canOperate: true,
         operationBlockedReason: null,
       },
       {
         id: 'foreign',
         semesterId: 'semester',
+        academicYearId: 'year',
         serviceDate: new Date(date),
+        status: 'SCHEDULED',
         canOperate: false,
         operationBlockedReason: null,
       },
     ]);
+    for (const [startDate, endDate] of [[new Date(date), new Date(Date.parse(date) + 86_400_000)],
+      [new Date(Date.parse(date) - 86_400_000), new Date(date)]]) {
+      tx.academicCalendar.findMany.mockResolvedValue([{ academicYearId: 'year', startDate, endDate }]);
+      expect((await service.list(query, user)).data[0]).toMatchObject({
+        canOperate: false, operationBlockedReason: 'KBM reguler dijeda pada tanggal ini.',
+      });
+    }
+    tx.academicCalendar.findMany.mockResolvedValue([]);
+    expect((await service.list(query, user)).data[0]?.canOperate).toBe(true);
     tx.user.findFirst.mockResolvedValue({ role: 'SUPER_ADMIN' });
     permissions.getActivePositionCodes.mockResolvedValue(new Set());
     expect(

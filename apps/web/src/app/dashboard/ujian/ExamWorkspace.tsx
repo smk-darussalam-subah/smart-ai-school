@@ -9,15 +9,20 @@ import { ExamOperationsPanel, RoomPlacementFields, type ExamAgendaPlacement, typ
 
 import { ExamScheduleList, defaultExamFilters, type Exam, type ExamView, type ExamFilters, type ExamPageResult } from './ExamScheduleList';
 import { ExamScheduleDetails } from './ExamScheduleDetails';
+import { ExamSchoolPeriodPanel } from './ExamSchoolPeriodPanel';
+import { ExamParticipantDetails, ExamParticipantStatus, examAttendanceLabel, type ExamAttendance, type ExamParticipantTarget } from './ExamParticipantDetails';
 
-type Person = { studentId: string; extraMinutes: number; student: { user: { fullName: string } };
+type Person = { studentId: string; extraMinutes: number; student: { user: { fullName: string }; class?: { name: string } | null };
+  _count?: { incidents: number };
+  attendanceStatus?: ExamAttendance | null; roomSlot?: { room: string } | null;
   response: { startedAt: string | null; submittedAt: string | null; lastSavedAt: string | null; lastHeartbeatAt: string | null;
-    lateSubmissionStatus: string | null; _count: { integrityEvents: number } } | null;
+    lateSubmissionStatus: string | null; answeredCount?: number | null; _count: { integrityEvents: number } } | null;
 };
 type MakeupCandidate = { studentId: string; fullName: string; mode: 'absence' | 'improvement' };
 type Incident = { id: string; kind: string; reason: string; decision: string | null; resolvedAt: string | null };
-type Monitor = Exam & { participants: Person[]; incidents: Incident[]; asOf: string; canReport: boolean; canDecide?: boolean };
+type Monitor = Exam & { participants: Person[]; incidents: Incident[]; asOf: string; canReport: boolean; canDecide?: boolean; questionCount?: number };
 type MonitorLabel = 'Belum mulai' | 'Mengerjakan' | 'Koneksi tidak terpantau' | 'Perlu keputusan' | 'Terkirim' | 'Ditolak';
+const monitorPageSize = 30;
 const monitorLabels: MonitorLabel[] = ['Belum mulai', 'Mengerjakan', 'Koneksi tidak terpantau', 'Perlu keputusan', 'Terkirim', 'Ditolak'];
 function participantLabel(person: Person, asOf: number): MonitorLabel {
   const response = person.response;
@@ -43,6 +48,15 @@ const panel = `min-w-0 space-y-4 rounded-2xl border p-4 sm:p-5 ${surface}`;
 const control = `min-h-11 rounded-lg border px-3 py-2 text-sm ${surface}`;
 const primary = 'min-h-11 rounded-lg bg-emerald-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50';
 const time = new Intl.DateTimeFormat('id-ID', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Jakarta' });
+function lastSave(person: Person, total?: number) {
+  const response = person.response;
+  if (!response?.lastSavedAt) return 'Belum ada simpan';
+  const moment = time.format(new Date(response.lastSavedAt)) + ' WIB';
+  if (response.lateSubmissionStatus === 'pending' || response.lateSubmissionStatus === 'rejected')
+    return moment + ' · Kiriman perlu ditinjau';
+  return response.answeredCount == null ? moment + ' · Jumlah belum tercatat'
+    : moment + ' · ' + response.answeredCount + (total ? '/' + total : '') + ' jawaban';
+}
 class ExamRequestError extends Error {
   constructor(message: string, readonly status: number) {
     super(message);
@@ -67,8 +81,8 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json();
 }
 
-export function ExamWorkspace({ student, canAuthor, canPlan, day }: {
-  student: boolean; canAuthor: boolean; canPlan: boolean; day: string;
+export function ExamWorkspace({ student, canAuthor, canPlan, canReadSchoolPeriod, day }: {
+  student: boolean; canAuthor: boolean; canPlan: boolean; canReadSchoolPeriod?: boolean; day: string;
 }) {
   const [view, setView] = useState<ExamView>('schedule');
   const [filterState, setFilterState] = useState(() => ({
@@ -101,6 +115,13 @@ export function ExamWorkspace({ student, canAuthor, canPlan, day }: {
   const monitorTrigger = useRef<HTMLButtonElement | null>(null);
   const examHeading = useRef<HTMLHeadingElement>(null);
   const [selected, setSelected] = useState<string | null>(null);
+  const [participantDetail, setParticipantDetail] = useState<ExamParticipantTarget>();
+  const participantTrigger = useRef<HTMLButtonElement>(null);
+  const [participantSearch, setParticipantSearch] = useState('');
+  const [participantPage, setParticipantPage] = useState(1);
+  const [participantStatus, setParticipantStatus] = useState('');
+  const [participantRoom, setParticipantRoom] = useState('');
+  const [needsAttention, setNeedsAttention] = useState(false);
   const [monitorData, setMonitor] = useState<Monitor>();
   const monitor = monitorData?.sessionId === selected ? monitorData : undefined;
   const [panelOpen, setPanelOpen] = useState(false);
@@ -148,6 +169,23 @@ export function ExamWorkspace({ student, canAuthor, canPlan, day }: {
     });
     return { counts, rows };
   }, [monitor]);
+  const filteredMonitorRows = monitorSummary?.rows.filter(({ person, label }) => {
+    const name = (person.student.user.fullName + ' ' + (person.student.class?.name ?? '')).toLocaleLowerCase('id');
+    return name.includes(participantSearch.trim().toLocaleLowerCase('id')) &&
+      (!participantStatus || participantStatus === label) &&
+      (!participantRoom || participantRoom === person.roomSlot?.room) &&
+      (!needsAttention || Boolean(person._count?.incidents) || label === 'Perlu keputusan' || label === 'Koneksi tidak terpantau' ||
+        (label === 'Belum mulai' && person.attendanceStatus === 'hadir'));
+  });
+  const pageCount = Math.max(1, Math.ceil((filteredMonitorRows?.length ?? 0) / monitorPageSize));
+  const currentPage = Math.min(participantPage, pageCount);
+  const visibleMonitorRows = filteredMonitorRows?.slice((currentPage - 1) * monitorPageSize, currentPage * monitorPageSize);
+  const monitorRooms = [...new Set(monitor?.participants.flatMap(person => person.roomSlot ? [person.roomSlot.room] : []) ?? [])];
+  function showParticipant(person: Person, trigger: HTMLButtonElement) {
+    if (!monitor?.publishedAt || monitorFailure) return;
+    participantTrigger.current = trigger;
+    setParticipantDetail({ sessionId: monitor.sessionId, studentId: person.studentId, name: person.student.user.fullName });
+  }
 
   const reload = useCallback(async (cursor?: string, asOf?: string) => {
     if (!query) return;
@@ -324,10 +362,14 @@ export function ExamWorkspace({ student, canAuthor, canPlan, day }: {
         onFilters={updateFilters} onReset={() => setFilterState((state) => ({ ...state, [view]: defaultExamFilters(day, view) }))}
         onReload={(cursor) => void reload(cursor, result?.asOf)}
         onDetail={(exam, event, action) => { detailTrigger.current = event.currentTarget; setDetailTarget({ exam, action }); }}
-        onMonitor={(exam, event) => { monitorTrigger.current = event.currentTarget; setSelected(exam.sessionId); }}
+        onMonitor={(exam, event) => {
+          monitorTrigger.current = event.currentTarget; setSelected(exam.sessionId);
+          setParticipantSearch(''); setParticipantPage(1); setParticipantStatus(''); setParticipantRoom(''); setNeedsAttention(false);
+        }}
         onPublish={setConfirm}
         onCancel={(exam) => { setCancelReason(''); setFailure(''); setCancel(exam); }} />
       {view === 'schedule' && <AssessmentProgramsPanel student={student} canAuthor={canAuthor} onPublished={() => { void reload(); }} />}
+      {view === 'schedule' && canReadSchoolPeriod && <ExamSchoolPeriodPanel day={date} />}
       {view === 'schedule' && !student && <ExamOperationsPanel day={date} canPlan={canPlan} onPlacement={setAgendaPlacement} /> }
       {view === 'schedule' && panelOpen && (
         <section className={panel}>
@@ -462,7 +504,7 @@ export function ExamWorkspace({ student, canAuthor, canPlan, day }: {
           })}>Konfirmasi terbitkan</button>
         </DialogContent>
       </Dialog>}
-      {selected && <Dialog open onOpenChange={(open) => { if (!open) setSelected(null); }}>
+      {selected && <Dialog open onOpenChange={(open) => { if (!open) { setSelected(null); setParticipantDetail(undefined); } }}>
         <DialogContent
           className={`max-h-[85dvh] w-[calc(100%_-_1.5rem)] max-w-4xl overflow-y-auto ${surface}`}
           onCloseAutoFocus={(event) => {
@@ -485,30 +527,56 @@ export function ExamWorkspace({ student, canAuthor, canPlan, day }: {
                 <dd className="text-lg font-semibold tabular-nums">{monitorSummary.counts.get(label) ?? 0}</dd>
               </div>)}
             </dl>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label className="grid gap-1 text-sm">Cari peserta<input type="search" className={control} value={participantSearch} placeholder="Nama atau kelas" onChange={event => { setParticipantSearch(event.target.value); setParticipantPage(1); }} /></label>
+              <label className="grid gap-1 text-sm">Status peserta<select className={control} value={participantStatus} onChange={event => { setParticipantStatus(event.target.value); setParticipantPage(1); }}>
+                <option value="">Semua status</option>{monitorLabels.map(label => <option key={label}>{label}</option>)}
+              </select></label>
+              {monitorRooms.length > 0 && <label className="grid gap-1 text-sm">Ruang peserta<select className={control} value={participantRoom} onChange={event => { setParticipantRoom(event.target.value); setParticipantPage(1); }}>
+                <option value="">Semua ruang</option>{monitorRooms.map(roomName => <option key={roomName}>{roomName}</option>)}
+              </select></label>}
+              <button type="button" className={control} aria-pressed={needsAttention} onClick={() => { setNeedsAttention(value => !value); setParticipantPage(1); }}>
+                {needsAttention ? 'Tampilkan semua peserta' : 'Saring perlu perhatian'}
+              </button>
+            </div>
+            {!visibleMonitorRows?.length && <p role="status" className={muted}>Tidak ada peserta pada filter ini.</p>}
             <div className="hidden overflow-x-auto sm:block" role="region" aria-label="Status peserta" tabIndex={0}>
               <table className="w-full text-left text-sm">
-                <thead><tr>{['Peserta', 'Status', 'Simpan terakhir', 'Insiden'].map((label) => <th key={label} scope="col" className="p-2">{label}</th>)}</tr></thead>
-                <tbody>{monitorSummary.rows.map(({ person, label }) => {
+                <thead><tr>{['Peserta', 'Kehadiran', 'Status', 'Simpan terakhir', 'Insiden'].map((label) => <th key={label} scope="col" className="p-2">{label}</th>)}</tr></thead>
+                <tbody>{visibleMonitorRows?.map(({ person, label }) => {
                   const response = person.response;
                   return <tr key={person.studentId} className="border-t border-[var(--staff-line,#cbd5e1)]">
-                    <th scope="row" className="p-2 text-left font-medium">{person.student.user.fullName}</th><td className="p-2">{label}</td>
-                    <td className="p-2">{response?.lastSavedAt ? time.format(new Date(response.lastSavedAt)) : '—'}</td>
-                    <td className="p-2">{response?._count.integrityEvents ?? 0}</td>
+                    <th scope="row" className="p-2 text-left font-medium">{person.student.user.fullName}</th>
+                    <td className="p-2">{examAttendanceLabel(person.attendanceStatus)}</td>
+                    <td className="p-2"><ExamParticipantStatus label={label} /></td>
+                    <td className="p-2 tabular-nums">{lastSave(person, monitor.questionCount)}</td>
+                    <td className="p-2">{monitor.publishedAt ? <button type="button" className={control} disabled={Boolean(monitorFailure)}
+                      aria-label={'Detail insiden ' + person.student.user.fullName} onClick={event => showParticipant(person, event.currentTarget)}>
+                      {response?._count.integrityEvents ?? 0} sinyal · Detail
+                    </button> : (response?._count.integrityEvents ?? 0)}</td>
                   </tr>;
                 })}</tbody>
               </table>
             </div>
             <ul className="divide-y divide-[var(--staff-line,#cbd5e1)] rounded-lg border border-[var(--staff-line,#cbd5e1)] sm:hidden" aria-label="Status peserta">
-              {monitorSummary.rows.map(({ person, label }) => {
+              {visibleMonitorRows?.map(({ person, label }) => {
                 const response = person.response;
                 return <li key={person.studentId} className="space-y-1 p-3 text-sm">
                   <p className="break-words font-semibold">{person.student.user.fullName}</p>
-                  <p>{label}</p>
-                  <p className={muted}>Simpan terakhir {response?.lastSavedAt ? time.format(new Date(response.lastSavedAt)) + ' WIB' : '—'}
-                    {' · '}{response?._count.integrityEvents ?? 0} sinyal</p>
+                  <div className="flex flex-wrap items-center gap-2"><ExamParticipantStatus label={label} />{examAttendanceLabel(person.attendanceStatus)}</div>
+                  <p className={muted + ' tabular-nums'}>{lastSave(person, monitor.questionCount)}</p>
+                  {monitor.publishedAt && <button type="button" className={control} disabled={Boolean(monitorFailure)}
+                    aria-label={'Detail insiden ' + person.student.user.fullName} onClick={event => showParticipant(person, event.currentTarget)}>
+                    {response?._count.integrityEvents ?? 0} sinyal · Detail
+                  </button>}
                 </li>;
               })}
             </ul>
+            {pageCount > 1 && <nav aria-label="Halaman peserta" className="flex flex-wrap items-center justify-between gap-2">
+              <button type="button" className={control} disabled={currentPage === 1} onClick={() => setParticipantPage(currentPage - 1)}>Sebelumnya</button>
+              <span role="status" className={muted}>Halaman {currentPage} dari {pageCount}</span>
+              <button type="button" className={control} disabled={currentPage === pageCount} onClick={() => setParticipantPage(currentPage + 1)}>Berikutnya</button>
+            </nav>}
             <ExamIncidentActions key={`${selected}:${monitor.canReport}:${monitor.canDecide}`} canReport={monitor.canReport} canDecide={monitor.canDecide === true} allowRoomReport={!monitor.agendaId}
               incidents={monitor.incidents} participants={monitor.participants}
               save={async (path, payload) => {
@@ -531,6 +599,12 @@ export function ExamWorkspace({ student, canAuthor, canPlan, day }: {
           </>}
         </DialogContent>
       </Dialog>}
+      {participantDetail && monitor && !monitorFailure && <ExamParticipantDetails
+        key={participantDetail.sessionId + ':' + participantDetail.studentId} target={participantDetail}
+        onClose={() => setParticipantDetail(undefined)} restore={() => {
+          const trigger = participantTrigger.current;
+          (trigger?.isConnected && !trigger.disabled ? trigger : examHeading.current)?.focus();
+        }} />}
     </main>
   );
 }

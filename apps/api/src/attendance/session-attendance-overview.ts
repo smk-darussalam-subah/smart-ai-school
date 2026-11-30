@@ -1,3 +1,4 @@
+import { regularKbmInterruption } from '../common/helpers/regular-kbm-calendar';
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import type { SessionAttendanceOverviewQuery } from './student-session-attendance.dto';
@@ -67,7 +68,7 @@ export async function readSessionAttendanceOverview(
   const holidays = await db.academicCalendar.findMany({
     where: {
       academicYearId: period.academicYear.id,
-      type: { in: ['holiday', 'break'] },
+      ...regularKbmInterruption,
       startDate: { lte: new Date(to) },
       endDate: { gte: new Date(from) },
     },

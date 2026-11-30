@@ -905,14 +905,17 @@ proof('R01–R03: real PostgreSQL and production services', () => {
     ).rejects.toMatchObject({ status: 409 });
     expect(await readSessionActivation(db, semesterId)).toBeNull();
   });
-  it.each(['holiday', 'break'] as const)(
-    '%s rejects preparation and suppresses session alerts',
-    async (type) => {
+  it.each([
+    ['holiday', false], ['break', false], ['exam', true],
+  ] as const)(
+    '%s (kbmSuspended=%s) rejects preparation and suppresses session alerts',
+    async (type, kbmSuspended) => {
       const holiday = await prisma.academicCalendar.create({
         data: {
           academicYearId: yearId,
           type,
           name: 'Synthetic closure',
+          kbmSuspended,
           startDate: new Date(date),
           endDate: new Date(date),
         },

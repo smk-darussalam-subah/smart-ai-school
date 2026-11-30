@@ -523,6 +523,7 @@ export class SchoolConfigService {
         include: { academicYear: true },
       });
       if (!existing) throw new NotFoundException('Agenda kalender tidak ditemukan.');
+      if (existing.kbmSuspended) throw new ConflictException('Ubah periode ini melalui menu Ujian.');
       const academicYearId =
         typeof data.academicYearId === 'string' ? data.academicYearId : existing.academicYearId;
       const year =
@@ -548,6 +549,8 @@ export class SchoolConfigService {
   async deleteCalendarEvent(id: string, user?: AuthUser) {
     return this.calendarMutation(user, async (tx) => {
       try {
+        const event = await tx.academicCalendar.findUnique({ where: { id }, select: { kbmSuspended: true } });
+        if (event?.kbmSuspended) throw new ConflictException('Periode ujian terbit disimpan sebagai riwayat.');
         return await tx.academicCalendar.delete({ where: { id } });
       } catch (e) {
         if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2025') {

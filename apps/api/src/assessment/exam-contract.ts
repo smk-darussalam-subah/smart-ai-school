@@ -93,12 +93,20 @@ export type ExamDecision = z.infer<typeof ExamDecisionSchema>;
 const hourWindow = <T extends { opensAt: string; closesAt: string }>(value: T) =>
   Date.parse(value.opensAt) < Date.parse(value.closesAt);
 
-export const ExamAgendaSchema = z.object({
+const examAgendaFields = z.object({
   title: z.string().trim().min(2).max(120),
   academicYear: z.string().regex(/^\d{4}\/\d{4}$/),
   semester: z.union([z.literal(1), z.literal(2)]),
   opensAt: iso, closesAt: iso,
-}).strict().refine(hourWindow, 'Jam tutup agenda harus setelah jam buka.');
+}).strict();
+export const ExamAgendaSchema = examAgendaFields.refine(hourWindow, 'Jam tutup agenda harus setelah jam buka.');
+const agendaMutation = {
+  version: z.string().regex(/^[a-f0-9]{64}$/),
+  reason: z.string().trim().min(8).max(500),
+};
+export const EditExamAgendaSchema = examAgendaFields.omit({ academicYear: true, semester: true })
+  .extend(agendaMutation).refine(hourWindow, 'Jam tutup agenda harus setelah jam buka.');
+export const DeleteExamAgendaSchema = z.object(agendaMutation).strict();
 
 export const ExamSlotSchema = z.object({
   agendaId: uuid, room: z.string().trim().min(1).max(80),
@@ -116,6 +124,31 @@ export const RoomResolutionSchema = z.object({
 }).strict();
 
 export type ExamAgendaInput = z.infer<typeof ExamAgendaSchema>;
+export type EditExamAgendaInput = z.infer<typeof EditExamAgendaSchema>;
+export type DeleteExamAgendaInput = z.infer<typeof DeleteExamAgendaSchema>;
+export const ExamSchoolPeriodSchema = z.object({
+  name: z.string().trim().min(3).max(120),
+  start: z.string().date(),
+  end: z.string().date(),
+  reason: z.string().trim().min(8).max(500),
+  confirmed: z.literal(true),
+  expectedUpdatedAt: iso.optional(),
+}).strict().refine(({ start, end }) => start <= end, {
+  path: ['end'], message: 'Tanggal selesai harus sama atau setelah tanggal mulai.',
+});
+export type ExamSchoolPeriodInput = z.infer<typeof ExamSchoolPeriodSchema>;
+
+export const ExamAttendanceSchema = z.object({
+  status: z.enum(['hadir', 'izin', 'sakit', 'alpha']),
+  revision: z.number().int().min(0),
+  reason: z.string().trim().min(8).max(500).optional(),
+}).strict();
+export type ExamAttendanceInput = z.infer<typeof ExamAttendanceSchema>;
+export const ExamParticipantIncidentSchema = z.object({
+  kind: z.enum(['observation', 'screenshot_report', 'device_request']),
+  reason: z.string().trim().min(8).max(500),
+}).strict();
+export type ExamParticipantIncidentInput = z.infer<typeof ExamParticipantIncidentSchema>;
 export type ExamSlotInput = z.infer<typeof ExamSlotSchema>;
 export type CohortProctorInput = z.infer<typeof CohortProctorSchema>;
 
