@@ -1,6 +1,20 @@
 import { z } from 'zod';
 import { AnswerMapSchema, QuestionSelectionListSchema } from '../assessment-contract';
 
+const weightMaximum = z.number().min(1).max(1000);
+export const weightConfigSchema = z.discriminatedUnion('mode', [
+  z.object({ mode: z.literal('auto'), maximum: weightMaximum, locked: z.record(z.string().uuid(), z.number().min(0.01).max(100)) }).strict(),
+  z.object({ mode: z.literal('groups'), maximum: weightMaximum,
+    essayPercent: z.number().min(0).max(100), objectivePercent: z.number().min(0).max(100) }).strict(),
+]);
+
+export const CorrectionWeightsSchema = z.object({
+  version: z.string().regex(/^[a-f0-9]{64}$/),
+  config: weightConfigSchema,
+  reason: z.string().trim().min(5).max(500),
+}).strict();
+export type CorrectionWeightsDto = z.infer<typeof CorrectionWeightsSchema>;
+
 export const CreateAssessmentSessionSchema = z
   .object({
     requestId: z.string().uuid().optional(),
@@ -8,6 +22,7 @@ export const CreateAssessmentSessionSchema = z
     title: z.string().trim().min(3).max(255),
     type: z.enum(['diagnostik', 'formatif', 'sumatif']),
     questionSelections: QuestionSelectionListSchema,
+    weightConfig: weightConfigSchema.optional(),
     gradeTarget: z.enum(['uh', 'uts', 'uas']).nullable().optional(),
     classId: z.string().uuid().nullish(),
     academicYear: z.string().regex(/^\d{4}\/\d{4}$/, 'Format: YYYY/YYYY'),

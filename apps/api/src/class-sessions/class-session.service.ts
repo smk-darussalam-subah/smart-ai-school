@@ -1,3 +1,4 @@
+import { regularKbmInterruption } from '../common/helpers/regular-kbm-calendar';
 import {
   BadRequestException,
   ConflictException,
@@ -116,7 +117,7 @@ export class ClassSessionService {
     if (!this.permissions)
       throw new ServiceUnavailableException('Kewenangan pembacaan sesi belum tersedia');
     const skip = (query.page - 1) * query.limit;
-    const { data, total, currentUser } = await this.prisma.$transaction(
+    const { data, total, currentUser, interruptions } = await this.prisma.$transaction(
       async (tx) => {
         const access = await resolveClassSessionReadScope(tx, this.permissions!, user, query);
         const filtered: Prisma.ClassSessionWhereInput = { AND: [where, access.where] };
@@ -130,7 +131,18 @@ export class ClassSessionService {
           }),
           tx.classSession.count({ where: filtered }),
         ]);
-        return { data, total, currentUser: access.user };
+        const upcoming = data.filter(({ status }) => status === 'SCHEDULED' || status === 'REASSIGNED');
+        const dates = upcoming.map(({ serviceDate }) => serviceDate.getTime());
+        const interruptions = dates.length ? await tx.academicCalendar.findMany({
+          where: {
+            academicYearId: { in: [...new Set(upcoming.map(({ academicYearId }) => academicYearId))] },
+            ...regularKbmInterruption,
+            startDate: { lte: new Date(Math.max(...dates)) },
+            endDate: { gte: new Date(Math.min(...dates)) },
+          },
+          select: { academicYearId: true, startDate: true, endDate: true },
+        }) : [];
+        return { data, total, currentUser: access.user, interruptions };
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
     );
@@ -173,16 +185,19 @@ export class ClassSessionService {
     return {
       data: data.map(({ assignedTeacher, ...session }) => {
         const config = configurations.get(session.semesterId);
+        const pendingStart = session.status === 'SCHEDULED' || session.status === 'REASSIGNED';
+        const paused = pendingStart && interruptions.some(({ academicYearId, startDate, endDate }) =>
+          academicYearId === session.academicYearId && startDate <= session.serviceDate && endDate >= session.serviceDate);
         const ready =
           session.status === 'STARTED' ||
-          (!!config?.enabled &&
+          (pendingStart && !paused && !!config?.enabled &&
             session.serviceDate.toISOString().slice(0, 10) === today &&
             session.semesterId === activeSemesterId &&
             bindings.has(sessionActivationBindingKey(session.id, config.revision)));
         return {
           ...session,
-          operationBlockedReason:
-            !ready && ['SCHEDULED', 'REASSIGNED'].includes(session.status)
+          operationBlockedReason: paused ? 'KBM reguler dijeda pada tanggal ini.'
+            : !ready && pendingStart
               ? 'Sesi belum diaktifkan oleh pengelola jadwal.'
               : null,
           canOperate:
@@ -256,7 +271,7 @@ export class ClassSessionService {
       const holiday = await tx.academicCalendar.findFirst({
         where: {
           academicYearId: period.academicYear.id,
-          type: { in: ['holiday', 'break'] },
+          ...regularKbmInterruption,
           startDate: { lte: dateValue },
           endDate: { gte: dateValue },
         },
@@ -265,7 +280,7 @@ export class ClassSessionService {
       if (holiday) {
         if (preparation && !preparation.daily)
           throw new ConflictException(
-            'Tanggal ini merupakan hari libur. Pilih tanggal pembelajaran.',
+            'KBM reguler dijeda pada tanggal ini. Pilih tanggal pembelajaran.',
           );
         return {
           date,

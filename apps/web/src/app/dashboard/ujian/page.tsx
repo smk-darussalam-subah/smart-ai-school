@@ -14,6 +14,7 @@ export default async function ExamPage() {
     student={auth.hasRole('SISWA')}
     canAuthor={auth.hasRole('GURU') && auth.can('lms.own.manage')}
     canPlan={auth.hasRole('SUPER_ADMIN', 'WAKA_KURIKULUM') && auth.can('academic.schedule.edit')}
+    canReadSchoolPeriod={auth.hasRole('SUPER_ADMIN', 'WAKA_KURIKULUM', 'KEPALA_SEKOLAH')}
     day={new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Jakarta' }).format(new Date())}
   />;
 }

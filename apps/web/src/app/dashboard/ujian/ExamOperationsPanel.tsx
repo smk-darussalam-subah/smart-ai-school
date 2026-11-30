@@ -1,7 +1,9 @@
 'use client';
 
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
+import { ExamParticipantDetails, ExamParticipantStatus, examAttendanceLabel, examAttendanceLabels,
+  type ExamAttendance, type ExamParticipantTarget } from './ExamParticipantDetails';
 
 type StaffOption = { id: string; fullName: string };
 type Agenda = { id: string; title: string; academicYear: string; semester: number; opensAt: string; closesAt: string };
@@ -20,6 +22,7 @@ type RoomParticipant = {
   sessionId: string; studentId: string; fullName: string; className: string; title: string;
   grade: number; canTransfer: boolean; deviceVersion: number; startedAt: string | null; submittedAt: string | null; lastSavedAt: string | null;
   lastHeartbeatAt?: string | null; lateSubmissionStatus?: string | null;
+  attendanceStatus?: ExamAttendance | null; attendanceRevision?: number; answeredCount?: number | null; questionCount?: number;
 };
 const participantStatuses = ['Belum mulai', 'Mengerjakan', 'Koneksi tidak terpantau', 'Terkirim',
   'Kiriman terlambat · Perlu keputusan Guru', 'Kiriman ditolak'] as const;
@@ -35,7 +38,7 @@ function participantStatus(person: RoomParticipant, asOf: string): ParticipantSt
     person.lastHeartbeatAt ? Date.parse(person.lastHeartbeatAt) : 0);
   return Date.parse(asOf) - activityAt > 45_000 ? 'Koneksi tidak terpantau' : 'Mengerjakan';
 }
-type Detail = { rows: RoomParticipant[]; asOf: string; canTransfer: boolean };
+type Detail = { rows: RoomParticipant[]; asOf: string; canTransfer: boolean; canMarkAttendance?: boolean };
 export type ExamAgendaPlacement = { agendaId: string; slots: RoomSlot[] };
 export type ExamRoomAssignment = { slotId: string; studentIds: string[] };
 
@@ -165,6 +168,21 @@ export function ExamOperationsPanel({ day, canPlan, onPlacement }: {
     finally { mutation.current = false; setBusy(false); }
   }
 
+  function onAgendaSaved(change: Agenda | { id: string; deleted: true }) {
+    if ('deleted' in change) {
+      setAgendas(previous => previous?.filter(row => row.id !== change.id) ?? null);
+      setOverview(undefined);
+      setRoom(undefined);
+      setAgendaChoice('');
+      setNotice('Agenda ujian dihapus.');
+    } else {
+      setAgendas(previous => previous?.map(row => row.id === change.id ? change : row) ?? null);
+      setNotice('Perubahan agenda tersimpan.');
+    }
+    setActionError('');
+    setReload(value => value + 1);
+  }
+
   const slots = (current?.slots ?? []).filter((slot) =>
     slot.room.toLocaleLowerCase('id').includes(search.trim().toLocaleLowerCase('id')) &&
     (!gradeFilter || slot.groups.some(({ grade }) => String(grade) === gradeFilter)));
@@ -195,7 +213,8 @@ export function ExamOperationsPanel({ day, canPlan, onPlacement }: {
       }}>{agendas?.map(({ id, title: name }) => <option key={id} value={id}>{name}</option>)}</select>
     </label>}
     {management && manage && <OperationsManagement key={agenda?.id ?? 'new'} agenda={current?.agenda}
-      slots={current?.slots ?? []} mandates={current?.mandates ?? []} disabled={readOnly} mutate={mutate} day={day} />}
+      slots={current?.slots ?? []} mandates={current?.mandates ?? []} disabled={readOnly} mutate={mutate} day={day}
+      onAgendaSaved={onAgendaSaved} fallbackFocus={() => heading.current?.focus()} />}
     {current && <>
       <div className={current.ownGrade ? '' : 'grid gap-2 sm:grid-cols-2'}>
         <label className="text-sm font-semibold">Cari ruang<input className={field} value={search} onChange={(event) => setSearch(event.target.value)} type="search" /></label>
@@ -314,11 +333,16 @@ function Times({ day }: { day: string }) {
   </>;
 }
 
-function OperationsManagement({ agenda, slots, mandates, disabled, mutate, day }: {
+type AgendaMutation = Agenda | { id: string; deleted: true };
+
+function OperationsManagement({ agenda, slots, mandates, disabled, mutate, day, onAgendaSaved, fallbackFocus }: {
   agenda?: Agenda; slots: RoomSlot[]; mandates: Overview['mandates']; disabled: boolean; mutate: Mutate; day: string;
+  onAgendaSaved: (change: AgendaMutation) => void; fallbackFocus: () => void;
 }) {
   const formStyle = 'grid gap-2 rounded-lg border border-[var(--staff-line,#cbd5e1)] p-3 text-sm sm:grid-cols-2 lg:grid-cols-3';
   return <div className="space-y-3" aria-label="Kelola agenda">
+    {agenda && <AgendaActions agendaId={agenda.id} title={agenda.title} disabled={disabled}
+      onSaved={onAgendaSaved} fallbackFocus={fallbackFocus} />}
     <details open={!agenda}>
       <summary className="cursor-pointer font-semibold">Buat agenda baru</summary>
       <form className={formStyle} onSubmit={(event) => formAction(event, (data) => void mutate(() =>
@@ -374,6 +398,138 @@ function OperationsManagement({ agenda, slots, mandates, disabled, mutate, day }
   </div>;
 }
 
+type AgendaManagement = {
+  agenda: Agenda;
+  editVersion: string;
+  canChangeWindow: boolean;
+  removal: { version: string; reason: string | null; rooms: number; proctors: number };
+};
+
+const destructive = 'min-h-11 rounded-lg border border-rose-700 px-3 py-2 text-sm font-semibold text-rose-800 disabled:opacity-50 dark:border-rose-400 dark:text-rose-300';
+const destructiveConfirm = 'min-h-11 rounded-lg bg-rose-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50';
+const wibInputValue = (iso: string) => new Date(Date.parse(iso) + 7 * 60 * 60_000).toISOString().slice(0, 16);
+
+function AgendaActions({ agendaId, title, disabled, onSaved, fallbackFocus }: {
+  agendaId: string; title: string; disabled: boolean; onSaved: (change: AgendaMutation) => void; fallbackFocus: () => void;
+}) {
+  const [mode, setMode] = useState<'edit' | 'delete'>();
+  const [snapshot, setSnapshot] = useState<AgendaManagement>();
+  const [error, setError] = useState('');
+  const [retry, setRetry] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const flight = useRef(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  const endpoint = '/operations/agendas/' + agendaId;
+
+  useEffect(() => {
+    if (!mode) return;
+    const abort = new AbortController();
+    request<AgendaManagement>(endpoint + '/management', 'GET', undefined, abort.signal).then(
+      (data) => { if (!abort.signal.aborted) setSnapshot(data); },
+      (cause: Error) => { if (!abort.signal.aborted) setError(cause.message); },
+    );
+    return () => abort.abort();
+  }, [endpoint, mode, retry]);
+
+  function open(mode: 'edit' | 'delete', event: MouseEvent<HTMLButtonElement>) {
+    trigger.current = event.currentTarget;
+    setSnapshot(undefined);
+    setError('');
+    setMode(mode);
+  }
+
+  function refresh() {
+    setSnapshot(undefined);
+    setError('');
+    setRetry(value => value + 1);
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!mode || !snapshot || flight.current || (mode === 'delete' && snapshot.removal.reason)) return;
+    const data = new FormData(event.currentTarget);
+    const reason = String(data.get('reason') ?? '').trim();
+    const { agenda } = snapshot;
+    const getTime = (field: 'opensAt' | 'closesAt') => {
+      const value = data.get(field);
+      return value === null || value === wibInputValue(agenda[field]) ? agenda[field] : toWib(value);
+    };
+    const payload = mode === 'edit' ? { title: data.get('title'), opensAt: getTime('opensAt'), closesAt: getTime('closesAt'),
+      version: snapshot.editVersion, reason } : { version: snapshot.removal.version, reason };
+    flight.current = true;
+    setSaving(true);
+    setError('');
+    try {
+      const result = await request<AgendaMutation>(endpoint, mode === 'edit' ? 'PUT' : 'DELETE', payload);
+      setMode(undefined);
+      onSaved(result);
+      if ('deleted' in result) requestAnimationFrame(fallbackFocus);
+    } catch (cause) {
+      setError((cause as Error).message);
+      if (cause instanceof OperationsError && [401, 403, 404].includes(cause.status)) setSnapshot(undefined);
+    } finally {
+      flight.current = false;
+      setSaving(false);
+    }
+  }
+
+  return <div className={panel}>
+    <h3 className="break-words text-sm font-semibold">{title}</h3>
+    <div className="mt-2 flex flex-wrap gap-2">
+      <button type="button" className={button} disabled={disabled} onClick={event => open('edit', event)}>Edit agenda</button>
+      <button type="button" className={destructive} disabled={disabled} onClick={event => open('delete', event)}>Hapus agenda</button>
+    </div>
+    {mode && <Dialog open onOpenChange={open => { if (!open && !flight.current) setMode(undefined); }}>
+      <DialogContent className="max-h-[90dvh] overflow-y-auto border-[var(--staff-line,#cbd5e1)] bg-[var(--staff-panel,#fff)] text-[var(--staff-text,#0f172a)]"
+        closeDisabled={saving}
+        onOpenAutoFocus={event => { event.preventDefault(); titleRef.current?.focus(); }}
+        onCloseAutoFocus={event => {
+          event.preventDefault();
+          if (trigger.current?.isConnected) trigger.current.focus();
+          else fallbackFocus();
+        }}>
+        <DialogTitle ref={titleRef} tabIndex={-1}>{mode === 'edit' ? 'Edit agenda ujian' : 'Hapus agenda ujian?'}</DialogTitle>
+        <DialogDescription className={subdued}>{snapshot?.agenda.title ?? title}</DialogDescription>
+        {!snapshot && !error && <p role="status">Memeriksa agenda…</p>}
+        {error && <div className="space-y-2">
+          <p role="alert" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-950 dark:bg-amber-950 dark:text-amber-100">{error}</p>
+          <button type="button" className={button} disabled={saving} onClick={refresh}>Muat ulang agenda</button>
+        </div>}
+        {snapshot && <form key={mode + snapshot.editVersion + snapshot.removal.version} className="space-y-3" onSubmit={event => void submit(event)}>
+          {mode === 'edit' ? <>
+            <label className="block text-sm font-semibold">Nama agenda<input name="title" className={field}
+              defaultValue={snapshot.agenda.title} required minLength={2} maxLength={120} disabled={saving} /></label>
+            <p className={subdued}>Tahun ajaran {snapshot.agenda.academicYear} · Semester {snapshot.agenda.semester}</p>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label className="text-sm">Jam mulai (WIB)<input name="opensAt" className={field} type="datetime-local"
+                defaultValue={wibInputValue(snapshot.agenda.opensAt)} required disabled={saving || !snapshot.canChangeWindow} /></label>
+              <label className="text-sm">Jam selesai (WIB)<input name="closesAt" className={field} type="datetime-local"
+                defaultValue={wibInputValue(snapshot.agenda.closesAt)} required disabled={saving || !snapshot.canChangeWindow} /></label>
+            </div>
+            <p className={subdued}>{snapshot.canChangeWindow ? 'Rentang harus mencakup jadwal dan ruang yang sudah ditetapkan.'
+              : 'Agenda sudah mulai. Nama masih dapat diperbaiki selama semester terbuka.'}</p>
+          </> : <p className="text-sm">{snapshot.removal.reason ??
+            `Tindakan ini permanen. Pengaturan persiapan yang ikut dihapus mencakup ${snapshot.removal.rooms} ruang dan ${snapshot.removal.proctors} penugasan Proktor.`}</p>}
+          {(mode === 'edit' || !snapshot.removal.reason) && <label className="block text-sm font-semibold">
+            {mode === 'edit' ? 'Alasan perubahan' : 'Alasan penghapusan'}<textarea className={field} name="reason"
+              required minLength={8} maxLength={500} disabled={saving} />
+          </label>}
+          <div className="flex flex-wrap justify-end gap-2">
+            <button type="button" className={button} disabled={saving} onClick={() => setMode(undefined)}>
+              {mode === 'delete' && snapshot.removal.reason ? 'Tutup' : 'Batal'}
+            </button>
+            {(mode === 'edit' || !snapshot.removal.reason) && <button type="submit"
+              className={mode === 'edit' ? primary : destructiveConfirm} disabled={saving}>
+              {saving ? 'Memproses…' : mode === 'edit' ? 'Simpan perubahan agenda' : 'Konfirmasi hapus agenda'}
+            </button>}
+          </div>
+        </form>}
+      </DialogContent>
+    </Dialog>}
+  </div>;
+}
+
 function RoomIncident({ slot, canPlan, disabled, mutate }: { slot: RoomSlot; canPlan: boolean; disabled: boolean; mutate: Mutate }) {
   const intent = useRef<string | undefined>(undefined);
   const open = slot.incidents.find((item) => !item.resolvedAt);
@@ -423,6 +579,9 @@ function RoomDetail({ slot, overview, transferGrade, onClose, restore }: {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [selected, setSelected] = useState<RoomParticipant>();
+  const [attendanceEditor, setAttendanceEditor] = useState<RoomParticipant>();
+  const [participantDetail, setParticipantDetail] = useState<ExamParticipantTarget>();
+  const participantTrigger = useRef<HTMLButtonElement>(null);
   const [statusFilter, setStatusFilter] = useState('');
   const [reload, setReload] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -455,7 +614,8 @@ function RoomDetail({ slot, overview, transferGrade, onClose, restore }: {
         }
       })
       .catch((cause: Error) => {
-        if (!controller.signal.aborted) { setSnapshot(undefined); setSelected(undefined); setError(cause.message); }
+        if (!controller.signal.aborted) { setSnapshot(undefined); setSelected(undefined); setAttendanceEditor(undefined);
+          setParticipantDetail(undefined); setError(cause.message); }
       });
     return () => controller.abort();
   }, [slot.id, overview, reload]);
@@ -486,8 +646,30 @@ function RoomDetail({ slot, overview, transferGrade, onClose, restore }: {
     } finally { flight.current = false; setBusy(false); }
   }
 
+  async function markAttendance(person: RoomParticipant, data: FormData) {
+    if (flight.current || !fresh || !detail?.canMarkAttendance) return;
+    flight.current = true;
+    setBusy(true); setError(''); setNotice('');
+    try {
+      const reason = String(data.get('reason') ?? '').trim();
+      await request('/operations/rooms/' + slot.id + '/attendance/' + person.sessionId + '/' + person.studentId, 'PUT', {
+        status: data.get('status'), revision: person.attendanceRevision ?? 0, ...(reason ? { reason } : {}),
+      });
+      setAttendanceEditor(undefined);
+      setNotice('Presensi peserta tersimpan.');
+      setReload(value => value + 1);
+      requestAnimationFrame(() => refreshButton.current?.focus());
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Presensi belum tersimpan.');
+      if (cause instanceof OperationsError && [401,403,404,409].includes(cause.status)) {
+        setAttendanceEditor(undefined);
+        setReload(value => value + 1);
+      }
+    } finally { flight.current = false; setBusy(false); }
+  }
+
   const rows = detail?.rows.filter((person) => !statusFilter || participantStatus(person, detail.asOf) === statusFilter) ?? [];
-  return <Dialog open onOpenChange={(value) => { if (!value) onClose(); }}>
+  return <><Dialog open onOpenChange={(value) => { if (!value) onClose(); }}>
     <DialogContent className={`max-h-[88dvh] w-[calc(100%_-_1.5rem)] max-w-3xl overflow-y-auto ${panel}`}
       onCloseAutoFocus={(event) => { event.preventDefault(); restore(); }}>
       <DialogTitle>Peserta · {slot.room}</DialogTitle>
@@ -513,18 +695,41 @@ function RoomDetail({ slot, overview, transferGrade, onClose, restore }: {
         <ul className="divide-y divide-[var(--staff-line,#cbd5e1)]">
           {rows.map((person) => <li key={person.sessionId + ':' + person.studentId} className="flex flex-wrap items-start justify-between gap-2 py-2">
             <div className="min-w-0"><p className="font-semibold">{person.fullName}</p>
-              <p className={subdued}>{person.className} · {person.title} · {participantStatus(person, detail.asOf)}</p>
-              {person.lastSavedAt && <p className={subdued}>Simpan terakhir {hour.format(new Date(person.lastSavedAt))} WIB</p>}</div>
+              <p className={subdued}>{person.className} · {person.title}</p>
+              <div className="flex flex-wrap items-center gap-2"><ExamParticipantStatus label={participantStatus(person, detail.asOf)} />
+                <span className={subdued}>{examAttendanceLabel(person.attendanceStatus)}</span></div>
+              {person.lastSavedAt && <p className={subdued}>Simpan terakhir {hour.format(new Date(person.lastSavedAt))} WIB
+                {person.answeredCount != null && !['pending','rejected'].includes(person.lateSubmissionStatus ?? '') &&
+                  ' · ' + person.answeredCount + (person.questionCount ? '/' + person.questionCount : '') + ' jawaban'}</p>}</div>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className={button} disabled={!fresh || busy} aria-label={'Detail insiden ' + person.fullName} onClick={event => {
+                participantTrigger.current = event.currentTarget;
+                setParticipantDetail({ sessionId: person.sessionId, studentId: person.studentId, name: person.fullName });
+              }}>Detail insiden</button>
+              {detail.canMarkAttendance && <button type="button" className={button} disabled={!fresh || busy}
+                aria-label={'Catat presensi ' + person.fullName} onClick={() => setAttendanceEditor(person)}>Catat presensi</button>}
             {mayTransfer(person) && <button type="button" className={button} disabled={!fresh || busy} onClick={() => {
               if (!pendingPerson || transferTargetKey(pendingPerson) !== transferTargetKey(person)) {
                 setSelected(person);
                 intent.current = undefined;
                 setError('');
               }
-            }}>Pindahkan perangkat</button>}
+            }}>Transfer cadangan</button>}
+            </div>
           </li>)}
         </ul>
       </div>}
+      {attendanceEditor && detail?.canMarkAttendance && <form key={attendanceEditor.sessionId + ':' + attendanceEditor.studentId}
+        className={panel + ' space-y-2'} onSubmit={event => formAction(event, data => void markAttendance(attendanceEditor, data))}>
+        <h3 className="font-semibold">Presensi · {attendanceEditor.fullName}</h3>
+        <label className="grid gap-1 text-sm">Kehadiran<select className={field} name="status" defaultValue={attendanceEditor.attendanceStatus ?? ''} required>
+          <option value="">Pilih kehadiran</option>{Object.entries(examAttendanceLabels).map(([status, label]) => <option key={status} value={status}>{label}</option>)}
+        </select></label>
+        {attendanceEditor.attendanceStatus && <label className="grid gap-1 text-sm">Alasan koreksi<textarea name="reason" className={field}
+          required minLength={8} maxLength={500} /></label>}
+        <div className="flex flex-wrap gap-2"><button type="button" className={button} disabled={busy} onClick={() => setAttendanceEditor(undefined)}>Batal</button>
+          <button type="submit" className={primary} disabled={!fresh || busy}>Simpan presensi</button></div>
+      </form>}
       {pendingPerson && <form key={transferTargetKey(pendingPerson)} className={`${panel} space-y-2`}
         onFocus={() => { transferHadFocus.current = true; }}
         onBlur={(event) => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) transferHadFocus.current = false; }}
@@ -537,7 +742,14 @@ function RoomDetail({ slot, overview, transferGrade, onClose, restore }: {
         <button className={primary} type="submit" disabled={busy || !fresh}>Setujui transfer satu peserta</button>
       </form>}
     </DialogContent>
-  </Dialog>;
+  </Dialog>
+  {participantDetail && detail && !error && <ExamParticipantDetails
+    key={participantDetail.sessionId + ':' + participantDetail.studentId} target={participantDetail}
+    onClose={() => setParticipantDetail(undefined)} restore={() => {
+      const trigger = participantTrigger.current;
+      (trigger?.isConnected && !trigger.disabled ? trigger : refreshButton.current)?.focus();
+    }} />}
+  </>;
 }
 
 export function RoomPlacementFields({ sessionId, slots, makeup, onChange }: {

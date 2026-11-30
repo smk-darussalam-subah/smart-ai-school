@@ -1,4 +1,5 @@
 'use client';
+import { ExamRecoveryFields } from './ExamRecoveryFields';
 
 import { AssessmentPhotoActivity } from '@/lib/assessment-photo-activity';
 import { useAssessmentPhotoQueue } from '@/lib/use-assessment-photo-queue';
@@ -270,6 +271,7 @@ export default function TaskDetailModal({ task, onClose, showToast, onOpenModule
   const [currentIndex, setCurrentIndex] = useState(0);
   const [saveState, setSaveState] = useState<SaveState>('idle');
   const [integrityWarning, setIntegrityWarning] = useState<string | null>(null);
+  const [recoveryNeeded, setRecoveryNeeded] = useState(false);
   const [revisionConflict, setRevisionConflict] = useState(false);
   const [lateReviewRequired, setLateReviewRequired] = useState(
     task.lateSubmissionStatus === 'pending',
@@ -731,7 +733,8 @@ export default function TaskDetailModal({ task, onClose, showToast, onOpenModule
       if (!mountedRef.current) return;
       if (!res.success) {
         if (res.errorCode === 'EXAM_DEVICE_CHANGED' && deviceId) {
-          setIntegrityWarning(`Tunjukkan kode perangkat ini kepada Proktor: ${deviceId}. Jika pemindahan gagal atau tidak tersedia, hubungi Super Admin melalui Panitia.`);
+          setRecoveryNeeded(true);
+          setIntegrityWarning('Ujian masih terhubung ke perangkat lain.');
         }
         showToast(res.error ?? 'Gagal membuka asesmen.');
         return;
@@ -741,6 +744,7 @@ export default function TaskDetailModal({ task, onClose, showToast, onOpenModule
         showToast('Respons asesmen tidak valid.');
         return;
       }
+      setRecoveryNeeded(false);
       const serverAnswers = parseAnswers(isRecord(res.data) ? res.data.answers : null);
       const localDraft = await loadAssessmentDraft(parsed.responseId);
       const selected = selectNewestAssessmentDraft(
@@ -1247,6 +1251,11 @@ export default function TaskDetailModal({ task, onClose, showToast, onOpenModule
             {integrityWarning && <p role="alert" className="break-words rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-sm font-semibold">
               {integrityWarning}
             </p>}
+            {recoveryNeeded && task.assessmentSessionId && <ExamRecoveryFields sessionId={task.assessmentSessionId} onRecovered={() => {
+              setRecoveryNeeded(false);
+              setIntegrityWarning('Perangkat ini sudah diverifikasi. Lanjutkan asesmen.');
+              requestAnimationFrame(() => resumeButtonRef.current?.focus());
+            }} />}
             <button
               type="button"
               ref={resumeButtonRef}

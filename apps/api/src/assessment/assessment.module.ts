@@ -15,11 +15,14 @@ import { ExamScheduleController } from './exam-schedule.controller';
 
 import { ExamOperationsController } from './exam-operations.controller';
 import { ExamOperationsService } from './exam-operations.service';
+import { ExamDeviceRecoveryController } from './exam-device-recovery.controller';
+import { ExamDeviceRecoveryService } from './exam-device-recovery.service';
 
 @Module({
   imports: [PrismaModule, PermissionModule, AuthModule, NotificationModule, AcademicPeriodModule],
-  controllers: [AssessmentController, AssessmentProgramController, RemedialController, SubmissionController, ExamOperationsController, ExamScheduleController],
-  providers: [AssessmentService, AssessmentProgramService, ExamScheduleService, ExamOperationsService],
+  controllers: [AssessmentController, AssessmentProgramController, RemedialController, SubmissionController,
+    ExamOperationsController, ExamScheduleController, ExamDeviceRecoveryController],
+  providers: [AssessmentService, AssessmentProgramService, ExamScheduleService, ExamOperationsService, ExamDeviceRecoveryService],
   exports: [AssessmentService],
 })
 export class AssessmentModule {}

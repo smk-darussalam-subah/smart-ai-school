@@ -15,7 +15,9 @@ import { requireProgramStaff, programAuthority } from './assessment-program-auth
 import type { ScheduleRequest } from './assessment-program-contract';
 import { readMakeupGradeSnapshot, type ExamMakeupGradeSnapshot } from './exam-makeup-grade';
 import { effectiveExamClose, examDeadline, examDeviceHash, latePublicationState } from './scheduled-exam-runtime';
-import { examRoomKey, examStaffWhere, lockExamPlanning } from './exam-operations.service';
+import {
+  assertNoAgendaProctorConflict, assertNoDirectProctorConflict, examRoomKey, examStaffWhere, lockExamPlanning,
+} from './exam-operations.service';
 
 const managerRoles = ['SUPER_ADMIN', 'WAKA_KURIKULUM'];
 type MakeupCandidate = { fullName: string; gradeId?: string; snapshot?: ExamMakeupGradeSnapshot };
@@ -349,6 +351,7 @@ export class ExamScheduleService {
         if (!examRoomKey(room) || examRoomKey(room).length > 80) throw new BadRequestException('Nama ruang tidak valid.');
         if (!proctorIds.length || await tx.user.count({ where: { id: { in: proctorIds }, ...examStaffWhere } }) !== proctorIds.length)
           throw new ConflictException('Pilih Proktor yang masih aktif.');
+        await assertNoAgendaProctorConflict(tx, { opensAt, closesAt }, proctorIds);
         const roomReserved = await tx.examRoomSlot.findFirst({ where: {
           opensAt: { lt: closesAt }, closesAt: { gt: opensAt },
           OR: [{ roomKey: examRoomKey(room) }, { supervisorId: { in: proctorIds } }],
@@ -377,6 +380,10 @@ export class ExamScheduleService {
       if (!draft) await tx.assessmentSession.update({ where: { id: sessionId }, data: { dueAt: closesAt } });
       const updated = await tx.examSchedule.update({ where: { sessionId },
         data: { opensAt, latestEntryAt, closesAt, room, roomKey: examRoomKey(room), agendaId }, select: examWindowSelect });
+      if (agendaId !== current.agendaId) {
+        await tx.examAgenda.updateMany({ where: { id: { in: [current.agendaId, agendaId].filter((id) => id !== null) } },
+          data: { revision: { increment: 1 } } });
+      }
       await tx.examScheduleRequest.updateMany({ where: { sessionId }, data: {
         opensAt, latestEntryAt, closesAt, room, proctorIds, revision: { increment: 1 },
         examDate: new Date(new Date(opensAt.getTime() + 7 * 3_600_000).toISOString().slice(0, 10)),
@@ -421,9 +428,11 @@ export class ExamScheduleService {
     const schedule = await this.db.examSchedule.findFirst({
       where: { AND: [{ sessionId }, this.scope(user, true)] },
       select: { ...examWindowSelect, proctors: { where: { user: { keycloakId: user.keycloakId, ...examStaffWhere } }, select: { userId: true } },
-        participants: { select: { studentId: true, extraMinutes: true, roomSlotId: true,
-        student: { select: { user: { select: { fullName: true } } } } } },
-        incidents: { orderBy: { createdAt: 'desc' }, take: 30, select: {
+        participants: { select: { studentId: true, extraMinutes: true, roomSlotId: true, attendanceStatus: true,
+        roomSlot: { select: { room: true } },
+        student: { select: { user: { select: { fullName: true } }, class: { select: { name: true } } } },
+        _count: { select: { incidents: { where: { resolvedAt: null } } } } } },
+        incidents: { where: { studentId: null }, orderBy: { createdAt: 'desc' }, take: 30, select: {
           id: true, kind: true, reason: true, decision: true, decisionNote: true, createdAt: true, resolvedAt: true,
         } } },
     });
@@ -431,7 +440,7 @@ export class ExamScheduleService {
     const responses = await this.db.assessmentResponse.findMany({
       where: { sessionId }, select: {
         studentId: true, startedAt: true, submittedAt: true, lastSavedAt: true, lastHeartbeatAt: true,
-        lateSubmissionStatus: true, _count: { select: { integrityEvents: true } },
+        lateSubmissionStatus: true, answeredCount: true, _count: { select: { integrityEvents: true } },
       },
     });
     const states = new Map(responses.map((row) => [row.studentId, row]));
@@ -442,7 +451,11 @@ export class ExamScheduleService {
     const manager = user.roles.some((role) => managerRoles.includes(role));
     const takingAnswers = Boolean(schedule.publishedAt && !schedule.cancelledAt && schedule.session.status === 'active');
     const canDecide = takingAnswers && manager && await this.hasManagerAuthority(user);
-    return { ...data, canDecide, canReport: Boolean(takingAnswers && (canDecide || proctors.length || cohort)),
+    const [questionTotal] = await this.db.$queryRaw<{ count: number }[]>`
+      SELECT CASE WHEN jsonb_typeof(questions) = 'array' THEN jsonb_array_length(questions) ELSE 0 END AS count
+      FROM academic.assessment_sessions WHERE id = ${sessionId}::uuid
+    `;
+    return { ...data, questionCount: questionTotal?.count ?? 0, canDecide, canReport: Boolean(takingAnswers && (canDecide || proctors.length || cohort)),
       canTransfer: takingAnswers && cohort?.canTransfer === true,
       asOf: new Date(), participants: schedule.participants.map((entry) => ({
       ...entry, response: states.get(entry.studentId) ?? null,
@@ -512,7 +525,7 @@ export class ExamScheduleService {
         where: { id: sessionId, status: 'draft', purpose: 'regular', type: 'sumatif',
           teacher: { ...OPERATIONAL_TEACHER_WHERE, user: { ...OPERATIONAL_TEACHER_WHERE.user,
             keycloakId: user.keycloakId } } },
-        select: { teacherId: true, title: true, questions: true, teachingAssignment: { select: { subject: true } } },
+        select: { teacherId: true, title: true, questions: true, weightConfig: true, teachingAssignment: { select: { subject: true } } },
       });
       if (!draft?.teachingAssignment) throw new NotFoundException('Draft sumatif belum tersedia.');
       const snapshots = parseSnapshotQuestions(draft.questions);
@@ -526,11 +539,13 @@ export class ExamScheduleService {
         const { choiceIds: _choiceIds, ...source } = question;
         return source;
       });
-      if (last && JSON.stringify(withoutChoiceIds(latestQuestions)) === JSON.stringify(withoutChoiceIds(snapshots))) {
+      if (last && JSON.stringify(last.weightConfig) === JSON.stringify(draft.weightConfig) &&
+        JSON.stringify(withoutChoiceIds(latestQuestions)) === JSON.stringify(withoutChoiceIds(snapshots))) {
         return { id: last.id, version: last.version };
       }
       return tx.examPackage.create({ data: { ...key,
-        questions: snapshots.map(secureMatchingSnapshot) as Prisma.InputJsonValue, version: (last?.version ?? 0) + 1 },
+        questions: snapshots.map(secureMatchingSnapshot) as Prisma.InputJsonValue,
+        weightConfig: draft.weightConfig ?? Prisma.DbNull, version: (last?.version ?? 0) + 1 },
         select: { id: true, version: true } });
     });
   }
@@ -685,7 +700,7 @@ export class ExamScheduleService {
           durationMinutes: true, gradeTarget: true, academicYear: true, semester: true, teachingAssignmentId: true,
           class: { select: { grade: true, academicYear: true, isActive: true } },
           teachingAssignment: { select: { subject: true, classId: true, teacherId: true, academicYear: true } },
-          examSchedule: { select: { publishedAt: true } }, program: { select: programSelect } },
+          examSchedule: { select: { publishedAt: true, agendaId: true } }, program: { select: programSelect } },
       });
       const assignment = session?.teachingAssignment;
       if (!session?.durationMinutes || session.status !== 'draft' || session.purpose !== 'regular' || session.examSchedule?.publishedAt)
@@ -745,12 +760,19 @@ export class ExamScheduleService {
         cohortGrade = session.class.grade;
         const slots = await this.validatePlacement(tx, sessionId, input.agendaId, cohortGrade, session, opensAt, closesAt, placements, false);
         room = (slots.length === 1 ? slots[0]?.room : null) ?? 'Beberapa ruang';
+      } else {
+        await assertNoAgendaProctorConflict(tx, { opensAt, closesAt }, proctorIds);
       }
       const roomKey = examRoomKey(room);
       if (!roomKey || roomKey.length > 80) throw new BadRequestException('Nama ruang tidak valid.');
       const values = { packageId: pkg.id, room, roomKey, agendaId: input.agendaId ?? null, cohortGrade,
         opensAt, latestEntryAt, closesAt, makeupOfSessionId: input.makeupOfSessionId ?? null };
       await tx.examSchedule.upsert({ where: { sessionId }, create: { sessionId, ...values }, update: values });
+      const priorAgendaId = session.examSchedule?.agendaId ?? null;
+      if (priorAgendaId !== values.agendaId) {
+        await tx.examAgenda.updateMany({ where: { id: { in: [priorAgendaId, values.agendaId].filter((id) => id !== null) } },
+          data: { revision: { increment: 1 } } });
+      }
       await tx.examProctor.deleteMany({ where: { sessionId } });
       if (proctorIds.length) await tx.examProctor.createMany({ data: proctorIds.map((userId) => ({ sessionId, userId })) });
       await tx.examParticipant.deleteMany({ where: { sessionId } });
@@ -774,8 +796,10 @@ export class ExamScheduleService {
       academicYear: period.academicYear, semester: period.semester,
       opensAt: { lte: opensAt }, closesAt: { gte: closesAt },
       proctors: { some: { grade: cohortGrade, user: examStaffWhere } },
-    }, select: { id: true } });
+    }, select: { opensAt: true, closesAt: true,
+      proctors: { where: { grade: cohortGrade }, select: { userId: true } } } });
     if (!schedule) throw new ConflictException('Agenda atau proktor aktif untuk angkatan belum sesuai.');
+    await assertNoDirectProctorConflict(tx, schedule, schedule.proctors.map(({ userId }) => userId));
     const slots = await tx.examRoomSlot.findMany({ where: { id: { in: slotIds }, agendaId,
       opensAt: { lte: opensAt }, closesAt: { gte: closesAt }, supervisor: examStaffWhere },
       select: { id: true, room: true, capacity: true } });
@@ -871,6 +895,7 @@ export class ExamScheduleService {
         await this.validatePlacement(tx, sessionId, draft.agendaId, draft.cohortGrade!, draft.session, opensAt, draft.closesAt,
           new Map(students.map(({ studentId, roomSlotId }) => [studentId, roomSlotId!])), true);
       } else {
+        await assertNoAgendaProctorConflict(tx, { opensAt, closesAt: draft.closesAt }, draft.proctors.map(({ userId }) => userId));
         const roomReserved = await tx.examRoomSlot.findFirst({ where: {
           opensAt: { lt: draft.closesAt }, closesAt: { gt: opensAt }, OR: [
             { roomKey: draft.roomKey }, { supervisorId: { in: draft.proctors.map(({ userId }) => userId) } },
@@ -911,6 +936,7 @@ export class ExamScheduleService {
         } } } : {}),
       }, data: {
         status: 'active', dueAt: draft.closesAt, questions: draft.package.questions as Prisma.InputJsonValue,
+        weightConfig: draft.package.weightConfig ?? Prisma.DbNull,
       } });
       if (activated.count !== 1) throw new ConflictException('Penugasan atau guru ujian sudah berubah. Periksa kembali rencana.');
       const publishedAt = new Date();
@@ -1007,7 +1033,7 @@ export class ExamScheduleService {
         throw new ConflictException('Perangkat atau versi penugasan berubah. Muat ulang rincian.');
       const result = await tx.examParticipant.update({
         where: { sessionId_studentId: { sessionId, studentId: input.studentId } },
-        data: { deviceVersion: { increment: 1 }, deviceHash }, select: { deviceVersion: true },
+        data: { deviceVersion: { increment: 1 }, deviceHash, deviceRecovery: Prisma.DbNull }, select: { deviceVersion: true },
       });
       await this.audit(tx, user, sessionId, 'exam.device.transfer', {
         intentId: input.intentId, studentId: input.studentId, slotId: input.slotId, reason: input.reason,
@@ -1043,7 +1069,7 @@ export class ExamScheduleService {
       await this.lock(tx, sessionId);
       await this.assertManager(tx, user);
       const incident = await tx.examIncident.findFirst({
-        where: { id: incidentId, sessionId, resolvedAt: null, schedule: { cancelledAt: null } },
+        where: { id: incidentId, sessionId, studentId: null, resolvedAt: null, schedule: { cancelledAt: null } },
         select: { id: true, kind: true, createdBy: true, schedule: { select: {
           closesAt: true, session: { select: { status: true } },
         } } },
@@ -1064,7 +1090,7 @@ export class ExamScheduleService {
         if (count) throw new ConflictException('Jawaban yang sudah terkirim tidak dapat dibuka kembali.');
         await tx.examParticipant.updateMany({ where: { sessionId, studentId: { in: input.studentIds } },
           data: input.decision === 'extra_time' ? { extraMinutes: { increment: input.extraMinutes } }
-            : { deviceHash: examDeviceHash(input.newDeviceId!), deviceVersion: { increment: 1 } } });
+            : { deviceHash: examDeviceHash(input.newDeviceId!), deviceVersion: { increment: 1 }, deviceRecovery: Prisma.DbNull } });
       }
       await this.audit(tx, user, sessionId, 'exam.incident.resolve', {
         incidentId, before: roster, decision: input.decision, reason: input.reason,

@@ -6,7 +6,7 @@ export function buildAssessmentSessionCards(input: {
   assessmentSessions: AssessmentSessionData[];
   subject: string;
   classId: string;
-}): TodayClass[] {
+}) {
   return input.assessmentSessions
     .filter((session) => input.subject === 'all' || session.module?.subject === input.subject)
     .filter((session) => input.classId === 'all' || session.classId === input.classId)
@@ -21,6 +21,13 @@ export function buildAssessmentSessionCards(input: {
       isNow: false,
       moduleId: session.moduleId ?? session.module?.id,
       assessmentSessionId: session.id,
+      assessmentTitle: session.title,
+      assessmentStatus: session.status,
+      assessmentTime: session.examSchedule?.opensAt ?? session.startedAt ?? session.createdAt,
+    } satisfies TodayClass & {
+      assessmentTitle: string;
+      assessmentStatus: AssessmentSessionData['status'];
+      assessmentTime?: string;
     }));
 }
 

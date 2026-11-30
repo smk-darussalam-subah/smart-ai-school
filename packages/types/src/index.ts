@@ -146,6 +146,7 @@ export interface AssessmentQuestionSelection {
 import type { AssessmentEssayAnswer } from './assessment-essay';
 export * from './assessment-essay';
 export * from './assessment-option';
+export * from './assessment-weights';
 
 export type AssessmentAnswerValue =
   | { type: 'multiple_choice'; optionId: string }

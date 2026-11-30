@@ -1,3 +1,4 @@
+import { regularKbmInterruption } from '../common/helpers/regular-kbm-calendar';
 import {
   BadRequestException,
   ConflictException,
@@ -96,14 +97,14 @@ export class StudentSessionAttendanceService {
       await tx.academicCalendar.findFirst({
         where: {
           academicYearId: session.academicYearId,
-          type: { in: ['holiday', 'break'] },
+          ...regularKbmInterruption,
           startDate: { lte: session.serviceDate },
           endDate: { gte: session.serviceDate },
         },
         select: { id: true },
       })
     )
-      throw new ConflictException('Tanggal sesi merupakan hari libur sekolah');
+      throw new ConflictException('KBM reguler dijeda pada tanggal sesi ini');
     const slots = sessionJpSlots(session);
     if (!slots.length) throw new ConflictException('Rentang JP sesi belum dapat diverifikasi');
     return { session, slots, actor };
@@ -426,7 +427,7 @@ export class StudentSessionAttendanceService {
         const holidays = await tx.academicCalendar.findMany({
           where: {
             academicYearId: { in: [...new Set(sessions.map((s) => s.academicYearId))] },
-            type: { in: ['holiday', 'break'] },
+            ...regularKbmInterruption,
             startDate: { lte: to },
             endDate: { gte: from },
           },

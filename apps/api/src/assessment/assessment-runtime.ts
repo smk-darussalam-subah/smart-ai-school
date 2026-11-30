@@ -243,6 +243,14 @@ export function validateAnswersForSnapshot(
   }
 }
 
+export function countSavedAnswers(answers: AssessmentAnswerMap): number {
+  return Object.values(answers).filter(answer => {
+    if (answer.type === 'essay') return Boolean(answer.text.trim() || answer.photoIds?.length);
+    if (answer.type === 'matching') return Object.keys(answer.pairs).length > 0;
+    return true;
+  }).length;
+}
+
 export function scoreAnswers(
   answers: AssessmentAnswerMap,
   questions: StoredQuestionSnapshot[],
@@ -264,8 +272,11 @@ export function scoreAnswers(
     if (question.type === 'essay') {
       const scored = previousManual.get(question.id);
       if (scored) {
-        earned += scored.points;
-        itemScores.push(scored);
+        const current = scored.maxPoints !== question.points && scored.scorePct !== null
+          ? { ...scored, maxPoints: question.points, points: Math.round(scored.scorePct * question.points) / 100 }
+          : scored;
+        earned += current.points;
+        itemScores.push(current);
       } else {
         manualPendingCount++;
         itemScores.push({

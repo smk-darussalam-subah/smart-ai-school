@@ -1,3 +1,4 @@
+import { regularKbmInterruption } from '../common/helpers/regular-kbm-calendar';
 import { ConflictException, Injectable, MessageEvent, NotFoundException } from '@nestjs/common';
 import { Observable } from 'rxjs';
 import { DisplayDeviceProfile, Prisma } from '@prisma/client';
@@ -164,13 +165,14 @@ export class OperationalMonitoringService {
       const serviceDate = this.asDate(date);
       const holiday = await this.prisma.academicCalendar.findFirst({
         where: {
-          type: { in: ['holiday', 'break'] },
+          ...regularKbmInterruption,
           startDate: { lte: serviceDate },
           endDate: { gte: serviceDate },
           academicYear: { startDate: { lte: serviceDate }, endDate: { gte: serviceDate } },
         },
-        select: { id: true },
+        select: { id: true, kbmSuspended: true },
       });
+      if (holiday?.kbmSuspended) return { state: 'OUTSIDE', label: 'Periode ujian · KBM reguler dijeda' };
       if (holiday || serviceDate.getUTCDay() === 0)
         return { state: 'HOLIDAY', label: 'Hari libur' };
       const bell = await this.bells.resolveForDate(serviceDate, 'SCHOOL');
