@@ -2312,12 +2312,48 @@ model ExamAgenda {
   opensAt      DateTime  @map("opens_at") @db.Timestamptz(3)
   closesAt     DateTime  @map("closes_at") @db.Timestamptz(3)
   revision     Int       @default(0)
+  roomPatternId String?  @map("room_pattern_id") @db.Uuid
+  roomPatternRevision Int? @map("room_pattern_revision")
+  roomPattern  ExamRoomPatternRevision? @relation(fields: [roomPatternId, roomPatternRevision], references: [patternId, revision], onDelete: Restrict)
   schedules    ExamSchedule[]
   slots        ExamRoomSlot[]
   proctors     ExamCohortProctor[]
 
   @@index([opensAt, closesAt])
+  @@index([roomPatternId, roomPatternRevision])
   @@map("exam_agendas")
+  @@schema("academic")
+}
+
+model ExamRoomPattern {
+  id           String    @id @db.Uuid
+  academicYear String    @map("academic_year") @db.VarChar(9)
+  semester     Int
+  name         String    @db.VarChar(120)
+  nameKey      String    @map("name_key") @db.VarChar(240)
+  revision     Int
+  updatedAt    DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  revisions    ExamRoomPatternRevision[]
+
+  @@unique([academicYear, semester, nameKey])
+  @@map("exam_room_patterns")
+  @@schema("academic")
+}
+
+model ExamRoomPatternRevision {
+  patternId  String   @map("pattern_id") @db.Uuid
+  revision   Int
+  name       String   @db.VarChar(120)
+  startsOn   DateTime @map("starts_on") @db.Date
+  endsOn     DateTime @map("ends_on") @db.Date
+  layout     Json
+  createdBy  String   @map("created_by") @db.VarChar(255)
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  pattern    ExamRoomPattern @relation(fields: [patternId], references: [id], onDelete: Restrict)
+  agendas    ExamAgenda[]
+
+  @@id([patternId, revision])
+  @@map("exam_room_pattern_revisions")
   @@schema("academic")
 }
 
@@ -2523,6 +2559,7 @@ model ExamParticipant {
   makeupGradeSnapshot Json? @map("makeup_grade_snapshot")
   schedule      ExamSchedule @relation(fields: [sessionId], references: [sessionId], onDelete: Restrict)
   student       Student @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  printIdentity ExamParticipantPrintIdentity?
   makeupSourceGrade Grade? @relation(fields: [makeupSourceGradeId], references: [id], onDelete: Restrict)
 
   @@id([sessionId, studentId])
@@ -2531,6 +2568,22 @@ model ExamParticipant {
   @@index([roomSlotId, sessionId])
   @@index([rosterClassId])
   @@map("exam_participants")
+  @@schema("academic")
+}
+
+model ExamParticipantPrintIdentity {
+  sessionId     String @map("session_id") @db.Uuid
+  studentId     String @map("student_id") @db.Uuid
+  nis           String @db.VarChar(20)
+  fullName      String @map("full_name") @db.VarChar(255)
+  className     String @map("class_name")
+  number        String? @map("participant_number") @db.VarChar(64)
+  seat          String? @map("seat_label") @db.VarChar(16)
+  originalRoomSlotId String @map("original_room_slot_id") @db.Uuid
+  participant   ExamParticipant @relation(fields: [sessionId, studentId], references: [sessionId, studentId], onDelete: Cascade)
+
+  @@id([sessionId, studentId])
+  @@map("exam_participant_print_identities")
   @@schema("academic")
 }
 

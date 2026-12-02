@@ -15,6 +15,7 @@ import { ExamScheduleController } from './exam-schedule.controller';
 
 import { ExamOperationsController } from './exam-operations.controller';
 import { ExamOperationsService } from './exam-operations.service';
+import { ExamAgendaPlanningService } from './exam-agenda-planning.service';
 import { ExamDeviceRecoveryController } from './exam-device-recovery.controller';
 import { ExamDeviceRecoveryService } from './exam-device-recovery.service';
 
@@ -22,7 +23,7 @@ import { ExamDeviceRecoveryService } from './exam-device-recovery.service';
   imports: [PrismaModule, PermissionModule, AuthModule, NotificationModule, AcademicPeriodModule],
   controllers: [AssessmentController, AssessmentProgramController, RemedialController, SubmissionController,
     ExamOperationsController, ExamScheduleController, ExamDeviceRecoveryController],
-  providers: [AssessmentService, AssessmentProgramService, ExamScheduleService, ExamOperationsService, ExamDeviceRecoveryService],
+  providers: [AssessmentService, AssessmentProgramService, ExamScheduleService, ExamOperationsService, ExamAgendaPlanningService, ExamDeviceRecoveryService],
   exports: [AssessmentService],
 })
 export class AssessmentModule {}

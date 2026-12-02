@@ -4,11 +4,13 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { AssessmentRequestError, assessmentRequest } from './assessment-program-client';
 import { RoomPlacementFields, type RoomSlot, type ExamRoomAssignment } from './ExamOperationsPanel';
+import { ExamAgendaPrintControls } from './ExamAgendaPrintControls';
 import { examControl, examDate, examSurface, examTime, getDraftPublicationState, getExamPhase, statusLabel, useExamServerClock, type Exam } from './ExamScheduleList';
 
 type Staff = { id: string; fullName: string };
 type Detail = Exam & { version: string; proctors: Staff[]; canReschedule: boolean; canClose: boolean; accepted: number;
-  roster: Staff[]; cohortProctor: string | null; rooms: { room: string; supervisor: string | null }[];
+  roster: Staff[]; cohortProctor: string | null; rooms: { id: string; room: string; supervisor: string | null }[];
+  canPrintAgenda: boolean;
   asOf: string; started: number; latePublication: 'upcoming' | 'ready' | 'reschedule' | null };
 const wibInput = (value: string) => new Date(Date.parse(value) + 7 * 3_600_000).toISOString().slice(0, 16);
 const format = (value: string) => examDate.format(new Date(value)) + ', ' + examTime.format(new Date(value)) + ' WIB';
@@ -149,7 +151,7 @@ function RescheduleFields({ detail, onPlacement }: {
 }
 
 export function ExamScheduleDetails({ exam, student, initialAction, onClose, onSaved, restoreFocus }: {
-  exam: Exam; student: boolean; initialAction?: 'publish' | 'edit'; onClose: () => void; onSaved: (message: string, day?: string) => void; restoreFocus: () => void;
+  exam: Pick<Exam, 'sessionId'>; student: boolean; initialAction?: 'publish' | 'edit'; onClose: () => void; onSaved: (message: string, day?: string) => void; restoreFocus: () => void;
 }) {
   const [detail, setDetail] = useState<Detail>();
   const [mode, setMode] = useState<'read' | 'edit' | 'close' | 'publish'>('read');
@@ -235,7 +237,7 @@ export function ExamScheduleDetails({ exam, student, initialAction, onClose, onS
     <DialogContent className={`max-h-[85dvh] w-[calc(100%_-_1.5rem)] max-w-2xl overflow-y-auto ${examSurface}`}
       closeDisabled={busy} onCloseAutoFocus={(event) => { event.preventDefault(); restoreFocus(); }}>
       <DialogTitle>{mode === 'publish' ? 'Terbitkan sekarang?' : 'Detail jadwal'}</DialogTitle>
-      <DialogDescription>{detail?.session.title ?? exam.session.title}</DialogDescription>
+      <DialogDescription>{detail?.session.title ?? 'Rincian sesi ujian'}</DialogDescription>
       {loading && <p role="status" className="text-sm">Memuat detail jadwal…</p>}
       {error && <p role="alert" className="text-sm text-rose-700 dark:text-rose-200">{error}</p>}
       {error && !detail && <button type="button" className={examControl} onClick={() => {
@@ -272,6 +274,8 @@ export function ExamScheduleDetails({ exam, student, initialAction, onClose, onS
           </button>}
           {detail.canClose && <button type="button" className={primary} onClick={() => { setMode('close'); setError(''); }}>Tutup penerimaan jawaban</button>}
         </div>}
+        {mode === 'read' && detail.canPrintAgenda && detail.agendaId &&
+          <ExamAgendaPrintControls agendaId={detail.agendaId} rooms={detail.rooms} />}
         {mode !== 'read' && <form className="space-y-3" onSubmit={review}>
           <fieldset disabled={busy || summary !== null} className="space-y-3">
             {mode === 'edit' ? <RescheduleFields detail={detail} onPlacement={setPlacement} /> : mode === 'publish'

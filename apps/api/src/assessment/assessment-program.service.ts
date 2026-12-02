@@ -7,7 +7,7 @@ import { assertFreshMutationAuthority } from '../common/helpers/identity-mutatio
 import { OPERATIONAL_TEACHER_WHERE } from '../common/helpers/operational-teacher';
 import { PermissionsService } from '../permissions/permissions.service';
 import { PrismaService } from '../prisma/prisma.service';
-import type { ProgramDraft, ProgramKind, ProgramProfile } from './assessment-program-contract';
+import type { ProgramDraft, ProgramKind, ProgramKindChange, ProgramKindList, ProgramProfile } from './assessment-program-contract';
 import { programAuthority, requireProgramStaff } from './assessment-program-authority';
 import { assertSecureStudentQuestions, parseSnapshotQuestions } from './assessment-runtime';
 import { AssessmentService } from './assessment.service';
@@ -19,6 +19,20 @@ const activeStudent = {
   user: { isActive: true, deletedAt: null, role: 'SISWA' },
 } satisfies Prisma.StudentWhereInput;
 const kindSelect = { id: true, name: true, version: true, category: true, allowsGrade: true } satisfies Prisma.AssessmentKindSelect;
+const managedKindSelect = { ...kindSelect, active: true, createdById: true,
+  _count: { select: { programs: true } } } satisfies Prisma.AssessmentKindSelect;
+type ManagedKind = Prisma.AssessmentKindGetPayload<{ select: typeof managedKindSelect }>;
+const kindRow = ({ createdById, _count, ...kind }: ManagedKind) => ({
+  ...kind, builtIn: !createdById || kind.category !== 'custom', inUse: _count.programs > 0,
+});
+
+function kindName(value: string) {
+  const name = value.normalize('NFKC').replace(/\s+/g, ' ').trim();
+  const nameKey = name.toLocaleLowerCase('id-ID');
+  if (name.length < 3 || name.length > 80 || nameKey.length > 100)
+    throw new BadRequestException('Nama jenis asesmen harus 3–80 karakter.');
+  return { name, nameKey };
+}
 const packageSelect = { id: true, title: true, subject: true, version: true, sharedForPrograms: true } satisfies Prisma.ExamPackageSelect;
 const programSelect = {
   id: true, ownerId: true, sessionId: true, kind: { select: kindSelect },
@@ -39,10 +53,10 @@ export class AssessmentProgramService {
     private readonly permissions: PermissionsService, private readonly assessments: AssessmentService) {}
 
   private async audit(tx: Prisma.TransactionClient, user: AuthUser, resourceId: string, action: string,
-    metadata: Prisma.InputJsonObject) {
+    metadata: Prisma.InputJsonObject, method = 'POST') {
     await tx.auditLog.create({ data: {
       action, actorId: user.keycloakId, actorRoles: user.roles, resourceType: 'AssessmentProgram',
-      resourceId, method: 'POST', path: '/assessment-programs', statusCode: 200, outcome: 'success', metadata,
+      resourceId, method, path: '/assessment-programs', statusCode: 200, outcome: 'success', metadata,
     } });
   }
 
@@ -93,15 +107,12 @@ export class AssessmentProgramService {
       canProfile: row.kind.category === 'profile' && row.ownerId === actor.id && counselor }));
   }
 
-  async createKind(input: ProgramKind, user: AuthUser) {
-    const name = input.name.normalize('NFKC').replace(/\s+/g, ' ');
-    const nameKey = name.toLocaleLowerCase('id-ID');
-    if (name.length < 3 || name.length > 80 || nameKey.length > 100)
-      throw new BadRequestException('Nama jenis asesmen harus 3–80 karakter.');
+  async createKind(input: ProgramKind, user: AuthUser, managed = false) {
+    const { name, nameKey } = kindName(input.name);
     return this.db.$transaction(async (tx) => {
       const actor = await requireProgramStaff(tx, user, true);
-      if (input.allowsGrade && !(await programAuthority(tx, this.permissions, user, actor)).manager)
-        throw new ForbiddenException('Hanya pengelola akademik dapat menetapkan jenis yang bisa masuk nilai akhir.');
+      if ((managed || input.allowsGrade) && !(await programAuthority(tx, this.permissions, user, actor)).manager)
+        throw new ForbiddenException('Hanya pengelola akademik berizin yang dapat melakukan tindakan ini.');
       const created = await tx.assessmentKind.create({ data: { name, nameKey, createdById: actor.id, allowsGrade: input.allowsGrade },
         select: kindSelect }).catch((error: unknown) => {
         if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')
@@ -110,6 +121,70 @@ export class AssessmentProgramService {
       });
       await this.audit(tx, user, created.id, 'assessment-kind.create', { name, allowsGrade: input.allowsGrade });
       return created;
+    });
+  }
+
+  private async assertKindManager(db: Prisma.TransactionClient, user: AuthUser) {
+    const actor = await requireProgramStaff(db, user);
+    if (!(await programAuthority(db, this.permissions, user, actor)).manager)
+      throw new ForbiddenException('Anda tidak memiliki izin mengelola jenis asesmen.');
+  }
+
+  private async kindRevision(db: Prisma.TransactionClient, item: ManagedKind) {
+    // The audit count keeps the revision distinct even if the visible state changes back.
+    const changes = await db.auditLog.count({ where: { resourceType: 'AssessmentProgram', resourceId: item.id,
+      action: 'assessment-kind.update', outcome: 'success' } });
+    return createHash('sha256').update(JSON.stringify([item, changes])).digest('hex');
+  }
+
+  async manageKinds({ q, after }: ProgramKindList, user: AuthUser) {
+    await this.assertKindManager(this.db, user);
+    const search = q.normalize('NFKC').toLocaleLowerCase('id-ID');
+    const filter = { nameKey: { contains: search } };
+    if (after && !await this.db.assessmentKind.findFirst({ where: { ...filter, id: after }, select: { id: true } }))
+      throw new BadRequestException('Daftar jenis berubah. Muat ulang pencarian.');
+    const rows = await this.db.assessmentKind.findMany({ where: { ...filter, ...(after && { id: { gt: after } }) },
+      orderBy: { id: 'asc' }, take: 31, select: managedKindSelect });
+    return { rows: rows.slice(0, 30).map(kindRow), nextCursor: rows.length > 30 ? rows[29]?.id ?? null : null };
+  }
+
+  async manageKind(id: string, user: AuthUser) {
+    await this.assertKindManager(this.db, user);
+    const row = await this.db.assessmentKind.findUnique({ where: { id }, select: managedKindSelect });
+    if (!row) throw new NotFoundException('Jenis asesmen tidak tersedia.');
+    return { ...kindRow(row), revision: await this.kindRevision(this.db, row) };
+  }
+
+  async changeKind(id: string, revision: string, user: AuthUser, change?: ProgramKindChange['change']) {
+    return this.db.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM academic.assessment_kinds WHERE id = ${id}::uuid FOR UPDATE`;
+      await assertFreshMutationAuthority(tx, this.permissions, user.keycloakId,
+        'academic.schedule.edit', ['SUPER_ADMIN'], ['WAKA_KURIKULUM']);
+      const row = await tx.assessmentKind.findUnique({ where: { id }, select: managedKindSelect });
+      if (!row) throw new NotFoundException('Jenis asesmen tidak tersedia.');
+      if (await this.kindRevision(tx, row) !== revision)
+        throw new ConflictException('Jenis asesmen sudah berubah. Buka kembali rincian.');
+      const before = kindRow(row);
+      if (before.builtIn) throw new ConflictException('Jenis bawaan dilindungi.');
+      if (before.inUse && change?.action !== 'visibility')
+        throw new ConflictException('Jenis yang sudah dipakai hanya dapat diaktifkan atau dinonaktifkan.');
+      if (!change) {
+        await tx.assessmentKind.delete({ where: { id } });
+        await this.audit(tx, user, id, 'assessment-kind.delete', { before }, 'DELETE');
+        return { id };
+      }
+      const data = change.action === 'rename' ? kindName(change.name) : { active: change.active };
+      if ('nameKey' in data && await tx.assessmentKind.findFirst({
+        where: { nameKey: data.nameKey, id: { not: id } }, select: { id: true },
+      })) throw new ConflictException('Jenis asesmen dengan nama tersebut sudah ada.');
+      const after = kindRow(await tx.assessmentKind.update({ where: { id }, data, select: managedKindSelect })
+        .catch((error: unknown) => {
+          if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')
+            throw new ConflictException('Jenis asesmen dengan nama tersebut sudah ada.');
+          throw error;
+        }));
+      await this.audit(tx, user, id, 'assessment-kind.update', { before, after }, 'PUT');
+      return after;
     });
   }
 
@@ -132,6 +207,7 @@ export class AssessmentProgramService {
     return this.db.$transaction(async (tx) => {
       await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${'assessment-program:' + user.keycloakId + ':' + input.requestId}, 0))`);
       await this.period.assertWritablePeriodWithCutoverLock(tx, input);
+      await tx.$queryRaw`SELECT id FROM academic.assessment_kinds WHERE id = ${input.kindId}::uuid FOR SHARE`;
       const actor = await requireProgramStaff(tx, user, true);
       const identity = { ownerId: actor.id, requestId: input.requestId };
       const existing = await tx.assessmentProgram.findUnique({ where: { ownerId_requestId: identity },
