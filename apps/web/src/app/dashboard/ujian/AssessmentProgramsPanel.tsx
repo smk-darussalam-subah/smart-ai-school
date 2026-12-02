@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { useRouter } from 'next/navigation';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { PublishNowFields } from './ExamScheduleDetails';
-import { draftPublicationNotice, examSurface, getDraftPublicationState, useExamServerClock } from './ExamScheduleList';
+import { draftPublicationNotice, examDate, examSurface, getDraftPublicationState, useExamServerClock } from './ExamScheduleList';
 import { AssessmentProfiles, ProgramProfileEditor } from './AssessmentProfiles';
 import { AssessmentRequestError, assessmentRequest, programButton, programField, programPanel as box, programPrimary } from './assessment-program-client';
 
@@ -25,6 +25,8 @@ type Request = {
   room: string | null; opensAt: string | null; latestEntryAt: string | null; closesAt: string | null;
   proctorIds: string[]; missing: string[]; status: string; canEdit: boolean; canPublish: boolean; publishedAt: string | null;
   asOf?: string; durationMinutes: number | null; canPublishNow?: boolean; hasPlan?: boolean;
+  source?: 'program' | 'studio'; scheduledOpensAt?: string | null; boundPackageId?: string | null;
+  activeParticipants: number; rosterVersion: string; classLabel: string | null;
 };
 type Staff = { id: string; fullName: string };
 type Draft = { id: string; title: string; class: { name: string } | null };
@@ -290,11 +292,14 @@ function ScheduleForm({ sessionId, title, item, pkg, busy, run, onSaved, onCance
   </form>;
 }
 
-export function AssessmentProgramsPanel({ student, canAuthor, onPublished }: {
-  student: boolean; canAuthor: boolean; onPublished: () => void;
+export function AssessmentProgramsPanel({ student, canAuthor, onPublished, part, startOpen, catalogVersion = 0, onSeeSchedule, canManageCatalog }: {
+  student: boolean; canAuthor: boolean; onPublished: (opensAt?: string) => void;
+  part?: 'requests' | 'programs'; startOpen?: boolean; catalogVersion?: number;
+  canManageCatalog?: boolean;
+  onSeeSchedule?: (sessionId: string, opensAt: string, trigger: HTMLButtonElement) => void;
 }) {
   const router = useRouter();
-  const [show, setShow] = useState(false);
+  const [show, setShow] = useState(Boolean(part || startOpen));
   const [hydrated, setHydrated] = useState(false);
   const [options, setOptions] = useState<Options>();
   const [programs, setPrograms] = useState<Program[]>([]);
@@ -302,7 +307,9 @@ export function AssessmentProgramsPanel({ student, canAuthor, onPublished }: {
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [editing, setEditing] = useState('');
   const scheduleTrigger = useRef<HTMLElement | null>(null);
-  const [publishTarget, setPublishTarget] = useState<{ sessionId: string; revision: number }>();
+  const [publishTarget, setPublishTarget] = useState<{
+    sessionId: string; revision: number; rosterVersion: string; mode: 'scheduled' | 'now';
+  }>();
   const [publishError, setPublishError] = useState('');
   const publishTrigger = useRef<HTMLButtonElement>(null);
   const [notice, setNotice] = useState('');
@@ -311,16 +318,19 @@ export function AssessmentProgramsPanel({ student, canAuthor, onPublished }: {
   const [kindName, setKindName] = useState('');
   const [academicKind, setAcademicKind] = useState(false);
   const work = useRef(false);
+  const requestPath = 'exam-schedule/requests' +
+    (part ? '?source=' + (part === 'programs' ? 'program' : 'studio') : '');
   const reloadRequests = useCallback(async () =>
-    setRequests(await assessmentRequest<Request[]>('exam-schedule/requests')), []);
+    setRequests(await assessmentRequest<Request[]>(requestPath)), [requestPath]);
   const reload = useCallback(async () => {
     const [setup, list, pending, regular] = await Promise.all([
-      assessmentRequest<Options>('assessment-programs/options'), assessmentRequest<Program[]>('assessment-programs'),
-      assessmentRequest<Request[]>('exam-schedule/requests'),
-      canAuthor ? assessmentRequest<{ drafts: Draft[] }>('exam-schedule/options') : Promise.resolve({ drafts: [] }),
+      part === 'requests' ? Promise.resolve(undefined) : assessmentRequest<Options>('assessment-programs/options'),
+      part === 'requests' ? Promise.resolve([]) : assessmentRequest<Program[]>('assessment-programs'),
+      assessmentRequest<Request[]>(requestPath),
+      canAuthor && part !== 'programs' ? assessmentRequest<{ drafts: Draft[] }>('exam-schedule/options') : Promise.resolve({ drafts: [] }),
     ]);
     setOptions(setup); setPrograms(list); setRequests(pending); setDrafts(regular.drafts);
-  }, [canAuthor]);
+  }, [canAuthor, part, requestPath]);
 
   const run = useCallback((operation: () => Promise<void>) => {
     if (work.current) return;
@@ -331,9 +341,11 @@ export function AssessmentProgramsPanel({ student, canAuthor, onPublished }: {
   }, []);
   useEffect(() => {
     setHydrated(true);
-    if (!student) void reloadRequests().catch((failure: unknown) =>
+    if (student) return;
+    if (show) run(reload);
+    else if (!part) void reloadRequests().catch((failure: unknown) =>
       setError(failure instanceof Error ? failure.message : 'Pengajuan belum dapat dibaca.'));
-  }, [student, reloadRequests]);
+  }, [student, show, part, reload, reloadRequests, run, catalogVersion]);
 
   const openSchedule = (id: string, trigger: HTMLElement) => {
     scheduleTrigger.current = trigger;
@@ -346,35 +358,44 @@ export function AssessmentProgramsPanel({ student, canAuthor, onPublished }: {
     if (trigger) requestAnimationFrame(() => { if (trigger.isConnected) trigger.focus(); });
   };
 
-  const outstanding = requests.filter((item) => item.status === 'draft' && item.missing.length > 0).length;
   const request = requests.find(({ sessionId }) => sessionId === editing);
   const program = programs.find(({ sessionId }) => sessionId === editing);
-  const canEdit = editing && (!request || request.canEdit);
-  const watchRequests = show && requests.some((row) => row.canPublish && !row.hasPlan && row.opensAt);
+  const canEdit = editing && (request ? request.canEdit && !request.hasPlan :
+    program ? program.owned && program.session.status === 'draft' && !program.session.examSchedule : drafts.some(({ id }) => id === editing));
+  const visibleRequests = requests;
+  const outstanding = visibleRequests.filter(item => item.status === 'draft' && !item.hasPlan && item.missing.length > 0).length;
+  const watchRequests = show && visibleRequests.some((row) => row.canPublish && !row.hasPlan && row.opensAt);
   const clock = useExamServerClock(watchRequests ? requests[0]?.asOf : undefined);
   if (student) return <AssessmentProfiles />;
   const publishRequest = requests.find((row) => row.sessionId === publishTarget?.sessionId &&
-    row.revision === publishTarget?.revision && row.canPublishNow && !row.hasPlan);
+    row.revision === publishTarget.revision && row.rosterVersion === publishTarget.rosterVersion &&
+    row.canPublish && !row.hasPlan && (publishTarget.mode === 'scheduled' || row.canPublishNow));
   const requestPublication = (row: Request) => row.opensAt && row.latestEntryAt && row.closesAt
     ? getDraftPublicationState(clock, row.opensAt, row.latestEntryAt, row.closesAt, row.durationMinutes) : null;
-  const canConfirmNow = publishRequest && requestPublication(publishRequest) === 'ready';
+  const immediate = publishTarget?.mode === 'now';
+  const canConfirm = publishRequest && requestPublication(publishRequest) === (immediate ? 'ready' : 'upcoming');
+  const scheduleEditor = canEdit && <ScheduleForm key={editing + ':' + (request?.revision ?? 0)} sessionId={editing}
+    title={request?.title ?? program?.session.title ?? drafts.find(({ id }) => id === editing)?.title}
+    item={request} pkg={program?.package.id ?? request?.boundPackageId ?? undefined}
+    busy={busy} run={run} onCancel={closeSchedule}
+    onSaved={() => { closeSchedule(); void reloadRequests().catch(() => setError('Pengajuan tersimpan. Muat ulang daftar.')); setNotice('Pengajuan jadwal tersimpan.'); }} />;
 
   return <section id="program-asesmen" className={box}>
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <div><h2 className="font-semibold">Program asesmen dan pengajuan jadwal</h2>
-        {outstanding > 0 && <p className="text-sm">{outstanding} pengajuan perlu dilengkapi</p>}
+      <div><h2 className="font-semibold">{part === 'requests' ? 'Pengajuan Guru' : part === 'programs' ? 'Program asesmen' : 'Program asesmen dan pengajuan jadwal'}</h2>
+        {outstanding > 0 && part !== 'programs' && <p className="text-sm">{outstanding} pengajuan perlu dilengkapi</p>}
       </div>
-      <button type="button" className={programButton} aria-expanded={show} disabled={!hydrated} onClick={() => {
-        setShow(!show);
-        if (!show) run(reload);
-      }}>{show ? 'Tutup program asesmen' : 'Buka program asesmen'}</button>
+      {!part && <button type="button" className={programButton} aria-expanded={show} disabled={!hydrated} onClick={() => setShow(!show)}>
+        {show ? 'Tutup program asesmen' : 'Buka program asesmen'}</button>}
+      {part && <button type="button" className={programButton} disabled={busy} onClick={() => run(reload)}>Muat ulang sumber</button>}
     </div>
     {error && <p role="alert" className="rounded-lg bg-amber-50 p-2 text-sm text-amber-900">{error}</p>}
     {notice && <p role="status" className="text-sm">{notice}</p>}
-    {show && !options && <p role="status">Memuat pilihan program…</p>}
-    {show && options && <>
-      <p className="text-sm">TA {options.academicYear ?? 'belum aktif'} · Semester {options.semester ?? '—'}</p>
-      <details className={box}>
+    {show && busy && !options && <p role="status">Memuat sumber asesmen…</p>}
+    {show && (part === 'requests' || options) && <>
+      {options && <p className="text-sm">TA {options.academicYear ?? 'belum aktif'} · Semester {options.semester ?? '—'}</p>}
+      {scheduleEditor}
+      {part !== 'requests' && !canManageCatalog && options && <details className={box}>
         <summary className="cursor-pointer font-semibold">Tambah jenis asesmen</summary>
         <form onSubmit={(event) => {
           event.preventDefault();
@@ -387,8 +408,8 @@ export function AssessmentProgramsPanel({ student, canAuthor, onPublished }: {
           {options.canDefineAcademicKind && <label className="flex min-h-11 items-center gap-2 text-sm"><input type="checkbox" checked={academicKind} onChange={(e) => setAcademicKind(e.target.checked)} /> Jenis ini dapat masuk penilaian akhir</label>}
           <button className={programPrimary} disabled={busy}>Simpan jenis asesmen</button>
         </form>
-      </details>
-      {canAuthor && options.packages.some(({ owned }) => owned) && <details className={box}>
+      </details>}
+      {part !== 'requests' && canAuthor && options?.packages.some(({ owned }) => owned) && <details className={box}>
         <summary className="cursor-pointer font-semibold">Bagikan versi paket untuk kegiatan sekolah</summary>
         {options.packages.filter(({ owned }) => owned).map((item) => <div className="flex flex-wrap items-center gap-2" key={item.id}>
           <span className="text-sm">{item.title} · v{item.version}</span>
@@ -398,15 +419,19 @@ export function AssessmentProgramsPanel({ student, canAuthor, onPublished }: {
           })}>{item.sharedForPrograms ? 'Hentikan berbagi' : 'Bagikan paket'}</button>
         </div>)}
       </details>}
+      {part !== 'requests' && options && <details className={part ? box : undefined} open={!part || undefined}>
+      <summary className="flex min-h-11 cursor-pointer items-center font-semibold">Buat program asesmen</summary>
       <DraftForm options={options} busy={busy} run={run} onCreated={(id) => {
         setEditing(id); void reload().catch(() => setError('Draf tersimpan. Buka kembali panel untuk membaca draf.'));
         setNotice('Draf tersimpan. Lengkapi rincian yang sudah diketahui untuk mengajukan jadwal.');
-      }} />
-      {programs.length > 0 && <ul className="space-y-2" aria-label="Draf dan program asesmen">
+      }} /></details>}
+      {part !== 'requests' && programs.length > 0 && <ul className="space-y-2" aria-label="Draf dan program asesmen">
         {programs.map((row) => <li className={box} key={row.id}>
           <p className="font-semibold">{row.session.title}</p>
           <p className="text-sm">{row.kind.name} · {row.classes.length} rombel · {row.session.gradeTarget ? row.session.gradeTarget.toUpperCase() : 'Hasil terpisah'}</p>
-          {row.owned && row.session.status === 'draft' && <button type="button" className={programButton} onClick={(event) => openSchedule(row.sessionId, event.currentTarget)}>Atur jadwal {row.session.title}</button>}
+          {row.session.status === 'draft' && !row.session.examSchedule &&
+            row.owned && !requests.some(item => item.sessionId === row.sessionId) &&
+            <button type="button" className={programButton} onClick={(event) => openSchedule(row.sessionId, event.currentTarget)}>Atur jadwal {row.session.title}</button>}
           {row.owned && row.session.status === 'active' && row.session.examSchedule && <button type="button" className={programButton} disabled={busy} onClick={() => run(async () => {
               await assessmentRequest('assessment-programs/' + row.id + '/complete', 'POST');
               await reload(); setNotice('Asesmen selesai.');
@@ -414,14 +439,15 @@ export function AssessmentProgramsPanel({ student, canAuthor, onPublished }: {
           {row.owned && row.session.status === 'completed' && (row.kind.category !== 'profile' || row.canProfile) && <ProgramProfileEditor id={row.id} profile={row.canProfile} separate={!row.session.gradeTarget} />}
         </li>)}
       </ul>}
-      {drafts.length > 0 && <label className="grid gap-1 text-sm">Ajukan jadwal draf Studio<select className={programField} value={drafts.some(({ id }) => id === editing) ? editing : ''} onChange={(e) => openSchedule(e.target.value, e.currentTarget)}>
+      {part !== 'programs' && drafts.length > 0 && <label className="grid gap-1 text-sm">Ajukan jadwal draf Studio<select className={programField} value={drafts.some(({ id }) => id === editing) ? editing : ''} onChange={(e) => openSchedule(e.target.value, e.currentTarget)}>
         <option value="">Pilih draf</option>{drafts.map((row) => <option value={row.id} key={row.id}>{row.title} · {row.class?.name}</option>)}
       </select></label>}
-      <h3 className="font-semibold">Pengajuan jadwal</h3>
-      {!requests.length && <p className="text-sm">Belum ada pengajuan.</p>}
+      {part !== 'requests' && <h3 className="font-semibold">Pengajuan jadwal</h3>}
+      {!busy && !error && !visibleRequests.length && <p className="text-sm">Belum ada pengajuan.</p>}
       <ul className="space-y-2" aria-label="Pengajuan jadwal ujian">
-        {requests.map((row) => {
-          const publication = row.canPublish && !row.hasPlan && !row.missing.length ? requestPublication(row) : null;
+        {visibleRequests.map((row) => {
+          const scheduleStart = row.scheduledOpensAt ?? row.opensAt;
+          const publication = editing !== row.sessionId && row.canPublish && !row.hasPlan && !row.missing.length ? requestPublication(row) : null;
           const reminder = row.canPublish && !row.hasPlan && row.opensAt ? draftPublicationNotice(clock, row.opensAt) : null;
           return <li className={box} key={row.sessionId}>
           <p className="font-semibold">{row.title}</p>
@@ -431,15 +457,18 @@ export function AssessmentProgramsPanel({ student, canAuthor, onPublished }: {
           {publication === 'reschedule' && <p className="text-sm">Batas masuk terlewati atau sisa waktu kurang dari durasi ujian. Lengkapi jadwal baru.</p>}
           {publication === 'ready' && !row.canPublishNow && <p className="text-sm">Hubungi Panitia untuk penerbitan setelah jam buka.</p>}
           <div className="flex flex-wrap gap-2">
-            {row.canEdit && !row.hasPlan && <button type="button" className={programButton} onClick={(event) => openSchedule(row.sessionId, event.currentTarget)}>Lengkapi {row.title}</button>}
-            {publication === 'upcoming' && <button type="button" className={programPrimary} disabled={busy} onClick={() => run(async () => {
-              await assessmentRequest('exam-schedule/requests/' + row.sessionId + '/publish', 'POST', { revision: row.revision });
-              await reload(); setNotice('Jadwal ujian diterbitkan.'); onPublished(); router.refresh();
-            })}>Terbitkan {row.title}</button>}
+            {row.canEdit && !row.hasPlan && <button type="button" className={programButton} disabled={Boolean(editing)}
+              onClick={(event) => openSchedule(row.sessionId, event.currentTarget)}>Lengkapi {row.title}</button>}
+            {row.hasPlan && scheduleStart && onSeeSchedule && <button type="button" className={programButton}
+              onClick={event => onSeeSchedule(row.sessionId, scheduleStart, event.currentTarget)}>Buka jadwal tersimpan</button>}
+            {publication === 'upcoming' && <button type="button" className={programPrimary} disabled={busy} onClick={event => {
+              publishTrigger.current = event.currentTarget; setPublishError('');
+              setPublishTarget({ sessionId: row.sessionId, revision: row.revision, rosterVersion: row.rosterVersion, mode: 'scheduled' });
+            }}>Terbitkan {row.title}</button>}
             {publication === 'ready' && row.canPublishNow && <button type="button" className={programPrimary} disabled={busy}
               onClick={(event) => {
                 publishTrigger.current = event.currentTarget;
-                setPublishTarget({ sessionId: row.sessionId, revision: row.revision });
+                setPublishTarget({ sessionId: row.sessionId, revision: row.revision, rosterVersion: row.rosterVersion, mode: 'now' });
                 setPublishError('');
               }}>Terbitkan sekarang</button>}
           </div>
@@ -449,24 +478,31 @@ export function AssessmentProgramsPanel({ student, canAuthor, onPublished }: {
       {publishRequest && <Dialog open onOpenChange={(open) => { if (!open && !busy) setPublishTarget(undefined); }}>
         <DialogContent className={`max-h-[85dvh] w-[calc(100%_-_1.5rem)] overflow-y-auto ${examSurface}`}
           closeDisabled={busy} onCloseAutoFocus={(event) => { event.preventDefault(); publishTrigger.current?.focus(); }}>
-          <DialogTitle>Terbitkan sekarang?</DialogTitle>
-          <DialogDescription>{publishRequest.title}</DialogDescription>
-          {publishRequest.opensAt && publishRequest.latestEntryAt && publishRequest.closesAt &&
+          <DialogTitle>{immediate ? 'Terbitkan sekarang?' : 'Terbitkan jadwal ini?'}</DialogTitle>
+          <DialogDescription>{[publishRequest.title, publishRequest.classLabel, publishRequest.activeParticipants + ' peserta aktif',
+            publishRequest.room].filter(Boolean).join(' · ')}</DialogDescription>
+          {!immediate && publishRequest.opensAt && publishRequest.latestEntryAt && publishRequest.closesAt &&
+            <dl className="grid gap-2 text-sm sm:grid-cols-2">
+              {([['Jam buka', publishRequest.opensAt], ['Batas masuk', publishRequest.latestEntryAt], ['Jam tutup', publishRequest.closesAt]] as const)
+                .map(([label, date]) => <div key={label}><dt>{label}</dt><dd className="font-semibold">{examDate.format(new Date(date))} · {timeAtWib(date)} WIB</dd></div>)}
+              {publishRequest.durationMinutes && <div><dt>Durasi per peserta</dt><dd className="font-semibold">{publishRequest.durationMinutes} menit</dd></div>}
+            </dl>}
+          {immediate && publishRequest.opensAt && publishRequest.latestEntryAt && publishRequest.closesAt &&
             publishRequest.durationMinutes && Number.isFinite(clock) && <PublishNowFields
               opensAt={publishRequest.opensAt} latestEntryAt={publishRequest.latestEntryAt} closesAt={publishRequest.closesAt}
               now={clock} duration={publishRequest.durationMinutes} />}
-          {!canConfirmNow && <p role="status" className="text-sm">Waktu tersisa tidak mencukupi. Atur jadwal baru.</p>}
+          {!canConfirm && <p role="status" className="text-sm">Kelayakan terbit berubah. Periksa rincian jadwal kembali.</p>}
           {publishError && <p role="alert" className="text-sm text-rose-700 dark:text-rose-200">{publishError}</p>}
           <form className="space-y-3" onSubmit={(event) => {
             event.preventDefault();
-            if (!canConfirmNow) return;
+            if (!canConfirm) return;
             const reason = String(new FormData(event.currentTarget).get('reason') ?? '').trim();
-            if (reason.length < 8) { setPublishError('Alasan minimal 8 karakter.'); return; }
+            if (immediate && reason.length < 8) { setPublishError('Alasan minimal 8 karakter.'); return; }
             setPublishError('');
             run(async () => {
               try {
-                await assessmentRequest('exam-schedule/requests/' + publishRequest.sessionId + '/publish-now', 'POST',
-                  { revision: publishRequest.revision, reason });
+                await assessmentRequest('exam-schedule/requests/' + publishRequest.sessionId + (immediate ? '/publish-now' : '/publish'), 'POST',
+                  { revision: publishRequest.revision, rosterVersion: publishRequest.rosterVersion, ...(immediate && { reason }) });
               } catch (failure) {
                 const message = failure instanceof Error ? failure.message : 'Jadwal belum berhasil diterbitkan.';
                 if (failure instanceof AssessmentRequestError && [401, 403, 404, 409].includes(failure.status)) {
@@ -479,28 +515,22 @@ export function AssessmentProgramsPanel({ student, canAuthor, onPublished }: {
                 return;
               }
               setPublishTarget(undefined);
-              setNotice('Jadwal terbit. Peserta dapat mulai ujian.');
-              onPublished();
+              setNotice(immediate ? 'Jadwal terbit. Peserta dapat mulai ujian.' : 'Jadwal terbit. Peserta dapat mulai pada jam buka.');
+              onPublished(publishRequest.opensAt ?? undefined);
               router.refresh();
               await reload();
             });
           }}>
-            <label className="grid gap-1 text-sm font-semibold">Alasan
+            {immediate && <label className="grid gap-1 text-sm font-semibold">Alasan
               <textarea className={programField} name="reason" required minLength={8} maxLength={500} disabled={busy} />
-            </label>
+            </label>}
             <div className="flex flex-wrap gap-2">
               <button type="button" className={programButton} disabled={busy} onClick={() => setPublishTarget(undefined)}>Batal</button>
-              <button type="submit" className={programPrimary} disabled={busy || !canConfirmNow}>Terbitkan sekarang</button>
+              <button type="submit" className={programPrimary} disabled={busy || !canConfirm}>{immediate ? 'Terbitkan sekarang' : 'Konfirmasi terbit jadwal'}</button>
             </div>
           </form>
         </DialogContent>
       </Dialog>}
-      {canEdit && <ScheduleForm key={editing + ':' + (request?.revision ?? 0)} sessionId={editing}
-        title={request?.title ?? program?.session.title ?? drafts.find(({ id }) => id === editing)?.title}
-        item={request} pkg={program?.package.id}
-        busy={busy} run={run}
-        onCancel={closeSchedule}
-        onSaved={() => { closeSchedule(); void reloadRequests().catch(() => setError('Pengajuan tersimpan. Muat ulang daftar.')); setNotice('Pengajuan jadwal tersimpan.'); }} />}
     </>}
   </section>;
 }

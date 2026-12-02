@@ -5,7 +5,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/compone
 import { ExamParticipantDetails, ExamParticipantStatus, examAttendanceLabel, examAttendanceLabels,
   type ExamAttendance, type ExamParticipantTarget } from './ExamParticipantDetails';
 
-type StaffOption = { id: string; fullName: string };
+export type StaffOption = { id: string; fullName: string };
 type Agenda = { id: string; title: string; academicYear: string; semester: number; opensAt: string; closesAt: string };
 type Incident = { id: string; reason: string; resolvedAt: string | null; decision: 'resume' | 'makeup' | null };
 type Group = { grade: number; registered: number; working: number; submitted: number };
@@ -47,7 +47,8 @@ const dateTime = new Intl.DateTimeFormat('id-ID', {
   dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Jakarta',
 });
 const hour = new Intl.DateTimeFormat('id-ID', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Jakarta' });
-const slotHours = (slot: RoomSlot) => hour.format(new Date(slot.opensAt)) + '–' + hour.format(new Date(slot.closesAt)) + ' WIB';
+const slotHours = (slot: Pick<RoomSlot, 'opensAt' | 'closesAt'>) =>
+  hour.format(new Date(slot.opensAt)) + '–' + hour.format(new Date(slot.closesAt)) + ' WIB';
 const toWib = (value: FormDataEntryValue | null) => String(value ?? '') + ':00+07:00';
 const field = 'block min-h-11 w-full rounded-lg border border-[var(--staff-line,#cbd5e1)] bg-[var(--staff-panel,#fff)] px-3 py-2 text-sm';
 const panel = 'min-w-0 rounded-2xl border border-[var(--staff-line,#cbd5e1)] bg-[var(--staff-panel,#fff)] p-4 text-[var(--staff-text,#0f172a)]';
@@ -274,7 +275,9 @@ export function ExamOperationsPanel({ day, canPlan, onPlacement }: {
 
 type Mutate = (work: () => Promise<unknown>, message: string) => Promise<boolean>;
 
-function StaffSelect({ label, initial }: { label: string; initial?: StaffOption }) {
+export function StaffSelect({ label, initial, onPick, onDenied }: {
+  label: string; initial?: StaffOption; onPick?: (person?: StaffOption) => void; onDenied?: () => void;
+}) {
   const inputId = useId();
   const [active, setActive] = useState(false);
   const [q, setQuery] = useState('');
@@ -291,10 +294,14 @@ function StaffSelect({ label, initial }: { label: string; initial?: StaffOption 
     const timer = setTimeout(() => {
       request<{ rows: StaffOption[]; nextCursor: string | null }>('/operations/staff?' + query, 'GET', undefined, abort.signal)
         .then((page) => { if (!abort.signal.aborted) setResult(page); })
-        .catch((cause: Error) => { if (!abort.signal.aborted) setError(cause.message); });
+        .catch((cause: Error) => {
+          if (abort.signal.aborted) return;
+          if (cause instanceof OperationsError && [401, 403].includes(cause.status)) onDenied?.();
+          setError(cause.message);
+        });
     }, 250);
     return () => { clearTimeout(timer); abort.abort(); };
-  }, [active, q, cursor, reload]);
+  }, [active, q, cursor, reload, onDenied]);
 
   const rows = result?.rows ?? [];
   const options = selected && !rows.some(({ id }) => id === selected.id) ? [selected, ...rows] : rows;
@@ -303,13 +310,16 @@ function StaffSelect({ label, initial }: { label: string; initial?: StaffOption 
   }
   return <div className="min-w-0 space-y-1">
     <label htmlFor={inputId}>{label}</label>
-    <input id={inputId} className={field} type="search" value={q} maxLength={80}
+    <input id={inputId} className={field + ' placeholder:text-[var(--staff-muted,#475569)]'} type="search" value={q} maxLength={80}
       placeholder="Cari nama petugas" onFocus={() => setActive(true)} onChange={(event) => {
         setActive(true); setQuery(event.target.value); move();
       }} />
     <select name="userId" aria-label={'Pilih ' + label} className={field} required
       value={selected?.id ?? ''} onFocus={() => setActive(true)}
-      onChange={(event) => setSelected(options.find(({ id }) => id === event.target.value))}>
+      onChange={(event) => {
+        const person = options.find(({ id }) => id === event.target.value);
+        setSelected(person); onPick?.(person);
+      }}>
       <option value="">Pilih petugas</option>
       {options.map((person) => <option key={person.id} value={person.id}>{person.fullName}</option>)}
     </select>
@@ -752,23 +762,32 @@ function RoomDetail({ slot, overview, transferGrade, onClose, restore }: {
   </>;
 }
 
-export function RoomPlacementFields({ sessionId, slots, makeup, onChange }: {
-  sessionId: string; slots: RoomSlot[]; makeup: { id: string; fullName: string }[] | null;
+export function RoomPlacementFields({ sessionId, slots, makeup, initialAssignments, onChange, onDenied }: {
+  sessionId: string; slots: Pick<RoomSlot, 'id' | 'room' | 'opensAt' | 'closesAt'>[];
+  makeup: { id: string; fullName: string }[] | null;
+  initialAssignments?: ExamRoomAssignment[];
   onChange: (assignments: ExamRoomAssignment[] | null) => void;
+  onDenied?: () => void;
 }) {
-  const [roster, setRoster] = useState<{ id: string; fullName: string }[]>();
-  const [placement, setPlacement] = useState<Record<string,string>>({});
+  const [roster, setRoster] = useState<{ id: string; fullName: string; nis?: string }[]>();
+  const [placement, setPlacement] = useState<Record<string,string>>(() => Object.fromEntries(
+    initialAssignments?.flatMap(({ slotId, studentIds }) => studentIds.map(id => [id, slotId])) ?? [],
+  ));
   const [error, setError] = useState('');
   const [all, setAll] = useState('');
   const members = makeup ?? roster;
   useEffect(() => {
     if (!sessionId || makeup !== null) return;
     const abort = new AbortController();
-    request<{ id: string; user: { fullName: string } }[]>('/operations/rosters/' + sessionId, 'GET', undefined, abort.signal)
-      .then((rows) => { if (!abort.signal.aborted) setRoster(rows.map(({ id, user }) => ({ id, fullName: user.fullName }))); })
-      .catch((cause: Error) => { if (!abort.signal.aborted) setError(cause.message); });
+    request<{ id: string; nis: string; user: { fullName: string } }[]>('/operations/rosters/' + sessionId, 'GET', undefined, abort.signal)
+      .then((rows) => { if (!abort.signal.aborted) setRoster(rows.map(({ id, nis, user }) => ({ id, nis, fullName: user.fullName }))); })
+      .catch((cause: Error) => {
+        if (abort.signal.aborted) return;
+        if (cause instanceof OperationsError && [401, 403].includes(cause.status)) onDenied?.();
+        setError(cause.message);
+      });
     return () => abort.abort();
-  }, [sessionId, makeup]);
+  }, [sessionId, makeup, onDenied]);
   useEffect(() => {
     const grouped = new Map<string,string[]>();
     if (!members?.length || members.some(({ id }) => !slots.some((slot) => slot.id === placement[id]))) {
@@ -795,7 +814,8 @@ export function RoomPlacementFields({ sessionId, slots, makeup, onChange }: {
       <button type="button" className={button} disabled={!all} onClick={() =>
         setPlacement(Object.fromEntries(members.map(({ id }) => [id, all])))}>Tempatkan semua</button></div>
       <div className="grid max-h-64 gap-2 overflow-y-auto sm:grid-cols-2">
-        {members.map((person) => <label key={person.id} className="text-sm">{person.fullName}
+        {members.map((person: { id: string; fullName: string; nis?: string }) => <label key={person.id} className="text-sm">{person.fullName}
+          {person.nis && <span className={subdued}> · NIS {person.nis}</span>}
           <select className={field} value={placement[person.id] ?? ''} onChange={(event) =>
             setPlacement((prev) => ({ ...prev, [person.id]: event.target.value }))} required>
             <option value="">Pilih ruang</option>{slots.map((slot) => <option key={slot.id} value={slot.id}>{slot.room} · {slotHours(slot)}</option>)}

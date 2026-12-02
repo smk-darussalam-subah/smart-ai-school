@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, Get, Param, ParseUUIDPipe, Post, Put, Query } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, Header, Param, ParseUUIDPipe, Post, Put, Query } from '@nestjs/common';
 import type { AuthUser } from '@smk/auth';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Roles } from '../auth/decorators/roles.decorator';
@@ -10,9 +10,17 @@ import { CohortProctorSchema, DeleteExamAgendaSchema, EditExamAgendaSchema, Exam
   type CohortProctorInput, type DeleteExamAgendaInput, type EditExamAgendaInput, type ExamAgendaInput, type ExamAttendanceInput, type ExamParticipantIncidentInput,
   type ExamSchoolPeriodInput, type ExamSlotInput } from './exam-contract';
 import { ExamOperationsService } from './exam-operations.service';
+import { ExamAgendaPlanningService } from './exam-agenda-planning.service';
+import { ExamAgendaDraftSchema, ExamPackageComparisonSchema, ExamPackageSuggestionsSchema, SaveExamAgendaDraftSchema,
+  type ExamAgendaDraftInput, type SaveExamAgendaDraftInput } from './exam-contract';
+import { ApplyExamRoomPatternSchema, ExamRoomPatternListSchema, ExamRoomPrintQuerySchema, SaveExamRoomPatternSchema } from './exam-contract';
+import { ImportFileSchema } from '../scheduling/dto/scheduling-import.dto';
 
 const staff = ['SUPER_ADMIN', 'KEPALA_SEKOLAH', 'WAKA_KURIKULUM', 'GURU', 'TATA_USAHA'] as const;
 const daySchema = z.string().date();
+const roomWorkbookSchema = ImportFileSchema.pick({ contentBase64: true }).extend({
+  sessionIds: ExamPackageSuggestionsSchema.shape.sessionIds,
+});
 const staffSearchSchema = z.object({
   q: z.string().trim().max(80).default(''),
   cursor: z.string().uuid().optional(),
@@ -25,7 +33,82 @@ function requiredDay(value: unknown) {
 
 @Controller('exam-schedule/operations')
 export class ExamOperationsController {
-  constructor(private readonly operations: ExamOperationsService) {}
+  constructor(private readonly operations: ExamOperationsService, private readonly planning: ExamAgendaPlanningService) {}
+
+  @Post('agenda-drafts/packages')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  comparePackages(@Body(ZodPipe(ExamPackageComparisonSchema)) input: z.infer<typeof ExamPackageComparisonSchema>,
+    @CurrentUser() user: AuthUser) {
+    return this.planning.compare(input.pairs, user);
+  }
+
+  @Post('agenda-drafts/package-suggestions')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  suggestPackages(@Body(ZodPipe(ExamPackageSuggestionsSchema)) input: z.infer<typeof ExamPackageSuggestionsSchema>,
+    @CurrentUser() user: AuthUser) {
+    return this.planning.suggest(input.sessionIds, user);
+  }
+
+  @Post('agenda-drafts/room-workbook')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  @Header('Cache-Control', 'private, no-store')
+  inspectRoomWorkbook(@Body(ZodPipe(roomWorkbookSchema)) input: z.infer<typeof roomWorkbookSchema>, @CurrentUser() user: AuthUser) {
+    return this.planning.inspectRoomWorkbook(input.sessionIds, input.contentBase64, user);
+  }
+
+  @Get('room-patterns')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  @Header('Cache-Control', 'private, no-store')
+  listRoomPatterns(@Query() query: unknown, @CurrentUser() user: AuthUser) {
+    const parsed = ExamRoomPatternListSchema.safeParse(query);
+    if (!parsed.success) throw new BadRequestException('Pilih tahun ajaran dan semester pola.');
+    return this.planning.listRoomPatterns(parsed.data, user);
+  }
+
+  @Post('room-patterns/:id/apply')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  @Header('Cache-Control', 'private, no-store')
+  applyRoomPattern(@Param('id', ParseUUIDPipe) id: string,
+    @Body(ZodPipe(ApplyExamRoomPatternSchema)) input: z.infer<typeof ApplyExamRoomPatternSchema>, @CurrentUser() user: AuthUser) {
+    return this.planning.applyRoomPattern(id, input, user);
+  }
+
+  @Post('room-patterns')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  saveRoomPattern(@Body(ZodPipe(SaveExamRoomPatternSchema)) input: z.infer<typeof SaveExamRoomPatternSchema>,
+    @CurrentUser() user: AuthUser) {
+    return this.planning.saveRoomPattern(input, user);
+  }
+
+  @Get('agendas/:id/print')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  @Header('Cache-Control', 'private, no-store')
+  agendaPrint(@Param('id', ParseUUIDPipe) id: string, @Query() query: unknown, @CurrentUser() user: AuthUser) {
+    const parsed = ExamRoomPrintQuerySchema.safeParse(query);
+    if (!parsed.success) throw new BadRequestException('Pilih jenis cetak dan ruang yang valid.');
+    return this.planning.agendaPrint(id, parsed.data, user);
+  }
+
+  @Post('agenda-drafts/preview')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  previewAgendaDraft(@Body(ZodPipe(ExamAgendaDraftSchema)) input: ExamAgendaDraftInput, @CurrentUser() user: AuthUser) {
+    return this.planning.preview(input, user);
+  }
+
+  @Post('agenda-drafts')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  saveAgendaDraft(@Body(ZodPipe(SaveExamAgendaDraftSchema)) input: SaveExamAgendaDraftInput, @CurrentUser() user: AuthUser) {
+    return this.planning.save(input, user);
+  }
 
   @Get('school-periods')
   @Roles('SUPER_ADMIN', 'KEPALA_SEKOLAH', 'WAKA_KURIKULUM')
@@ -111,6 +194,7 @@ export class ExamOperationsController {
   @Get('rosters/:id')
   @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
   @RequirePermission('academic.schedule.edit')
+  @Header('Cache-Control', 'private, no-store')
   roster(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser) {
     return this.operations.roster(id, user);
   }
