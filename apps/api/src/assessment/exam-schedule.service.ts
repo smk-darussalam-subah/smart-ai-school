@@ -10,7 +10,8 @@ import { OPERATIONAL_TEACHER_WHERE } from '../common/helpers/operational-teacher
 import { PermissionsService } from '../permissions/permissions.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { parseSnapshotQuestions, secureMatchingSnapshot } from './assessment-runtime';
-import { ExamDecision, ExamIncidentInput, ExamList, ExamPlan, ExamPlanSchema, TransferDeviceInput, RescheduleExam } from './exam-contract';
+import { ExamDecision, ExamIncidentInput, ExamList, ExamPlan, ExamPlanSchema, TransferDeviceInput, RescheduleExam,
+  type ExamPlanningDrafts, type ExamPlanningPackages } from './exam-contract';
 import { requireProgramStaff, programAuthority } from './assessment-program-authority';
 import type { ScheduleRequest } from './assessment-program-contract';
 import { readMakeupGradeSnapshot, type ExamMakeupGradeSnapshot } from './exam-makeup-grade';
@@ -31,9 +32,22 @@ const scheduleRequestDraftSelect = {
   academicYear: true, semester: true, teacher: { select: { userId: true } },
   teachingAssignment: { select: { subject: true } },
   program: { select: { ownerId: true, packageId: true } },
+  examSchedule: { select: { sessionId: true } },
 } satisfies Prisma.AssessmentSessionSelect;
 type ScheduleRequestDraft = Prisma.AssessmentSessionGetPayload<{ select: typeof scheduleRequestDraftSelect }>;
+
+function rosterVersion(rows: readonly { id: string; classId: string | null }[]) {
+  return createHash('sha256')
+    .update(JSON.stringify(rows.map(({ id, classId }) => [classId, id].join(':')).sort()))
+    .digest('hex');
+}
 const requestPackageSelect = { id: true, title: true, version: true } satisfies Prisma.ExamPackageSelect;
+const planningPackageSelect = { ...requestPackageSelect, subject: true } satisfies Prisma.ExamPackageSelect;
+const planningDraftSelect = {
+  id: true, title: true, class: { select: { name: true, grade: true } },
+  durationMinutes: true, academicYear: true, semester: true, classId: true,
+  teachingAssignment: { select: { subject: true } },
+} satisfies Prisma.AssessmentSessionSelect;
 
 function requestPackageScope(session: ScheduleRequestDraft): Prisma.ExamPackageWhereInput {
   return { teacherId: session.teacherId, subject: session.teachingAssignment!.subject };
@@ -284,7 +298,7 @@ export class ExamScheduleService {
     const beforeClose = now < row.closesAt && (!row.session.dueAt || now < row.session.dueAt);
     const rooms = row.agendaId ? await this.db.examRoomSlot.findMany({
       where: { assignments: { some: { sessionId, ...(student ? { student: { user: { keycloakId: user.keycloakId } } } : {}) } } },
-      select: { room: true, supervisor: { select: { fullName: true } } },
+      select: { id: true, room: true, supervisor: { select: { fullName: true } } },
       orderBy: [{ room: 'asc' }, { id: 'asc' }],
     }) : [];
     const cohortProctor = row.agendaId && row.cohortGrade && !student ? await this.db.examCohortProctor.findUnique({
@@ -299,7 +313,8 @@ export class ExamScheduleService {
       ...row, roster: roster.map(({ studentId, student }) => ({ id: studentId, fullName: student.user.fullName })), room: student && rooms[0] ? rooms[0].room : row.room, version: this.scheduleVersion(row, roster),
       proctors: student ? [] : row.proctors.map(({ userId, user }) => ({ id: userId, fullName: user.fullName })),
       cohortProctor: cohortProctor?.user.fullName ?? null,
-      rooms: rooms.map(({ room, supervisor }) => ({ room, supervisor: student ? null : supervisor.fullName })),
+      rooms: rooms.map(({ id, room, supervisor }) => ({ id, room, supervisor: student ? null : supervisor.fullName })),
+      canPrintAgenda: Boolean(allowed && row.agendaId && !row.cancelledAt),
       canReschedule: started === 0 && Boolean(draft || (report && (!row.session.dueAt || row.session.dueAt >= row.closesAt))),
       latePublication: draft && started === 0 ? latePublicationState(row, row.session.durationMinutes, now) : null,
       canClose: Boolean(report && now >= row.opensAt && beforeClose && accepted > 0 && accepted === row._count.participants),
@@ -496,25 +511,116 @@ export class ExamScheduleService {
       lateSubmissionStatus: response?.submittedAt ? response.lateSubmissionStatus : null };
   }
 
-  async authorOptions(user: AuthUser) {
+  async authorOptions(user: AuthUser, onlyProctors = false) {
     const manager = user.roles.some((role) => managerRoles.includes(role));
+    if (onlyProctors) await this.requirePlanningManager(user);
     const owner = { teacher: { ...OPERATIONAL_TEACHER_WHERE, user: {
       ...OPERATIONAL_TEACHER_WHERE.user, keycloakId: user.keycloakId,
     } } };
     const [drafts, packages, proctors] = await Promise.all([
-      this.db.assessmentSession.findMany({
+      onlyProctors ? [] : this.db.assessmentSession.findMany({
         where: { ...(manager ? {} : owner), status: 'draft', purpose: 'regular', type: 'sumatif',
           durationMinutes: { not: null }, OR: [{ examSchedule: { is: null } }, { examSchedule: { is: { publishedAt: null } } }] },
         select: { id: true, title: true, class: { select: { name: true } }, durationMinutes: true, academicYear: true, semester: true },
         take: 100, orderBy: { updatedAt: 'desc' },
       }),
-      this.db.examPackage.findMany({ where: manager ? {} : owner, select: {
-        id: true, title: true, subject: true, version: true,
-      }, take: 100, orderBy: { createdAt: 'desc' } }),
-      manager ? this.db.user.findMany({ where: { isActive: true, deletedAt: null, role: { in: ['GURU', 'TATA_USAHA'] },
-        staff: { is: { deletedAt: null } } }, select: { id: true, fullName: true }, orderBy: { fullName: 'asc' }, take: 150 }) : [],
+      onlyProctors ? [] : this.db.examPackage.findMany({ where: manager ? {} : owner, select: planningPackageSelect,
+        take: 100, orderBy: { createdAt: 'desc' } }),
+      manager || onlyProctors ? this.db.user.findMany({ where: examStaffWhere,
+        select: { id: true, fullName: true }, orderBy: { fullName: 'asc' }, take: 150 }) : [],
     ]);
     return { drafts, packages, proctors };
+  }
+
+  private async requirePlanningManager(user: AuthUser) {
+    const actor = await requireProgramStaff(this.db, user);
+    if (!(await programAuthority(this.db, this.permissions, user, actor)).manager)
+      throw new ForbiddenException('Anda tidak memiliki izin menyiapkan jadwal ujian.');
+  }
+
+  /** Filter planning drafts before paging, independently of the legacy options list. */
+  async planningDrafts(input: ExamPlanningDrafts, user: AuthUser) {
+    await this.requirePlanningManager(user);
+    const { q, academicYear, semester, grade, after, scope } = input;
+    const cursorKey = createHash('sha256').update(JSON.stringify([user.keycloakId, scope, q, academicYear, semester, grade])).digest('hex');
+    const [anchor, expectedKey] = after?.split('.') ?? [];
+    if (after && (!anchor || expectedKey !== cursorKey)) throw new BadRequestException('Halaman draf telah berubah. Cari kembali.');
+    const where: Prisma.AssessmentSessionWhereInput = {
+      status: 'draft', purpose: 'regular', type: 'sumatif', durationMinutes: { not: null },
+      academicYear, semester, examSchedule: null, program: null, scheduleRequest: null,
+      class: { isActive: true, ...(grade && { grade }) }, teachingAssignment: { isNot: null },
+      ...(scope === 'batch' && { responses: { none: {} } }),
+      ...(q && { OR: [
+          { title: { contains: q, mode: 'insensitive' as const } },
+          { class: { name: { contains: q, mode: 'insensitive' as const } } },
+          { teachingAssignment: { subject: { contains: q, mode: 'insensitive' as const } } },
+        ] }),
+    };
+    const cursor = anchor ? await this.db.assessmentSession.findFirst({
+      where: { ...where, id: anchor }, select: { id: true, createdAt: true },
+    }) : null;
+    if (after && !cursor) throw new BadRequestException('Halaman draf telah berubah. Cari kembali.');
+    const limit = 30;
+    const rows = await this.db.assessmentSession.findMany({
+      where: cursor ? { AND: [where, { OR: [
+        { createdAt: { lt: cursor.createdAt } }, { createdAt: cursor.createdAt, id: { gt: cursor.id } },
+      ] }] } : where,
+      orderBy: [{ createdAt: 'desc' }, { id: 'asc' }], take: limit + 1, select: planningDraftSelect,
+    });
+    const drafts = rows.slice(0, limit);
+    const last = drafts.at(-1);
+    return { drafts, nextCursor: last && rows.length > limit ? last.id + '.' + cursorKey : null };
+  }
+
+  /** List package versions for one plannable draft. */
+  async planningPackages(sessionId: string, { scope, after }: ExamPlanningPackages, user: AuthUser) {
+    const actor = await requireProgramStaff(this.db, user);
+    if (!(await programAuthority(this.db, this.permissions, user, actor)).manager)
+      throw new ForbiddenException('Anda tidak memiliki izin menyiapkan jadwal ujian.');
+
+    const draft = await this.db.assessmentSession.findFirst({
+      where: { id: sessionId, status: 'draft', purpose: 'regular', type: 'sumatif', durationMinutes: { not: null },
+        OR: [{ examSchedule: null }, { examSchedule: { publishedAt: null, cancelledAt: null } }] },
+      select: { title: true, teacherId: true, classId: true, academicYear: true, durationMinutes: true,
+        teachingAssignment: { select: { subject: true, classId: true, teacherId: true, academicYear: true } },
+        program: { select: { packageId: true, ownerId: true } } },
+    });
+    if (!draft?.durationMinutes) throw new NotFoundException('Draf ujian belum tersedia.');
+
+    if (draft.program) {
+      if (after || scope !== 'draft') throw new BadRequestException('Halaman paket soal tidak valid.');
+      const pkg = await this.db.examPackage.findFirst({
+        where: { id: draft.program.packageId, teacherId: draft.teacherId, teacher: OPERATIONAL_TEACHER_WHERE,
+          OR: [{ teacher: { userId: draft.program.ownerId } }, { sharedForPrograms: true }] },
+        select: planningPackageSelect,
+      });
+      return { packages: pkg ? [pkg] : [], nextCursor: null, allowsOtherPackages: false };
+    }
+
+    const assignment = draft.teachingAssignment;
+    if (!draft.classId || !assignment || assignment.classId !== draft.classId ||
+        assignment.teacherId !== draft.teacherId || assignment.academicYear !== draft.academicYear)
+      throw new NotFoundException('Penugasan pengampu draf tidak cocok dengan rombel.');
+
+    const where: Prisma.ExamPackageWhereInput = {
+      teacherId: draft.teacherId, subject: assignment.subject,
+      title: scope === 'draft' ? draft.title : { not: draft.title },
+    };
+    const anchor = after ? await this.db.examPackage.findFirst({
+      where: { ...where, id: after }, select: { id: true, createdAt: true },
+    }) : null;
+    if (after && !anchor) throw new BadRequestException('Halaman paket soal tidak valid.');
+
+    const limit = 50;
+    const rows = await this.db.examPackage.findMany({
+      where: anchor ? { ...where, OR: [
+        { createdAt: { lt: anchor.createdAt } },
+        { createdAt: anchor.createdAt, id: { gt: anchor.id } },
+      ] } : where,
+      orderBy: [{ createdAt: 'desc' }, { id: 'asc' }], take: limit + 1, select: planningPackageSelect,
+    });
+    const packages = rows.slice(0, limit);
+    return { packages, nextCursor: rows.length > limit ? packages.at(-1)?.id ?? null : null, allowsOtherPackages: true };
   }
 
   async freezePackage(sessionId: string, user: AuthUser) {
@@ -550,30 +656,55 @@ export class ExamScheduleService {
     });
   }
 
-  async listRequests(user: AuthUser) {
+  async listRequests(user: AuthUser, source?: 'studio' | 'program') {
     const actor = await requireProgramStaff(this.db, user);
     const authority = await programAuthority(this.db, this.permissions, user, actor);
     const requests = await this.db.examScheduleRequest.findMany({
-      where: authority.canReadSchool ? {} : { OR: [{ requesterId: actor.id },
-        { session: { program: { ownerId: actor.id } } }, { session: { program: null, teacher: { userId: actor.id } } }] },
+      where: {
+        ...(source && { session: { program: source === 'studio' ? { is: null } : { isNot: null } } }),
+        ...(!authority.canReadSchool && { OR: [{ requesterId: actor.id },
+          { session: { program: { ownerId: actor.id } } }, { session: { program: null, teacher: { userId: actor.id } } }] }),
+      },
       orderBy: [{ updatedAt: 'desc' }, { sessionId: 'asc' }], take: 60,
-      include: { session: { select: { title: true, academicYear: true, semester: true, status: true, durationMinutes: true,
-        program: { select: { ownerId: true, kind: { select: { category: true } } } },
-        teacher: { select: { userId: true } }, examSchedule: { select: { publishedAt: true, cancelledAt: true } } },
+      include: { session: { select: { title: true, academicYear: true, semester: true, status: true, durationMinutes: true, classId: true,
+        class: { select: { name: true } },
+        program: { select: { ownerId: true, packageId: true, kind: { select: { category: true } },
+          classes: { select: { classId: true } } } },
+        teacher: { select: { userId: true } }, examSchedule: { select: { publishedAt: true, cancelledAt: true, opensAt: true } } },
       } },
     });
+    const classIdsFor = (session: (typeof requests)[number]['session']) =>
+      session.program ? session.program.classes.map(({ classId }) => classId) : session.classId ? [session.classId] : [];
+    const classIds = [...new Set(requests.flatMap(({ session }) => classIdsFor(session)))];
+    const students = classIds.length ? await this.db.student.findMany({
+      where: { classId: { in: classIds }, deletedAt: null, status: 'active', user: { deletedAt: null, isActive: true } },
+      select: { id: true, classId: true } }) : [];
+    const studentsByClass = new Map<string | null, typeof students>();
+    for (const student of students) {
+      const rows = studentsByClass.get(student.classId);
+      if (rows) rows.push(student);
+      else studentsByClass.set(student.classId, [student]);
+    }
     const asOf = new Date();
-    return requests.map(({ session, ...row }) => ({
-      ...row, title: session.title, academicYear: session.academicYear, semester: session.semester,
-      status: session.status, publishedAt: session.examSchedule?.publishedAt ?? null,
-      asOf, durationMinutes: session.durationMinutes, hasPlan: Boolean(session.examSchedule),
-      canPublishNow: session.status === 'draft' && authority.manager && !session.examSchedule,
-      missing: this.requestMissing(row),
-      canEdit: session.status === 'draft' && (authority.manager ||
-        (session.program ? session.program.ownerId : session.teacher.userId) === actor.id),
-      canPublish: session.status === 'draft' && (authority.manager ||
-        (session.program?.kind.category === 'simulation' && session.program.ownerId === actor.id)),
-    }));
+    return requests.map(({ session, ...row }) => {
+      const roster = classIdsFor(session).flatMap((id) => studentsByClass.get(id) ?? []);
+      return {
+        ...row, title: session.title, academicYear: session.academicYear, semester: session.semester,
+        status: session.status, publishedAt: session.examSchedule?.publishedAt ?? null,
+        source: session.program ? 'program' : 'studio',
+        boundPackageId: session.program?.packageId ?? null,
+        classLabel: session.program ? session.program.classes.length + ' rombel' : session.class?.name ?? null,
+        activeParticipants: roster.length, rosterVersion: rosterVersion(roster),
+        asOf, durationMinutes: session.durationMinutes, hasPlan: Boolean(session.examSchedule),
+        scheduledOpensAt: session.examSchedule?.opensAt ?? null,
+        canPublishNow: session.status === 'draft' && authority.manager && !session.examSchedule,
+        missing: this.requestMissing(row),
+        canEdit: session.status === 'draft' && (authority.manager ||
+          (session.program ? session.program.ownerId : session.teacher.userId) === actor.id),
+        canPublish: session.status === 'draft' && (authority.manager ||
+          (session.program?.kind.category === 'simulation' && session.program.ownerId === actor.id)),
+      };
+    });
   }
 
   private requestMissing(row: { packageId: string | null; examDate: Date | null; opensAt: Date | null;
@@ -644,6 +775,7 @@ export class ExamScheduleService {
       const session = await this.requestDraft(tx, sessionId);
       await this.periods.assertWritablePeriodWithCutoverLock(tx, session);
       const actor = await this.assertRequestEditor(tx, session, user, true);
+      if (session.examSchedule) throw new ConflictException('Jadwal sudah tersedia. Ubah melalui detail jadwal.');
       const current = await tx.examScheduleRequest.findUnique({ where: { sessionId }, select: { revision: true } });
       if ((current?.revision ?? 0) !== input.revision) throw new ConflictException('Pengajuan sudah berubah. Muat ulang sebelum menyimpan.');
       const packageId = session.program?.packageId ?? input.packageId ?? null;
@@ -662,7 +794,8 @@ export class ExamScheduleService {
     });
   }
 
-  async publishRequest(sessionId: string, revision: number, user: AuthUser, immediateReason?: string) {
+  async publishRequest(sessionId: string, confirmation: { revision: number; rosterVersion: string }, user: AuthUser,
+    immediateReason?: string) {
     return this.db.$transaction(async (tx) => {
       await this.lock(tx, sessionId);
       const request = await tx.examScheduleRequest.findUnique({ where: { sessionId },
@@ -672,7 +805,7 @@ export class ExamScheduleService {
       await this.periods.assertWritablePeriodWithCutoverLock(tx, request.session);
       if (immediateReason) await this.assertManager(tx, user);
       else await this.assertScheduler(tx, user, request.session.program);
-      if (request.revision !== revision) throw new ConflictException('Jadwal telah diubah. Periksa ulang rincian pengajuan.');
+      if (request.revision !== confirmation.revision) throw new ConflictException('Jadwal telah diubah. Periksa ulang rincian pengajuan.');
       if (immediateReason && request.session.examSchedule)
         throw new ConflictException('Jadwal sudah tersedia di daftar Jadwal. Periksa detailnya.');
       if (request.session.examSchedule?.publishedAt) return this.publish(sessionId, user, tx);
@@ -686,12 +819,19 @@ export class ExamScheduleService {
         closesAt: new Date(parsed.data.closesAt),
       }, request.session.durationMinutes, new Date()) !== 'ready')
         throw new ConflictException('Penerbitan langsung tidak tersedia. Periksa batas masuk dan sisa durasi ujian.');
-      await this.plan(sessionId, parsed.data, user, tx, Boolean(immediateReason));
+      await this.plan(sessionId, parsed.data, user, tx, {
+        prepareLate: Boolean(immediateReason), confirmedRosterVersion: confirmation.rosterVersion,
+      });
       return this.publish(sessionId, user, tx, immediateReason ? { reason: immediateReason } : undefined);
     }, { timeout: 15000 });
   }
 
-  async plan(sessionId: string, input: ExamPlan, user: AuthUser, transaction?: Prisma.TransactionClient, prepareLate = false) {
+  async plan(sessionId: string, input: ExamPlan, user: AuthUser, transaction?: Prisma.TransactionClient,
+    { prepareLate = false, confirmedRosterVersion, preparedPrintIdentities }: {
+      prepareLate?: boolean;
+      confirmedRosterVersion?: string;
+      preparedPrintIdentities?: Prisma.ExamParticipantPrintIdentityCreateManyInput[];
+    } = {}) {
     const operation = async (tx: Prisma.TransactionClient) => {
       await this.lock(tx, sessionId);
       const session = await tx.assessmentSession.findUnique({
@@ -700,7 +840,8 @@ export class ExamScheduleService {
           durationMinutes: true, gradeTarget: true, academicYear: true, semester: true, teachingAssignmentId: true,
           class: { select: { grade: true, academicYear: true, isActive: true } },
           teachingAssignment: { select: { subject: true, classId: true, teacherId: true, academicYear: true } },
-          examSchedule: { select: { publishedAt: true, agendaId: true } }, program: { select: programSelect } },
+          examSchedule: { select: { publishedAt: true, agendaId: true } }, program: { select: programSelect },
+          scheduleRequest: { select: { sessionId: true } } },
       });
       const assignment = session?.teachingAssignment;
       if (!session?.durationMinutes || session.status !== 'draft' || session.purpose !== 'regular' || session.examSchedule?.publishedAt)
@@ -714,6 +855,8 @@ export class ExamScheduleService {
         throw new BadRequestException('Pilih paket program yang tersimpan serta ruang dan proktor sesi.');
       await this.periods.assertWritablePeriodWithCutoverLock(tx, session);
       await this.assertScheduler(tx, user, program);
+      if (input.createOnly && (session.examSchedule || session.scheduleRequest))
+        throw new ConflictException('Draf ini sudah memiliki pengajuan atau jadwal. Lanjutkan dari rekaman yang tersedia.');
       const opensAt = new Date(input.opensAt), latestEntryAt = new Date(input.latestEntryAt), closesAt = new Date(input.closesAt);
       if (opensAt <= new Date() && !(transaction && prepareLate))
         throw new BadRequestException('Pilih waktu buka di masa depan.');
@@ -747,6 +890,8 @@ export class ExamScheduleService {
       const roster = await tx.student.findMany({ where: { classId: classFilter, deletedAt: null, status: 'active',
         user: { isActive: true, deletedAt: null }, ...(input.participantIds ? { id: { in: input.participantIds } } : {}) },
         select: { id: true, classId: true }, take: 501 });
+      if (confirmedRosterVersion !== undefined && rosterVersion(roster) !== confirmedRosterVersion)
+        throw new ConflictException('Daftar peserta berubah. Tinjau ulang daftar sebelum menerbitkan.');
       if (!roster.length || roster.length > 500 || (input.participantIds && roster.length !== input.participantIds.length))
         throw new BadRequestException('Rombel atau peserta susulan tidak valid.');
       const placements = new Map(input.roomAssignments?.flatMap(({ slotId, studentIds }) =>
@@ -775,6 +920,27 @@ export class ExamScheduleService {
       }
       await tx.examProctor.deleteMany({ where: { sessionId } });
       if (proctorIds.length) await tx.examProctor.createMany({ data: proctorIds.map((userId) => ({ sessionId, userId })) });
+      let printIdentities = preparedPrintIdentities;
+      if (input.agendaId && !printIdentities) {
+        const stored = session.examSchedule ? await tx.examParticipantPrintIdentity.findMany({ where: { sessionId } }) : [];
+        const storedByStudent = new Map(stored.map(identity => [identity.studentId, identity]));
+        const missingIds = roster.filter(({ id }) => !storedByStudent.has(id)).map(({ id }) => id);
+        const missing = missingIds.length ? await tx.student.findMany({
+          where: { id: { in: missingIds }, deletedAt: null, status: 'active', user: { isActive: true, deletedAt: null } },
+          select: { id: true, nis: true, classId: true, class: { select: { name: true } }, user: { select: { fullName: true } } },
+        }) : [];
+        const missingByStudent = new Map(missing.map(student => [student.id, student]));
+        printIdentities = roster.map(({ id: studentId, classId }) => {
+          const original = storedByStudent.get(studentId);
+          if (original) return original;
+          const student = missingByStudent.get(studentId);
+          const slotId = placements.get(studentId);
+          if (!student?.class || student.classId !== classId || !slotId)
+            throw new ConflictException('Identitas cetak peserta baru berubah. Periksa kembali rencana.');
+          return { sessionId, studentId, nis: student.nis, fullName: student.user.fullName, className: student.class.name,
+            number: null, seat: null, originalRoomSlotId: slotId };
+        });
+      }
       await tx.examParticipant.deleteMany({ where: { sessionId } });
       await tx.examParticipant.createMany({ data: roster.map(({ id, classId }) => {
         const item = candidates?.get(id);
@@ -782,6 +948,7 @@ export class ExamScheduleService {
           roomSlotId: placements.get(id) ?? null, makeupSourceGradeId: item?.gradeId,
           makeupGradeSnapshot: item?.snapshot };
       }) });
+      if (printIdentities?.length) await tx.examParticipantPrintIdentity.createMany({ data: printIdentities });
       await this.audit(tx, user, sessionId, 'exam.plan', { opensAt: input.opensAt, closesAt: input.closesAt, participantCount: roster.length });
       return tx.examSchedule.findUniqueOrThrow({ where: { sessionId }, select: examWindowSelect });
     };
@@ -825,6 +992,33 @@ export class ExamScheduleService {
       if (prior) throw new ConflictException('Slot bertabrakan dengan jadwal lama.');
     }
     return slots;
+  }
+
+  private async assertFinalRoster(tx: Prisma.TransactionClient, classIds: string[],
+    approved: readonly { id: string; classId: string | null }[], makeup: boolean) {
+    const error = new ConflictException('Daftar peserta berubah atau sedang diperbarui. Tinjau ulang sebelum menerbitkan.');
+    if (!classIds.length) throw error;
+    const scope = Prisma.join(classIds.map(id => Prisma.sql`${id}::uuid`));
+    try {
+      // Class writes also protect against new members between this read and commit.
+      const classes = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+        SELECT id FROM academic.classes WHERE id IN (${scope}) ORDER BY id FOR UPDATE NOWAIT`);
+      if (classes.length !== classIds.length) throw error;
+      // Lock inactive members too, so activation and departures cannot invalidate the confirmed roster.
+      const rows = await tx.$queryRaw<Array<{ id: string; classId: string; active: boolean }>>(Prisma.sql`
+        SELECT s.id, s.class_id AS "classId",
+          (s.status = 'active' AND s.deleted_at IS NULL AND u.is_active AND u.deleted_at IS NULL) AS active
+        FROM student.students s JOIN auth.users u ON u.id = s.user_id
+        WHERE s.class_id IN (${scope})
+        ORDER BY s.id FOR SHARE OF s, u NOWAIT`);
+      const approvedIds = new Set(approved.map(({ id }) => id));
+      const current = rows.filter(row => row.active && (!makeup || approvedIds.has(row.id)));
+      if (rosterVersion(current) !== rosterVersion(approved)) throw error;
+    } catch (cause) {
+      if (cause instanceof Prisma.PrismaClientKnownRequestError && cause.code === 'P2010' && cause.meta?.code === '55P03')
+        throw error;
+      throw cause;
+    }
   }
 
   async publish(sessionId: string, user: AuthUser, transaction?: Prisma.TransactionClient,
@@ -952,6 +1146,8 @@ export class ExamScheduleService {
         data: { publishedAt, ...(immediate ? { opensAt: publishedAt } : {}) }, select: examWindowSelect });
       if (immediate && latePublicationState(draft, draft.session.durationMinutes, new Date()) !== 'ready')
         throw new ConflictException('Batas masuk atau sisa waktu berubah. Atur jadwal baru sebelum menerbitkan.');
+      await this.assertFinalRoster(tx, program ? [...programClasses] : classId ? [classId] : [],
+        students.map(({ studentId, student }) => ({ id: studentId, classId: student.classId })), Boolean(draft.makeupOfSessionId));
       return updated;
     };
     return transaction ? operation(transaction) : this.db.$transaction(operation);

@@ -1,11 +1,13 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Put, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Post, Put, Query } from '@nestjs/common';
 import type { AuthUser } from '@smk/auth';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { ZodPipe } from '../common/pipes/zod-validation.pipe';
+import { RequirePermission } from '../permissions/decorators/require-permission.decorator';
 import { programStaffRoles } from './assessment-program-authority';
-import { ProgramDraftSchema, ProgramKindSchema, ProgramProfileSchema, ProgramProctorSearchSchema, ShareProgramPackageSchema,
-  type ProgramDraft, type ProgramKind, type ProgramProfile } from './assessment-program-contract';
+import { ProgramDraftSchema, ProgramKindChangeSchema, ProgramKindListSchema, ProgramKindRevisionSchema,
+  ProgramKindSchema, ProgramProfileSchema, ProgramProctorSearchSchema, ShareProgramPackageSchema,
+  type ProgramDraft, type ProgramKind, type ProgramKindChange, type ProgramKindList, type ProgramProfile } from './assessment-program-contract';
 import { AssessmentProgramService } from './assessment-program.service';
 
 @Controller('assessment-programs')
@@ -30,6 +32,43 @@ export class AssessmentProgramController {
   @Roles(...programStaffRoles)
   createKind(@Body(ZodPipe(ProgramKindSchema)) input: ProgramKind, @CurrentUser() user: AuthUser) {
     return this.programs.createKind(input, user);
+  }
+
+  @Post('kinds/managed')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  createManagedKind(@Body(ZodPipe(ProgramKindSchema)) input: ProgramKind, @CurrentUser() user: AuthUser) {
+    return this.programs.createKind(input, user, true);
+  }
+
+  @Get('kinds')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  kinds(@Query(ZodPipe(ProgramKindListSchema)) query: ProgramKindList, @CurrentUser() user: AuthUser) {
+    return this.programs.manageKinds(query, user);
+  }
+
+  @Get('kinds/:id')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  kind(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser) {
+    return this.programs.manageKind(id, user);
+  }
+
+  @Put('kinds/:id')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  updateKind(@Param('id', ParseUUIDPipe) id: string, @Body(ZodPipe(ProgramKindChangeSchema)) input: ProgramKindChange,
+    @CurrentUser() user: AuthUser) {
+    return this.programs.changeKind(id, input.revision, user, input.change);
+  }
+
+  @Delete('kinds/:id')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  deleteKind(@Param('id', ParseUUIDPipe) id: string, @Body(ZodPipe(ProgramKindRevisionSchema)) input: { revision: string },
+    @CurrentUser() user: AuthUser) {
+    return this.programs.changeKind(id, input.revision, user);
   }
 
   @Put('packages/:id/share')

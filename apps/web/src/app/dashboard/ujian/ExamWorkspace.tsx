@@ -1,7 +1,8 @@
 'use client';
 
 import { ClipboardCheck } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import dynamic from 'next/dynamic';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { ExamIncidentActions } from './ExamIncidentActions';
 import { AssessmentProgramsPanel } from './AssessmentProgramsPanel';
@@ -9,6 +10,8 @@ import { ExamOperationsPanel, RoomPlacementFields, type ExamAgendaPlacement, typ
 
 import { ExamScheduleList, defaultExamFilters, type Exam, type ExamView, type ExamFilters, type ExamPageResult } from './ExamScheduleList';
 import { ExamScheduleDetails } from './ExamScheduleDetails';
+import { ExamPlanningPackagePicker } from './ExamPlanningPackagePicker';
+import { ExamPlanningDraftPicker, type PlanningDraft } from './ExamPlanningDraftPicker';
 import { ExamSchoolPeriodPanel } from './ExamSchoolPeriodPanel';
 import { ExamParticipantDetails, ExamParticipantStatus, examAttendanceLabel, type ExamAttendance, type ExamParticipantTarget } from './ExamParticipantDetails';
 
@@ -39,7 +42,6 @@ function participantLabel(person: Person, asOf: number): MonitorLabel {
 }
 type Options = {
   drafts: { id: string; title: string; class: { name: string } | null; durationMinutes: number }[];
-  packages: { id: string; title: string; subject: string; version: number }[];
   proctors: { id: string; fullName: string }[];
 };
 const surface = 'border-[var(--staff-line,#e2e8f0)] bg-[var(--staff-panel,#fff)] text-[var(--staff-text,#0f172a)]';
@@ -47,6 +49,15 @@ const muted = 'text-[var(--staff-muted,#475569)]';
 const panel = `min-w-0 space-y-4 rounded-2xl border p-4 sm:p-5 ${surface}`;
 const control = `min-h-11 rounded-lg border px-3 py-2 text-sm ${surface}`;
 const primary = 'min-h-11 rounded-lg bg-emerald-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50';
+const planningMode = control + ' aria-pressed:border-emerald-600 aria-pressed:font-bold aria-pressed:ring-1 aria-pressed:ring-emerald-600';
+const ExamAgendaPlanner = dynamic(() => import('./ExamAgendaPlanner').then(module => module.ExamAgendaPlanner), {
+  loading: () => <p role="status">Memuat penyusunan agenda…</p>,
+});
+const ExamKindSettings = dynamic(() => import('./ExamKindSettings').then(module => module.ExamKindSettings));
+const planningDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Jakarta' });
+type PreparationSource = 'studio' | 'requests' | 'programs';
+const sources = [{ id: 'studio', label: 'Draf Studio' }, { id: 'requests', label: 'Pengajuan Guru' },
+  { id: 'programs', label: 'Program asesmen' }] as const;
 const time = new Intl.DateTimeFormat('id-ID', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Jakarta' });
 function lastSave(person: Person, total?: number) {
   const response = person.response;
@@ -81,9 +92,17 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json();
 }
 
-export function ExamWorkspace({ student, canAuthor, canPlan, canReadSchoolPeriod, day }: {
-  student: boolean; canAuthor: boolean; canPlan: boolean; canReadSchoolPeriod?: boolean; day: string;
+export function ExamWorkspace({ student, canAuthor, canPlan, canReadSchoolPeriod, day, startWithProgram }: {
+  student: boolean; canAuthor: boolean; canPlan: boolean; canReadSchoolPeriod?: boolean; day: string; startWithProgram?: boolean;
 }) {
+  const draftFieldId = useId();
+  const preparePanelId = useId();
+  const [area, setArea] = useState<'prepare' | 'schedule'>(() => !student && (canPlan || canAuthor || startWithProgram) ? 'prepare' : 'schedule');
+  const [source, setSource] = useState<PreparationSource>(startWithProgram ? 'programs' : canPlan ? 'studio' : 'requests');
+  const [settings, setSettings] = useState(false);
+  const [catalogVersion, setCatalogVersion] = useState(0);
+  const settingsTrigger = useRef<HTMLButtonElement>(null);
+  const prepareHeading = useRef<HTMLHeadingElement>(null);
   const [view, setView] = useState<ExamView>('schedule');
   const [filterState, setFilterState] = useState(() => ({
     schedule: defaultExamFilters(day, 'schedule'), archive: defaultExamFilters(day, 'archive'),
@@ -109,7 +128,7 @@ export function ExamWorkspace({ student, canAuthor, canPlan, canReadSchoolPeriod
   const [list, setList] = useState<{ query: string; result: ExamPageResult }>();
   const result = list?.query === query ? list.result : undefined;
   const [listError, setListError] = useState<{ query: string; message: string }>();
-  const [detailTarget, setDetailTarget] = useState<{ exam: Exam; action?: 'publish' | 'edit' }>();
+  const [detailTarget, setDetailTarget] = useState<{ exam: Pick<Exam, 'sessionId'>; action?: 'publish' | 'edit' }>();
   const detailTrigger = useRef<HTMLButtonElement | null>(null);
   const [options, setOptions] = useState<Options>();
   const monitorTrigger = useRef<HTMLButtonElement | null>(null);
@@ -125,6 +144,9 @@ export function ExamWorkspace({ student, canAuthor, canPlan, canReadSchoolPeriod
   const [monitorData, setMonitor] = useState<Monitor>();
   const monitor = monitorData?.sessionId === selected ? monitorData : undefined;
   const [panelOpen, setPanelOpen] = useState(false);
+  const [batch, setBatch] = useState(false);
+  const [planningDenied, setPlanningDenied] = useState(false);
+  const [planningDraft, setPlanningDraft] = useState<PlanningDraft>();
   const [confirm, setConfirm] = useState<Exam>();
   const [cancel, setCancel] = useState<Exam>();
   const [cancelReason, setCancelReason] = useState('');
@@ -135,6 +157,7 @@ export function ExamWorkspace({ student, canAuthor, canPlan, canReadSchoolPeriod
   const [monitorFailure, setMonitorFailure] = useState('');
   const [sessionId, setSessionId] = useState('');
   const [selectedPackage, setSelectedPackage] = useState('');
+  const [packageRevision, setPackageRevision] = useState(0);
   const [room, setRoom] = useState('');
   const [starts, setStarts] = useState('');
   const [entry, setEntry] = useState('');
@@ -213,18 +236,19 @@ export function ExamWorkspace({ student, canAuthor, canPlan, canReadSchoolPeriod
     }
   }, [query]);
   useEffect(() => {
-    if (!query) { setLoading(false); return; }
+    if (!query || area !== 'schedule') { setLoading(false); return; }
     setLoading(true);
     const delay = setTimeout(() => void reload(), 220);
     return () => { clearTimeout(delay); request.current?.abort(); };
-  }, [query, reload]);
+  }, [area, query, reload]);
   useEffect(() => {
-    if (!canPlan && (!panelOpen || !canAuthor)) return;
-    let live = true;
-    void api<Options>('/options').then((value) => { if (live) setOptions(value); },
-      (error: Error) => { if (live) setFailure(error.message); });
-    return () => { live = false; };
-  }, [panelOpen, canAuthor, canPlan]);
+    if (!panelOpen || batch || planningDenied || (!canPlan && !canAuthor)) return;
+    const abort = new AbortController();
+    void api<Options>(canPlan ? '/options?scope=proctors' : '/options', { signal: abort.signal })
+      .then((value) => { if (!abort.signal.aborted) setOptions(value); },
+        (error: Error) => { if (!abort.signal.aborted) setFailure(error.message); });
+    return () => abort.abort();
+  }, [panelOpen, batch, planningDenied, canAuthor, canPlan]);
 
   const loadMakeupOptions = useCallback(async (signal?: AbortSignal, next?: ExamPageResult) => {
     if (!makeupDay) return;
@@ -324,7 +348,7 @@ export function ExamWorkspace({ student, canAuthor, canPlan, canReadSchoolPeriod
 
   function plan(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!sessionId || !selectedPackage || (useAgenda ? !agendaPlacement || !assignments : !proctors.length) ||
+    if (!canPlan || !sessionId || !selectedPackage || (useAgenda ? !agendaPlacement || !assignments : !proctors.length) ||
         starts > entry || starts >= ends || entry > ends ||
         (makeupOf && !makeupParticipants.length)) {
       setFailure('Pilih paket, draft, proktor, dan urutkan waktu buka, batas masuk, lalu tutup.');
@@ -333,16 +357,43 @@ export function ExamWorkspace({ student, canAuthor, canPlan, canReadSchoolPeriod
     void save(async () => {
       const tz = (value: string) => `${value}:00+07:00`;
       await api(`/${sessionId}`, { method: 'PUT', body: JSON.stringify({
-        packageId: selectedPackage, opensAt: tz(starts), latestEntryAt: tz(entry), closesAt: tz(ends),
+        packageId: selectedPackage, createOnly: true, opensAt: tz(starts), latestEntryAt: tz(entry), closesAt: tz(ends),
         ...(useAgenda ? { agendaId: agendaPlacement?.agendaId, roomAssignments: assignments } : { room, proctorIds: proctors }),
         ...(makeupOf ? { makeupOfSessionId: makeupOf, participantIds: makeupParticipants } : {}),
       }) });
       setNotice('Draf jadwal tersimpan. Periksa sebelum diterbitkan.');
+      chooseDraft();
       setPanelOpen(false);
       setMakeupOf(''); setMakeupRoster([]); setMakeupParticipants([]);
-      if (date === starts.slice(0, 10)) await reload();
-      else setDate(starts.slice(0, 10));
+      openSchedule(starts.slice(0, 10));
     });
+  }
+
+  const denyPlanning = useCallback(() => {
+    setPlanningDenied(true);
+    setPlanningDraft(undefined);
+    setSessionId(''); setSelectedPackage(''); setAssignments(null);
+  }, []);
+
+  function openSchedule(nextDate: string) {
+    if (date === nextDate && view === 'schedule' && area === 'schedule') void reload();
+    else setDate(nextDate);
+    setArea('schedule');
+    requestAnimationFrame(() => examHeading.current?.focus());
+  }
+
+  function chooseDraft(draft?: PlanningDraft) {
+    setPlanningDraft(draft);
+    setSessionId(draft?.id ?? '');
+    setSelectedPackage('');
+    setAssignments(null);
+  }
+
+  function startStudio(draft?: PlanningDraft) {
+    chooseDraft(draft);
+    setBatch(false);
+    setPanelOpen(true);
+    requestAnimationFrame(() => prepareHeading.current?.focus());
   }
 
   return (
@@ -350,55 +401,85 @@ export function ExamWorkspace({ student, canAuthor, canPlan, canReadSchoolPeriod
       <header className="flex flex-wrap items-start justify-between gap-3">
         <div><h1 ref={examHeading} tabIndex={-1} className="flex items-center gap-2 text-2xl font-bold"><ClipboardCheck className="h-6 w-6 text-emerald-600" />{student ? 'Jadwal Ujian' : 'Ujian'}</h1>
           <p className="mt-1 text-sm text-[var(--staff-muted,#475569)]">{student ? 'Lihat jadwal dan waktu masuk ujian Anda.' : 'Lihat jadwal, peserta, dan status ujian sesuai kewenangan Anda.'}</p></div>
-        {view === 'schedule' && (canAuthor || canPlan) && <button className={primary} onClick={() => setPanelOpen((open) => !open)} aria-expanded={panelOpen}>
-          {panelOpen ? 'Tutup penyusunan' : 'Siapkan ujian'}
-        </button>}
+        {canPlan && <button ref={settingsTrigger} type="button" className={control} onClick={() => setSettings(true)}>Pengaturan ujian</button>}
       </header>
       {failure && <p role="alert" className="rounded-lg bg-amber-50 p-3 text-amber-900">{failure}</p>}
       {notice && <p role="status" className="rounded-lg bg-emerald-50 p-3 text-emerald-900">{notice}</p>}
-      <ExamScheduleList view={view} filters={filters} student={student} canPlan={canPlan} result={result}
-        error={listError?.query === query ? listError.message : ''} loading={Boolean(query) && (loading || (!result && listError?.query !== query))}
-        onView={(next) => { setView(next); if (next === 'archive') setPanelOpen(false); }}
-        onFilters={updateFilters} onReset={() => setFilterState((state) => ({ ...state, [view]: defaultExamFilters(day, view) }))}
-        onReload={(cursor) => void reload(cursor, result?.asOf)}
-        onDetail={(exam, event, action) => { detailTrigger.current = event.currentTarget; setDetailTarget({ exam, action }); }}
-        onMonitor={(exam, event) => {
-          monitorTrigger.current = event.currentTarget; setSelected(exam.sessionId);
-          setParticipantSearch(''); setParticipantPage(1); setParticipantStatus(''); setParticipantRoom(''); setNeedsAttention(false);
-        }}
-        onPublish={setConfirm}
-        onCancel={(exam) => { setCancelReason(''); setFailure(''); setCancel(exam); }} />
-      {view === 'schedule' && <AssessmentProgramsPanel student={student} canAuthor={canAuthor} onPublished={() => { void reload(); }} />}
-      {view === 'schedule' && canReadSchoolPeriod && <ExamSchoolPeriodPanel day={date} />}
-      {view === 'schedule' && !student && <ExamOperationsPanel day={date} canPlan={canPlan} onPlacement={setAgendaPlacement} /> }
-      {view === 'schedule' && panelOpen && (
-        <section className={panel}>
-          <h2 className="text-lg font-bold">Siapkan ujian</h2>
-          {!options ? <p role="status">Memuat draft dan paket…</p> : (
+      {!student && <nav aria-label="Ruang kerja ujian" className="flex flex-wrap gap-2 border-b border-[var(--staff-line)] pb-3">
+        <button type="button" className={planningMode} aria-pressed={area === 'prepare'} onClick={() => setArea('prepare')}>Persiapan</button>
+        <button type="button" className={planningMode} aria-pressed={area === 'schedule'} onClick={() => setArea('schedule')}>Jadwal dan arsip</button>
+      </nav>}
+      {!student && <section hidden={area !== 'prepare'} className={panel} aria-labelledby="exam-source-heading">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div><h2 id="exam-source-heading" className="text-lg font-bold">{panelOpen && source === 'studio' ? 'Sumber persiapan' : 'Perlu tindakan'}</h2>
+            <p className={`text-sm ${muted}`}>Lanjutkan draf, pengajuan, atau program yang sudah disiapkan.</p></div>
+          {(canPlan || canAuthor) && source === 'studio' && <button type="button" className={primary} onClick={() => {
+            if (panelOpen) setPanelOpen(false);
+            else if (sessionId || batch) {
+              setPanelOpen(true); requestAnimationFrame(() => prepareHeading.current?.focus());
+            } else startStudio();
+          }} aria-expanded={panelOpen} aria-controls={panelOpen ? preparePanelId : undefined}>
+            {panelOpen ? 'Tutup penyusunan' : 'Siapkan ujian'}</button>}
+        </div>
+        <nav aria-label="Sumber ujian" className="flex flex-wrap gap-2">
+          {sources.filter(item => item.id !== 'studio' || canPlan || canAuthor).map(item =>
+            <button key={item.id} type="button" aria-pressed={source === item.id} className={planningMode}
+              onClick={() => setSource(item.id)}>{item.label}</button>)}
+        </nav>
+        {canPlan && <div hidden={source !== 'studio' || panelOpen}>{planningDenied
+          ? <div><p role="alert">Izin menyusun ujian belum tersedia.</p><button type="button" className={control}
+            onClick={() => setPlanningDenied(false)}>Periksa akses</button></div>
+          : <ExamPlanningDraftPicker scope="queue" onChange={startStudio} onDenied={denyPlanning}
+            paused={area !== 'prepare' || source !== 'studio' || panelOpen} />}</div>}
+      </section>}
+      {(canPlan || canAuthor) && panelOpen && <div hidden={area !== 'prepare' || source !== 'studio'}>
+        <section id={preparePanelId} className={panel}>
+          <h2 ref={prepareHeading} tabIndex={-1} className="text-lg font-bold">Siapkan ujian</h2>
+          {canPlan && !planningDenied && <div className="flex flex-wrap gap-2">
+            <button type="button" className={planningMode} aria-pressed={!batch} onClick={() => setBatch(false)}>Satu sesi</button>
+            <button type="button" className={planningMode} aria-pressed={batch} onClick={() => setBatch(true)}>Beberapa rombel</button>
+          </div>}
+          {planningDenied ? <div className="space-y-2">
+            <p role="alert">Izin menyusun ujian belum tersedia. Periksa kembali akses sebelum melanjutkan.</p>
+            <button type="button" className={control} onClick={() => setPlanningDenied(false)}>Periksa akses</button>
+          </div> : batch && canPlan ? <ExamAgendaPlanner day={date} initialDraft={planningDraft} onDenied={denyPlanning} onSaved={(count, nextDate) => {
+            chooseDraft();
+            setBatch(false);
+            setPanelOpen(false);
+            setNotice(count + ' draf jadwal tersimpan. Periksa di daftar sebelum diterbitkan.');
+            openSchedule(nextDate);
+          }} /> : !options ? <p role="status">Memuat pilihan ujian…</p> : (
             <form onSubmit={plan} className="grid gap-3 sm:grid-cols-2">
-              <label className="grid gap-1 text-sm font-semibold">Draft sumatif
-                <select className={control} value={sessionId} onChange={(event) => setSessionId(event.target.value)} required>
+              {canPlan ? <ExamPlanningDraftPicker scope="single" selected={planningDraft} onDenied={denyPlanning}
+                onChange={chooseDraft} /> : <div className="grid gap-1 text-sm font-semibold">
+                <label htmlFor={draftFieldId}>Draft sumatif</label>
+                <select id={draftFieldId} className={`w-full min-w-0 ${control}`} value={sessionId} disabled={busy} onChange={(event) => {
+                  setSessionId(event.target.value);
+                  setSelectedPackage('');
+                  setAssignments(null);
+                }} required>
                   <option value="">Pilih draft dari Studio Asesmen</option>
                   {options.drafts.map((draft) => <option key={draft.id} value={draft.id}>{draft.title} · {draft.class?.name}</option>)}
                 </select>
-              </label>
+              </div>}
               {canAuthor && <button type="button" className={control} disabled={busy || !sessionId} onClick={() => void save(async () => {
                 await api(`/${sessionId}/package`, { method: 'POST' });
-                setOptions(await api<Options>('/options'));
+                if (!canPlan) setOptions(await api<Options>('/options'));
+                setSelectedPackage('');
+                setPackageRevision((revision) => revision + 1);
                 setNotice('Versi paket soal tersedia untuk dijadwalkan.');
               })}>Buat versi paket dari draft</button>}
               {canPlan && <>
-                <label className="grid gap-1 text-sm font-semibold">Paket soal
-                  <select className={control} value={selectedPackage} onChange={(event) => setSelectedPackage(event.target.value)} required>
-                    <option value="">Pilih paket</option>
-                    {options.packages.map((pkg) => <option key={pkg.id} value={pkg.id}>{pkg.subject} · {pkg.title} · versi {pkg.version}</option>)}
-                  </select>
-                </label>
-                <label className="flex min-h-11 items-center gap-2 text-sm font-semibold">
+                {sessionId ? <ExamPlanningPackagePicker key={`${sessionId}:${packageRevision}`} sessionId={sessionId}
+                  value={selectedPackage} onChange={setSelectedPackage} disabled={busy} control={control} onDenied={denyPlanning} />
+                  : <p className={`self-center text-sm ${muted}`}>Pilih draf dahulu untuk melihat paket soal.</p>}
+                <div className="space-y-2"><label className="flex min-h-11 items-center gap-2 text-sm font-semibold">
                   <input type="checkbox" checked={useAgenda} disabled={!agendaPlacement && !useAgenda}
                     onChange={(event) => { setAssignments(null); setUseAgenda(event.target.checked); }} />
                   Gunakan ruang dan penugasan dari agenda aktif
-                </label>
+                </label><a href="#operasional-ujian" className="inline-flex min-h-11 items-center text-sm font-semibold underline underline-offset-4">
+                  Pilih agenda dan ruang
+                </a></div>
                 {!useAgenda && <label className="grid gap-1 text-sm font-semibold">Ruang
                   <input className={control} value={room} onChange={(event) => setRoom(event.target.value)} required maxLength={80} />
                 </label>}
@@ -460,12 +541,41 @@ export function ExamWorkspace({ student, canAuthor, canPlan, canReadSchoolPeriod
                 {useAgenda && agendaPlacement && <RoomPlacementFields key={agendaPlacement.agendaId + ':' + sessionId}
                   sessionId={sessionId} slots={agendaPlacement.slots} makeup={makeupPlacement} onChange={setAssignments} />}
                 {useAgenda && !agendaPlacement && <p role="status">Pilih agenda dan pemakaian ruang terlebih dahulu.</p>}
-                <button type="submit" disabled={busy || (useAgenda && (!agendaPlacement || !assignments)) || (Boolean(makeupOf) && !makeupParticipants.length)} className={primary}>Simpan draf jadwal</button>
+                <button type="submit" disabled={busy || !selectedPackage || (useAgenda && (!agendaPlacement || !assignments)) || (Boolean(makeupOf) && !makeupParticipants.length)} className={primary}>Simpan draf jadwal</button>
               </>}
             </form>
           )}
         </section>
-      )}
+      </div>}
+      {area === 'prepare' && !student && source !== 'studio' &&
+        <AssessmentProgramsPanel key={source} student={false} canAuthor={canAuthor} part={source} catalogVersion={catalogVersion} canManageCatalog={canPlan}
+          onPublished={opensAt => openSchedule(opensAt ? planningDate.format(new Date(opensAt)) : date)}
+          onSeeSchedule={(id, opensAt, trigger) => {
+            detailTrigger.current = trigger;
+            openSchedule(planningDate.format(new Date(opensAt)));
+            setDetailTarget({ exam: { sessionId: id } });
+          }} />}
+      {settings && canPlan && <ExamKindSettings onClose={() => {
+        setSettings(false); requestAnimationFrame(() => settingsTrigger.current?.focus());
+      }} onChange={() => setCatalogVersion(value => value + 1)} />}
+      {area === 'schedule' &&
+      <ExamScheduleList view={view} filters={filters} student={student} canPlan={canPlan} result={result}
+        error={listError?.query === query ? listError.message : ''} loading={Boolean(query) && (loading || (!result && listError?.query !== query))}
+        onView={(next) => { setView(next); if (next === 'archive') { setSelectedPackage(''); setPanelOpen(false); } }}
+        onFilters={updateFilters} onReset={() => setFilterState((state) => ({ ...state, [view]: defaultExamFilters(day, view) }))}
+        onReload={(cursor) => void reload(cursor, result?.asOf)}
+        onDetail={(exam, event, action) => { detailTrigger.current = event.currentTarget; setDetailTarget({ exam, action }); }}
+        onMonitor={(exam, event) => {
+          monitorTrigger.current = event.currentTarget; setSelected(exam.sessionId);
+          setParticipantSearch(''); setParticipantPage(1); setParticipantStatus(''); setParticipantRoom(''); setNeedsAttention(false);
+        }}
+        onPublish={setConfirm}
+        onCancel={(exam) => { setCancelReason(''); setFailure(''); setCancel(exam); }} />}
+      {area === 'schedule' && view === 'schedule' && student && <AssessmentProgramsPanel student canAuthor={false} onPublished={() => { void reload(); }} />}
+      {area === 'schedule' && view === 'schedule' && canReadSchoolPeriod && <ExamSchoolPeriodPanel day={date} />}
+      {!student && ((area === 'schedule' && view === 'schedule') || (area === 'prepare' && canPlan && panelOpen && !batch && source === 'studio')) &&
+        <div id="operasional-ujian"><ExamOperationsPanel day={area === 'prepare' && starts ? starts.slice(0, 10) : date}
+          canPlan={canPlan} onPlacement={setAgendaPlacement} /></div>}
       {detailTarget && <ExamScheduleDetails exam={detailTarget.exam} initialAction={detailTarget.action} student={student} onClose={() => setDetailTarget(undefined)}
         restoreFocus={() => {
           const trigger = detailTrigger.current;

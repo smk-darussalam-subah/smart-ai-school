@@ -686,7 +686,7 @@ export default function PenilaianSesiModal({
                     >
                       Lanjut ke Soal
                     </button>
-                    <Link href="/dashboard/ujian#program-asesmen"
+                    <Link href="/dashboard/ujian?persiapan=program#program-asesmen"
                       className="inline-flex min-h-11 items-center rounded-md px-2 text-sm font-semibold text-emerald-800 underline underline-offset-4 focus-visible:outline focus-visible:outline-2 dark:text-emerald-300">
                       Atur simulasi atau asesmen lintas rombel
                     </Link>
