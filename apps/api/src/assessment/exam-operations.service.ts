@@ -4,7 +4,7 @@ import type { AuthUser } from '@smk/auth';
 import { createHash } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { PermissionsService } from '../permissions/permissions.service';
-import { AcademicPeriodService } from '../academic-period/academic-period.service';
+import { AcademicPeriodService, type AcademicPeriodIdentity } from '../academic-period/academic-period.service';
 import { getSchoolDate } from '../common/helpers/school-date.helper';
 import { acquireIdentityMutationLock, assertFreshMutationAuthority } from '../common/helpers/identity-mutation-lock';
 import type { CohortProctorInput, DeleteExamAgendaInput, EditExamAgendaInput, ExamAgendaInput, ExamAttendanceInput, ExamParticipantIncidentInput, ExamSchoolPeriodInput, ExamSlotInput } from './exam-contract';
@@ -21,6 +21,26 @@ export function lockExamPlanning(tx: Prisma.TransactionClient) {
 }
 
 type ExamTimeRange = { opensAt: Date; closesAt: Date };
+
+export function assertExamWindowWithinSemester({ opensAt, closesAt }: ExamTimeRange,
+  period: Pick<AcademicPeriodIdentity, 'startDate' | 'endDate'>) {
+  if (getSchoolDate(opensAt) < period.startDate || getSchoolDate(new Date(closesAt.getTime() - 1)) > period.endDate)
+    throw new BadRequestException('Waktu agenda harus berada dalam semester yang sama.');
+}
+
+export async function assertNoExamRoomConflict(db: Prisma.TransactionClient, window: ExamTimeRange,
+  roomKeys: string[], supervisorIds: string[], omitSlotId?: string) {
+  const overlap = { opensAt: { lt: window.closesAt }, closesAt: { gt: window.opensAt } };
+  const [slot, directExam] = await Promise.all([
+    db.examRoomSlot.findFirst({ where: { ...overlap, ...(omitSlotId ? { id: { not: omitSlotId } } : {}),
+      OR: [{ roomKey: { in: roomKeys } }, { supervisorId: { in: supervisorIds } }],
+    }, select: { id: true } }),
+    db.examSchedule.findFirst({ where: { ...overlap, agendaId: null, publishedAt: { not: null }, cancelledAt: null,
+      OR: [{ roomKey: { in: roomKeys } }, { proctors: { some: { userId: { in: supervisorIds } } } }],
+    }, select: { sessionId: true } }),
+  ]);
+  if (slot || directExam) throw new ConflictException('Ruang fisik atau Pengawas Ruang sudah digunakan pada waktu tersebut.');
+}
 
 export async function assertNoDirectProctorConflict(tx: Prisma.TransactionClient, window: ExamTimeRange, userIds: string[]) {
   if (!userIds.length) return;
@@ -176,18 +196,19 @@ export class ExamOperationsService {
       select: { grade: true } } }, orderBy: [{ opensAt: 'asc' }, { id: 'asc' }], take: 60 });
   }
 
-  async createAgenda(input: ExamAgendaInput, user: AuthUser) {
-    return this.db.$transaction(async (tx) => {
+  async createAgenda(input: ExamAgendaInput, user: AuthUser, transaction?: Prisma.TransactionClient, id?: string) {
+    const create = async (tx: Prisma.TransactionClient) => {
       await lockExamPlanning(tx);
       await this.periods.assertWritablePeriodWithCutoverLock(tx, input);
       await this.assertManager(tx, user);
       const { opensAt, closesAt, ...values } = input;
       if (Date.parse(closesAt) <= Date.now()) throw new BadRequestException('Agenda sudah lewat.');
-      const result = await tx.examAgenda.create({ data: { ...values, opensAt: new Date(opensAt), closesAt: new Date(closesAt) },
+      const result = await tx.examAgenda.create({ data: { id, ...values, opensAt: new Date(opensAt), closesAt: new Date(closesAt) },
         select: agendaSelect });
       await this.audit(tx, user, result.id, 'exam.agenda.create', input);
       return result;
-    });
+    };
+    return transaction ? create(transaction) : this.db.$transaction(create);
   }
 
   private async agendaCleanup(db: Prisma.TransactionClient, agenda: Agenda) {
@@ -236,8 +257,7 @@ export class ExamOperationsService {
         const now = new Date();
         if (previous.opensAt <= now || opensAt <= now)
           throw new ConflictException('Waktu hanya bisa diubah untuk agenda yang belum mulai, dengan jam mulai mendatang.');
-        if (getSchoolDate(opensAt) < period.startDate || getSchoolDate(new Date(closesAt.getTime() - 1)) > period.endDate)
-          throw new BadRequestException('Waktu agenda harus berada dalam semester yang sama.');
+        assertExamWindowWithinSemester({ opensAt, closesAt }, period);
 
         const outsideWindow = { OR: [{ opensAt: { lt: opensAt } }, { closesAt: { gt: closesAt } }] };
         const [room, schedule, proctor] = await Promise.all([
@@ -284,8 +304,8 @@ export class ExamOperationsService {
     });
   }
 
-  async assignCohort(agendaId: string, input: CohortProctorInput, user: AuthUser) {
-    return this.db.$transaction(async (tx) => {
+  async assignCohort(agendaId: string, input: CohortProctorInput, user: AuthUser, transaction?: Prisma.TransactionClient) {
+    const assign = async (tx: Prisma.TransactionClient) => {
       await lockExamPlanning(tx);
       const agenda = await this.getAgenda(tx, agendaId);
       await this.periods.assertWritablePeriodWithCutoverLock(tx, agenda);
@@ -309,25 +329,12 @@ export class ExamOperationsService {
       await tx.examAgenda.update({ where: { id: agendaId }, data: { revision: { increment: 1 } }, select: { id: true } });
       await this.audit(tx, user, agendaId, 'exam.cohort.assign', { grade: input.grade, before, after });
       return after;
-    });
+    };
+    return transaction ? assign(transaction) : this.db.$transaction(assign);
   }
 
-  private async assertSlotConflictFree(tx: Prisma.TransactionClient, roomKey: string, supervisorId: string,
-    opensAt: Date, closesAt: Date, omitId?: string) {
-    const [slot, legacy] = await Promise.all([
-      tx.examRoomSlot.findFirst({ where: { ...(omitId ? { id: { not: omitId } } : {}),
-        opensAt: { lt: closesAt }, closesAt: { gt: opensAt }, OR: [{ roomKey }, { supervisorId }],
-      }, select: { id: true } }),
-      tx.examSchedule.findFirst({ where: { agendaId: null, publishedAt: { not: null }, cancelledAt: null,
-        opensAt: { lt: closesAt }, closesAt: { gt: opensAt },
-        OR: [{ roomKey }, { proctors: { some: { userId: supervisorId } } }],
-      }, select: { sessionId: true } }),
-    ]);
-    if (slot || legacy) throw new ConflictException('Ruang fisik atau Pengawas Ruang sudah digunakan pada waktu tersebut.');
-  }
-
-  async createSlot(input: ExamSlotInput, user: AuthUser) {
-    return this.db.$transaction(async (tx) => {
+  async createSlot(input: ExamSlotInput, user: AuthUser, transaction?: Prisma.TransactionClient) {
+    const create = async (tx: Prisma.TransactionClient) => {
       await lockExamPlanning(tx);
       const agenda = await this.getAgenda(tx, input.agendaId);
       await this.periods.assertWritablePeriodWithCutoverLock(tx, agenda);
@@ -339,12 +346,13 @@ export class ExamOperationsService {
       const roomKey = examRoomKey(input.room);
       if (!roomKey || roomKey.length > 80) throw new BadRequestException('Nama ruang tidak valid.');
       await this.assertStaff(tx, input.supervisorId);
-      await this.assertSlotConflictFree(tx, roomKey, input.supervisorId, opensAt, closesAt);
+      await assertNoExamRoomConflict(tx, { opensAt, closesAt }, [roomKey], [input.supervisorId]);
       const result = await tx.examRoomSlot.create({ data: { ...input, opensAt, closesAt, roomKey }, select: slotSelect });
       await tx.examAgenda.update({ where: { id: input.agendaId }, data: { revision: { increment: 1 } }, select: { id: true } });
       await this.audit(tx, user, result.id, 'exam.room.create', { agendaId: agenda.id, roomKey, capacity: input.capacity });
       return result;
-    });
+    };
+    return transaction ? create(transaction) : this.db.$transaction(create);
   }
 
   async replaceSupervisor(slotId: string, supervisorId: string, user: AuthUser) {
@@ -357,7 +365,7 @@ export class ExamOperationsService {
       if (slot.closesAt <= new Date()) throw new ConflictException('Pemakaian ruang sudah selesai.');
       if (slot.supervisorId === supervisorId) return tx.examRoomSlot.findUniqueOrThrow({ where: { id: slotId }, select: slotSelect });
       await this.assertStaff(tx, supervisorId);
-      await this.assertSlotConflictFree(tx, slot.roomKey, supervisorId, slot.opensAt, slot.closesAt, slotId);
+      await assertNoExamRoomConflict(tx, slot, [slot.roomKey], [supervisorId], slotId);
       const result = await tx.examRoomSlot.update({ where: { id: slotId }, data: { supervisorId, readyAt: null }, select: slotSelect });
       await tx.examAgenda.update({ where: { id: slot.agendaId }, data: { revision: { increment: 1 } }, select: { id: true } });
       await this.audit(tx, user, slotId, 'exam.room.handover', { before: slot.supervisorId, after: supervisorId });
@@ -388,7 +396,7 @@ export class ExamOperationsService {
       }, select: { classId: true } });
       if (!session?.classId) throw new NotFoundException('Draf ujian berkelas tidak tersedia.');
       return tx.student.findMany({ where: { classId: session.classId, status: 'active', deletedAt: null,
-        user: { isActive: true, deletedAt: null } }, select: { id: true, user: { select: { fullName: true } } },
+        user: { isActive: true, deletedAt: null } }, select: { id: true, nis: true, user: { select: { fullName: true } } },
         orderBy: [{ user: { fullName: 'asc' } }, { id: 'asc' }], take: 501 });
     });
   }

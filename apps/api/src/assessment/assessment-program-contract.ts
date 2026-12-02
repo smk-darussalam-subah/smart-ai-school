@@ -10,6 +10,19 @@ export const ProgramKindSchema = z.object({
   allowsGrade: z.boolean().default(false),
 }).strict();
 
+export const ProgramKindListSchema = z.object({
+  q: z.string().trim().max(80).default(''), after: uuid.optional(),
+}).strict();
+export const ProgramKindRevisionSchema = z.object({ revision: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
+export const ProgramKindChangeSchema = ProgramKindRevisionSchema.extend({
+  change: z.discriminatedUnion('action', [
+    z.object({ action: z.literal('rename'), name: ProgramKindSchema.shape.name }).strict(),
+    z.object({ action: z.literal('visibility'), active: z.boolean() }).strict(),
+  ]),
+});
+export type ProgramKindList = z.infer<typeof ProgramKindListSchema>;
+export type ProgramKindChange = z.infer<typeof ProgramKindChangeSchema>;
+
 export const ProgramDraftSchema = z.object({
   requestId: uuid,
   title: z.string().trim().min(3).max(160),
@@ -49,7 +62,10 @@ export const ScheduleRequestSchema = z.object({
     ctx.addIssue({ code: 'custom', path: ['examDate'], message: 'Gunakan satu tanggal WIB untuk seluruh jadwal.' });
 });
 
-export const PublishScheduleRequestSchema = z.object({ revision: z.number().int().min(1) }).strict();
+export const PublishScheduleRequestSchema = z.object({
+  revision: z.number().int().min(1),
+  rosterVersion: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict();
 export const ScheduleRequestPackagesQuerySchema = z.object({ after: uuid.optional() }).strict();
 export const ProgramProctorSearchSchema = z.object({ q: z.string().trim().max(80).default('') }).strict();
 export const ShareProgramPackageSchema = z.object({ shared: z.boolean() }).strict();

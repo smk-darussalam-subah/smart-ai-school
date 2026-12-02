@@ -5,7 +5,7 @@ import { Roles } from '../auth/decorators/roles.decorator';
 import { ZodPipe } from '../common/pipes/zod-validation.pipe';
 import { RequirePermission } from '../permissions/decorators/require-permission.decorator';
 import { ExamCancelSchema, ExamDecision, ExamDecisionSchema, ExamIncidentInput, ExamIncidentSchema, ExamListSchema,
-  ExamPlan, ExamPlanSchema, RescheduleExam, RescheduleExamSchema, PublishExamNowSchema, PublishRequestNowSchema, TransferDeviceSchema, type TransferDeviceInput } from './exam-contract';
+  ExamPlan, ExamPlanSchema, ExamPlanningDraftsSchema, ExamPlanningPackagesSchema, RescheduleExam, RescheduleExamSchema, PublishExamNowSchema, PublishRequestNowSchema, TransferDeviceSchema, type TransferDeviceInput } from './exam-contract';
 import { ExamScheduleService } from './exam-schedule.service';
 import { programStaffRoles } from './assessment-program-authority';
 import { ScheduleRequestSchema, PublishScheduleRequestSchema, ScheduleRequestPackagesQuerySchema, type ScheduleRequest } from './assessment-program-contract';
@@ -24,7 +24,11 @@ export class ExamScheduleController {
 
   @Get('requests')
   @Roles(...programStaffRoles)
-  listRequests(@CurrentUser() user: AuthUser) { return this.exams.listRequests(user); }
+  listRequests(@CurrentUser() user: AuthUser, @Query('source') source?: unknown) {
+    if (source !== undefined && source !== 'studio' && source !== 'program')
+      throw new BadRequestException('Sumber pengajuan tidak valid.');
+    return this.exams.listRequests(user, source);
+  }
 
   @Get('requests/:id/packages')
   @Roles(...programStaffRoles)
@@ -41,21 +45,42 @@ export class ExamScheduleController {
 
   @Post('requests/:id/publish')
   @Roles(...programStaffRoles)
-  publishRequest(@Param('id', ParseUUIDPipe) id: string, @Body(ZodPipe(PublishScheduleRequestSchema)) input: { revision: number },
-    @CurrentUser() user: AuthUser) { return this.exams.publishRequest(id, input.revision, user); }
+  publishRequest(@Param('id', ParseUUIDPipe) id: string,
+    @Body(ZodPipe(PublishScheduleRequestSchema)) input: { revision: number; rosterVersion: string },
+    @CurrentUser() user: AuthUser) { return this.exams.publishRequest(id, input, user); }
 
   @Post('requests/:id/publish-now')
   @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
   @RequirePermission('academic.schedule.edit')
   publishRequestNow(@Param('id', ParseUUIDPipe) id: string,
-    @Body(ZodPipe(PublishRequestNowSchema)) body: { revision: number; reason: string }, @CurrentUser() user: AuthUser) {
-    return this.exams.publishRequest(id, body.revision, user, body.reason);
+    @Body(ZodPipe(PublishRequestNowSchema)) body: { revision: number; rosterVersion: string; reason: string },
+    @CurrentUser() user: AuthUser) {
+    return this.exams.publishRequest(id, body, user, body.reason);
   }
 
   @Get('options')
   @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM', 'GURU')
-  options(@CurrentUser() user: AuthUser) {
-    return this.exams.authorOptions(user);
+  options(@CurrentUser() user: AuthUser, @Query('scope') scope?: unknown) {
+    if (scope !== undefined && scope !== 'proctors') throw new BadRequestException('Pilihan jadwal tidak valid.');
+    return this.exams.authorOptions(user, scope === 'proctors');
+  }
+
+  @Get('planning-drafts')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  planningDrafts(@Query() input: unknown, @CurrentUser() user: AuthUser) {
+    const query = ExamPlanningDraftsSchema.safeParse(input);
+    if (!query.success) throw new BadRequestException('Pencarian draf ujian tidak valid.');
+    return this.exams.planningDrafts(query.data, user);
+  }
+
+  @Get(':id/planning-packages')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  planningPackages(@Param('id', ParseUUIDPipe) id: string, @Query() input: unknown, @CurrentUser() user: AuthUser) {
+    const parsed = ExamPlanningPackagesSchema.safeParse(input);
+    if (!parsed.success) throw new BadRequestException('Halaman paket soal tidak valid.');
+    return this.exams.planningPackages(id, parsed.data, user);
   }
 
   @Post(':id/package')
