@@ -21,6 +21,8 @@ import {
 } from '../actions';
 
 interface Props {
+  initialSearch?: string;
+  initialGradeId?: string;
   subject: string;
   classId: string;
   className: string;
@@ -57,6 +59,7 @@ function toWibIso(localValue: string): string | undefined {
 }
 
 export default function RemedialPanel({
+  initialSearch, initialGradeId,
   subject,
   classId,
   className,
@@ -64,7 +67,7 @@ export default function RemedialPanel({
   semester,
 }: Props) {
   const ready = subject !== 'all' && classId !== 'all';
-  const [candidateSearch, setCandidateSearch] = useState('');
+  const [candidateSearch, setCandidateSearch] = useState(initialSearch ?? '');
   const [candidates, setCandidates] = useState<RemedialCandidateData[]>([]);
   const [candidateTotal, setCandidateTotal] = useState(0);
   const [sessions, setSessions] = useState<AssessmentSessionData[]>([]);
@@ -79,6 +82,7 @@ export default function RemedialPanel({
   const [loading, setLoading] = useState(false);
   const [pending, startTransition] = useTransition();
   const requestSeq = useRef(0);
+  const targetGrade = useRef(initialGradeId);
 
   const questionSelections = useMemo<QuestionSelectionData[]>(
     () => selectedQuestionIds.map((questionId, order) => ({ questionId, order, points: 10 })),
@@ -122,6 +126,11 @@ export default function RemedialPanel({
       if (!questionRes.success) setError(questionRes.error ?? 'Gagal memuat Bank Soal.');
       setCandidates(candidateRes.data?.data ?? []);
       setCandidateTotal(candidateRes.data?.total ?? 0);
+      if (targetGrade.current && candidateRes.success) {
+        const target = targetGrade.current;
+        targetGrade.current = undefined;
+        if (candidateRes.data?.data.some(candidate => candidate.gradeId === target)) setSelectedGradeIds([target]);
+      }
       setSessions(sessionRes.data?.data ?? []);
       const questionData =
         (questionRes.data as { data?: QuestionOption[] } | undefined)?.data ?? [];

@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import Link from 'next/link';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -52,6 +53,7 @@ interface SiswaTableProps {
   total: number;
   classes: { id: string; name: string; grade?: number; majorCode?: string }[];
   canEdit: boolean;
+  showIdentityEditor?: boolean;
   withoutParentStudents: WithoutParentItem[];
   withoutParentTotal: number;
   readinessCounts: {
@@ -72,7 +74,7 @@ const STATUS_MAP: Record<string, { label: string; variant: 'default' | 'secondar
 };
 
 export default function SiswaTable({
-  students, total, classes, canEdit, withoutParentStudents, withoutParentTotal, readinessCounts, ppdbEnrollmentLead, query,
+  students, total, classes, canEdit, showIdentityEditor, withoutParentStudents, withoutParentTotal, readinessCounts, ppdbEnrollmentLead, query,
 }: SiswaTableProps) {
   const { setParams, isPending } = useQueryState();
   const [activeTab, setActiveTab] = useState<'semua' | 'tanpa-wali'>('semua');
@@ -123,6 +125,10 @@ export default function SiswaTable({
             </p>
           )}
         </div>
+        <div className="flex flex-wrap gap-2">
+          {showIdentityEditor && <Button asChild variant="outline" className="min-h-11">
+            <Link href={'/dashboard/siswa/identitas' + (query.classId ? '?classId=' + encodeURIComponent(query.classId) : '')}>Identitas siswa</Link>
+          </Button>}
         {canEdit && (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -148,6 +154,7 @@ export default function SiswaTable({
             </DropdownMenuContent>
           </DropdownMenu>
         )}
+        </div>
       </div>
 
       {canEdit && (

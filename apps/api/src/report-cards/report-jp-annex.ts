@@ -178,10 +178,10 @@ export function reportAttendanceForRead(
 export function reportAttendanceForList(
   value: Prisma.JsonValue | null,
   report: Parameters<typeof reportAttendanceForRead>[1],
+  jpSummary?: { expected: number; recorded: number; hadir: number; unknown: number } | null,
 ) {
   const readable = reportAttendanceForRead(value, report);
-  if (!readable || typeof readable !== 'object' || Array.isArray(readable) || !('jp' in readable))
-    return readable;
-  const { jp, ...daily } = readable;
-  return { ...daily, jpAvailable: jp !== undefined };
+  if (!readable || typeof readable !== 'object' || Array.isArray(readable)) return readable;
+  const { jp, document: _document, ...daily } = readable as Prisma.JsonObject;
+  return { ...daily, ...(jp !== undefined ? { jpAvailable: true } : {}), ...(jpSummary ? { jpSummary } : {}) };
 }

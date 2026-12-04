@@ -1,0 +1,64 @@
+.paper{margin:0 auto;max-width:210mm;background:#fff;color:#172936;line-height:1.42;padding:clamp(12px,3vw,26px);border:1px solid #c9d4d8;border-radius:10px;overflow-wrap:anywhere;font-size:14px}
+.mast,.identity,.summary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 16px}
+.mast{align-items:start;border-bottom:1px solid #afbec5;padding-bottom:10px}
+.school{display:flex;align-items:center;gap:8px}
+.school img{width:46px;height:46px;object-fit:contain;flex:none}
+.school strong{display:block;font-weight:750}
+.tagline{display:block;color:#465e6c;font-size:.86em;margin-top:2px}
+.address{font-style:italic;white-space:pre-line}
+.contact{text-align:right;font-size:.82em;color:#465e6c}
+.title{text-align:center;margin:14px 0}
+.title h2{font-weight:750;font-size:1.45em}
+.title p{color:#465e6c}
+.title .draftState{margin-top:4px;font-size:.85em}
+.status,.identity dt{color:#465e6c}
+.identity div{padding:3px 0 6px;border-bottom:1px solid #dce4e7}
+.identity dd{font-weight:650}
+.section,.summary,.sign{border-top:1px solid #c9d4d8;margin-top:14px;padding-top:10px}
+.paper h3{font-weight:700;margin-bottom:4px}
+.grades{width:100%;border-collapse:collapse}
+.subjectColumn{width:31%}
+.gradeColumn{width:14%}
+.grades :is(th,td){text-align:left;vertical-align:top;padding:6px 8px;border-bottom:1px solid #dce4e7}
+.grades tbody th{font-weight:500}
+.grades .grade{text-align:right;font-weight:700;font-variant-numeric:tabular-nums}
+.description{white-space:pre-line}
+.grades tfoot{background:#e9f4ef;color:#173a31;font-weight:750}
+.grades tfoot :is(th,td){padding-block:9px;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+.averageScope,.category{display:block;font-size:.86em}
+.category{color:#315c4f;font-weight:650}
+.cocurricular{display:flex;align-items:flex-start;gap:12px;justify-content:space-between}
+.cocurricularScore{flex:none;white-space:nowrap;border:1px solid #c5d8eb;border-radius:6px;padding:7px 10px;background:#edf4fc;color:#204979;font-variant-numeric:tabular-nums;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+.cocurricularScore strong{font-size:1.2em}
+.cocurricularScore span{font-size:.8em;margin-left:2px}
+.entry + .entry{border-left:1px solid #dce4e7;padding-left:12px}
+.score{display:block;font-size:1.35em;font-variant-numeric:tabular-nums}
+.status{font-size:.9em}
+.notes{white-space:pre-wrap}
+.issuedDate{text-align:right;color:#465e6c;margin-bottom:9px}
+.signers{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 16px;text-align:center}
+.signers strong{display:block;margin-top:6px}
+.toolbar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin:0 auto 12px;max-width:210mm}
+.page{padding:16px}
+@media screen and (max-width:480px){
+  .school{align-items:flex-start;flex-direction:column}
+  .mast,.identity,.summary,.signers{column-gap:9px}
+  .grades :is(th,td){padding-inline:4px}
+  .summary{grid-template-columns:1fr}
+  .entry + .entry{border-left:0;border-top:1px solid #dce4e7;padding:9px 0 0}
+}
+@page{size:A4;margin:13mm}
+@media print{
+  .toolbar{display:none}
+  .page,.paper{margin:0;padding:0;max-width:none}
+  .paper{border:0;border-radius:0;font-size:10pt;line-height:1.34}
+  .identity{column-gap:18px;row-gap:3px}
+  .identity div{display:grid;grid-template-columns:43% 1fr;align-items:baseline;gap:6px;padding:4px 0}
+  .grades :is(th,td){padding-block:4px}
+  .grades tfoot :is(th,td){padding-block:8px}
+  .signers strong{margin-top:22mm}
+  .mast,.summary,.sign,.identity>div,.grades tr,.paper h3{break-inside:avoid}
+  .paper h3{break-after:avoid}
+  .grades thead{display:table-header-group}
+  .grades tfoot{display:table-row-group}
+}

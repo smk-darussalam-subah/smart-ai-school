@@ -46,6 +46,7 @@ import PenilaianSesiModal from './PenilaianSesiModal';
 import SessionFlowModal from './SessionFlowModal';
 import ModulAjarForm from './ModulAjarForm';
 import RemedialPanel from './RemedialPanel';
+import TeacherFollowUpPanel from './TeacherFollowUpPanel';
 import PenugasanGuru from './PenugasanGuru';
 import RaporWaliKelas from './guru/RaporWaliKelas';
 import { fetchAssessmentSessions, type AssessmentSessionData } from '../actions';
@@ -238,8 +239,10 @@ export default function AkademikWorkspace({
     mode: 'preview' | 'monitor' | 'analysis';
     tab: 'diag' | 'form' | 'fb';
   } | null>(null);
+  const [followSession, setFollowSession] = useState('');
+  const [remedialTarget, setRemedialTarget] = useState<{ name: string; gradeId: string; classId: string; subject: string } | null>(null);
   const [penilaianPanel, setPenilaianPanel] = useState<
-    'nilai' | 'sesi' | 'bank' | 'koreksi' | 'remedial'
+    'nilai' | 'sesi' | 'bank' | 'koreksi' | 'follow' | 'remedial'
   >(initialWorkflow.teacherAssessmentPanel);
   useEffect(() => {
     if (routeWorkflow)
@@ -311,6 +314,11 @@ export default function AkademikWorkspace({
     () => savedAssessmentCards.filter((item) => item.assessmentSessionId),
     [savedAssessmentCards],
   );
+  const followIds = new Set(sessionRegistry.filter(s => s.type === 'sumatif' && s.purpose !== 'remedial' &&
+    (s.gradeTarget === 'uts' || s.gradeTarget === 'uas') && (s.status === 'active' || s.status === 'completed') &&
+    s.examSchedule?.publishedAt && !s.examSchedule.cancelledAt && !s.examSchedule.makeupOfSessionId).map(s => s.id));
+  const followCards = savedAssessmentCards.filter(c => followIds.has(c.assessmentSessionId));
+  const followCard = followCards.find(c => c.assessmentSessionId === followSession);
   const todaySessionCandidates = useMemo(
     () =>
       todayClasses
@@ -762,13 +770,14 @@ export default function AkademikWorkspace({
                 Pilih <b>Mapel</b> di bar atas untuk menampilkan nilai gradebook.
               </p>
             )}
-            <div className="mb-3 grid grid-cols-2 gap-1 rounded-xl bg-[#f4f7f5] p-1 sm:grid-cols-5">
+            <div className="mb-3 grid grid-cols-2 gap-1 rounded-xl bg-[#f4f7f5] p-1 sm:grid-cols-6">
               {(
                 [
                   ['nilai', 'Nilai'],
                   ['sesi', 'Sesi Asesmen'],
                   ['bank', 'Bank Soal'],
                   ['koreksi', 'Koreksi'],
+                  ['follow', 'Tindak lanjut'],
                   ['remedial', 'Remedial'],
                 ] as const
               ).map(([key, label]) => (
@@ -1066,13 +1075,26 @@ export default function AkademikWorkspace({
                       >
                         Buka Koreksi
                       </button>
+                      {followIds.has(item.assessmentSessionId) && <button type="button" className="min-h-11 rounded-lg border px-3 text-xs font-bold"
+                        onClick={() => { setFollowSession(item.assessmentSessionId); setPenilaianPanel('follow'); }}>Tindak lanjut sesi</button>}
                     </article>
                   ))
                 )}
               </div>
             )}
+            {penilaianPanel === 'follow' && <TeacherFollowUpPanel
+              sessions={followCards.map(c => ({id:c.assessmentSessionId,title:c.assessmentTitle,className:c.className}))}
+              sessionId={followCard?.assessmentSessionId ?? ''} selectSession={setFollowSession}
+              more={hasMoreSessions} loadingSessions={sessionLoading} loadMore={loadMoreSessions} registryError={sessionError} retryRegistry={retrySessionRegistry}
+              onInspect={monitor => { if (followCard) setPenilaian({ session: followCard, mode: monitor ? 'monitor' : 'analysis', tab: 'form' }); }}
+              onRemedial={row => { if (!followCard) return; setSelClass(followCard.classId); setSubject(followCard.subject);
+                setRemedialTarget({ ...row, classId:followCard.classId, subject:followCard.subject }); setPenilaianPanel('remedial'); }} />}
             {penilaianPanel === 'remedial' && (
               <RemedialPanel
+                key={selClass + '/' + subject + '/' + (remedialTarget?.gradeId ?? '')}
+                initialGradeId={remedialTarget?.classId === selClass && remedialTarget.subject === subject ? remedialTarget.gradeId : undefined}
+                initialSearch={remedialTarget?.classId === selClass && remedialTarget.subject === subject ? remedialTarget.name : undefined}
+
                 subject={subject}
                 classId={selClass}
                 className={selClassName || 'Semua Kelas'}
