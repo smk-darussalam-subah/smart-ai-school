@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
 import { Button } from '@/components/ui/button';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { readReportDescriptions, saveReportDescription } from '../actions';
@@ -20,10 +21,13 @@ export default function ReportDescriptionEditor({ reportId, version, onSaved }: 
   const [error, setError] = useState('');
   const [revision, setRevision] = useState(0);
   const [selected, setSelected] = useState('');
+  const [pendingSubject, setPendingSubject] = useState<string | null>(null);
+  const subjectSelect = useRef<HTMLSelectElement>(null);
   const editor = useRef<HTMLFormElement>(null);
   useEffect(() => {
     let active = true;
     setData(null);
+    setPendingSubject(null);
     setError('');
     readReportDescriptions(reportId).then(result => {
       if (!active) return;
@@ -42,17 +46,26 @@ export default function ReportDescriptionEditor({ reportId, version, onSaved }: 
     </div> : <p role="status" className="text-sm text-muted-foreground">Memuat mapel dan Modul Ajar…</p>)}
     {data && <div className="space-y-2">
       <Label htmlFor="description-subject">Mata pelajaran</Label>
-      <select id="description-subject" className="min-h-11 w-full rounded-md border border-input bg-background px-3 text-foreground"
+      <select ref={subjectSelect} id="description-subject" className="min-h-11 w-full rounded-md border border-input bg-background px-3 text-foreground"
         value={selected} onChange={event => {
           const next = event.target.value;
-          if (editor.current?.dataset.dirty === 'true' && !window.confirm('Pindah mapel dan buang perubahan deskripsi yang belum disimpan?')) return;
-          setSelected(next);
+          if (editor.current?.dataset.dirty === 'true') setPendingSubject(next);
+          else setSelected(next);
         }}>
         {data.subjects.map(item => <option key={item.subject}>{item.subject}</option>)}
       </select>
     </div>}
     {data && subject && <DescriptionForm key={subject.subject} reportId={reportId} version={data.updatedAt} subject={subject}
       formRef={editor} onSaved={onSaved} onAccessLost={message => { setData(null); setError(message); }} />}
+    <ConfirmDialog
+      open={Boolean(data && pendingSubject)}
+      onOpenChange={open => { if (!open) setPendingSubject(null); }}
+      title="Buang perubahan deskripsi?"
+      description="Perubahan yang belum disimpan akan dibuang saat Anda pindah mata pelajaran."
+      confirmLabel="Pindah mata pelajaran"
+      restoreFocus={() => subjectSelect.current?.focus()}
+      onConfirm={() => { if (pendingSubject) setSelected(pendingSubject); }}
+    />
   </section>;
 }
 
@@ -64,11 +77,17 @@ function DescriptionForm({ reportId, version, subject, onSaved, onAccessLost, fo
   const [reason, setReason] = useState('');
   const [source, setSource] = useState<Source | null>(subject.saved?.source ?? null);
   const [optionId, setOptionId] = useState('');
+  const [pendingOption, setPendingOption] = useState<Option | null>(null);
+  const suggestionButton = useRef<HTMLButtonElement>(null);
   const [busy, setBusy] = useState(false);
   const [stale, setStale] = useState(false);
   const [error, setError] = useState('');
   const option = subject.options.find(item => optionKey(item) === optionId);
   const dirty = text !== (subject.saved?.text ?? '') || reason.length > 0 || source !== (subject.saved?.source ?? null);
+  const applySuggestion = ({ moduleId, version: moduleVersion, objectiveIndex, text: suggestion }: Option) => {
+    setText(suggestion);
+    setSource({ moduleId, version: moduleVersion, objectiveIndex });
+  };
   const save = async (event: FormEvent) => {
     event.preventDefault();
     if (busy || stale) return;
@@ -105,11 +124,9 @@ function DescriptionForm({ reportId, version, subject, onSaved, onAccessLost, fo
       {option && <div className="space-y-2 rounded-md border bg-muted/30 p-3">
         <p className="text-sm font-semibold">{option.title} · TP {option.objectiveIndex + 1}</p>
         <p className="whitespace-pre-wrap break-words text-sm">{option.text}</p>
-        <Button type="button" variant="outline" className="min-h-11" disabled={busy || stale} onClick={() => {
-          if (text.trim() && text !== option.text && !window.confirm('Ganti isian deskripsi dengan saran yang dipilih?')) return;
-          const { moduleId, version: moduleVersion, objectiveIndex } = option;
-          setText(option.text);
-          setSource({ moduleId, version: moduleVersion, objectiveIndex });
+        <Button ref={suggestionButton} type="button" variant="outline" className="min-h-11" disabled={busy || stale} onClick={() => {
+          if (text.trim() && text !== option.text) setPendingOption(option);
+          else applySuggestion(option);
         }}>Gunakan saran</Button>
       </div>}
     </div> : <p className="text-sm text-muted-foreground">Belum ada tujuan pembelajaran yang cocok. Tulis deskripsi sesuai bukti capaian siswa.</p>}
@@ -130,5 +147,14 @@ function DescriptionForm({ reportId, version, subject, onSaved, onAccessLost, fo
     <Button className="min-h-11" type="submit" disabled={busy || stale || !text.trim() || reason.trim().length < 3}>
       {busy ? 'Menyimpan…' : 'Simpan deskripsi'}
     </Button>
+    <ConfirmDialog
+      open={Boolean(pendingOption)}
+      onOpenChange={open => { if (!open) setPendingOption(null); }}
+      title="Ganti isian deskripsi?"
+      description="Teks deskripsi akan diganti dengan saran dari Modul Ajar. Anda masih dapat menyuntingnya sebelum menyimpan."
+      confirmLabel="Ganti dengan saran"
+      restoreFocus={() => suggestionButton.current?.focus()}
+      onConfirm={() => { if (pendingOption) applySuggestion(pendingOption); }}
+    />
   </form>;
 }

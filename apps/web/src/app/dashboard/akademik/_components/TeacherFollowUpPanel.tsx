@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 
 const cases = {
   remedial: 'Remedial / perbaikan nilai', absence: 'Susulan ketidakhadiran', verify: 'Verifikasi kehadiran',
@@ -24,6 +25,9 @@ export default function TeacherFollowUpPanel(props: Props) {
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<{ sessionId: string; studentId: string; choice: Choice | ''; note: string } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [withdrawal, setWithdrawal] = useState<{ key: string; studentId: string; createdAt: string } | null>(null);
+  const withdrawalTrigger = useRef<HTMLButtonElement>(null);
+  const sessionSelect = useRef<HTMLSelectElement>(null);
   const [feedback, setFeedback] = useState<{ sessionId: string; error: boolean; message: string } | null>(null);
   const [refresh, setRefresh] = useState(0);
   const [result, setResult] = useState<{ key: string; rows?: Row[]; error?: string } | null>(null);
@@ -44,6 +48,9 @@ export default function TeacherFollowUpPanel(props: Props) {
   }, [sessionId, refresh]);
   const current = result?.key === sessionId + '/' + refresh ? result : null;
   const rows = current?.rows;
+  const withdrawable = withdrawal && current?.key === withdrawal.key ? rows?.find(row =>
+    row.studentId === withdrawal.studentId && row.decision?.createdAt === withdrawal.createdAt &&
+    !row.schedule && !row.hasRemedial) : undefined;
   const shown = useMemo(() => rows?.filter(r => (!focus || r.kind === focus) &&
     r.name.toLocaleLowerCase('id').includes(search.trim().toLocaleLowerCase('id'))) ?? [], [rows, focus, search]);
   async function save(row: Row) {
@@ -95,7 +102,11 @@ export default function TeacherFollowUpPanel(props: Props) {
   return <section className="space-y-4" aria-label="Tindak lanjut hasil ujian">
     <h3 className="text-base font-bold">Tindak lanjut hasil ujian</h3>
     <div className="grid gap-3 sm:grid-cols-2">
-      <label>Ujian asal<select className={field} value={sessionId} onChange={e => { setSelected(null); props.selectSession(e.target.value); }}>
+      <label>Ujian asal<select ref={sessionSelect} className={field} value={sessionId} onChange={e => {
+        setSelected(null);
+        setWithdrawal(null);
+        props.selectSession(e.target.value);
+      }}>
         <option value="">Pilih sesi UTS / UAS</option>
         {props.sessions.map(s => <option key={s.id} value={s.id}>{s.title} · {s.className}</option>)}
       </select></label>
@@ -137,7 +148,11 @@ export default function TeacherFollowUpPanel(props: Props) {
                 Buka remedial
               </button>}
               {row.decision && !row.schedule && !row.hasRemedial && <button type="button" className={button} disabled={saving}
-                onClick={() => { if (window.confirm('Tarik tindak lanjut untuk ' + row.name + '?')) void withdraw(row); }}>Tarik keputusan</button>}
+                onClick={event => {
+                  if (!current || !row.decision) return;
+                  withdrawalTrigger.current = event.currentTarget;
+                  setWithdrawal({ key: current.key, studentId: row.studentId, createdAt: row.decision.createdAt });
+                }}>Tarik keputusan</button>}
               {['essay', 'review', 'verify', 'incident', 'late'].includes(row.kind) && <button type="button" className={button}
                 onClick={() => props.onInspect(!['essay','review'].includes(row.kind))}>
                 {['essay', 'review'].includes(row.kind) ? 'Buka koreksi sesi' : 'Periksa monitor sesi'}
@@ -166,5 +181,18 @@ export default function TeacherFollowUpPanel(props: Props) {
           </form>}
         </li>;
       })}</ul></>}
+    <ConfirmDialog
+      open={Boolean(withdrawable)}
+      onOpenChange={open => { if (!open) setWithdrawal(null); }}
+      title="Tarik keputusan tindak lanjut?"
+      description={`Keputusan untuk ${withdrawable?.name ?? 'siswa ini'} akan ditarik.`}
+      confirmLabel="Tarik keputusan"
+      restoreFocus={() => {
+        const trigger = withdrawalTrigger.current;
+        if (trigger?.isConnected && !trigger.disabled) trigger.focus();
+        else sessionSelect.current?.focus();
+      }}
+      onConfirm={async () => { if (withdrawable) await withdraw(withdrawable); }}
+    />
   </section>;
 }
