@@ -46,6 +46,7 @@ export const ExamPlanSchema = z.object({
   }).strict()).min(1).max(30).optional(),
   makeupOfSessionId: uuid.optional(),
   participantIds: z.array(uuid).min(1).max(500).optional(),
+  followUp: z.object({ studentId: uuid, version: z.string().regex(/^[a-f0-9]{64}$/) }).strict().optional(),
 }).strict().superRefine((value, ctx) => {
   const open = Date.parse(value.opensAt), entry = Date.parse(value.latestEntryAt), close = Date.parse(value.closesAt);
   if (open >= close || open > entry || entry > close || close - open > 12 * 60 * 60_000)
@@ -60,6 +61,8 @@ export const ExamPlanSchema = z.object({
   }
   if (Boolean(value.makeupOfSessionId) !== Boolean(value.participantIds))
     ctx.addIssue({ code: 'custom', path: ['participantIds'], message: 'Pilih peserta dan sesi asal khusus ujian susulan.' });
+  if (value.followUp && (!value.makeupOfSessionId || !value.createOnly || !value.participantIds?.includes(value.followUp.studentId)))
+    ctx.addIssue({ code: 'custom', path: ['followUp'], message: 'Draf dari usulan harus memuat sesi asal dan siswa yang diusulkan.' });
   if (value.proctorIds && new Set(value.proctorIds).size !== value.proctorIds.length ||
       (value.participantIds && new Set(value.participantIds).size !== value.participantIds.length))
     ctx.addIssue({ code: 'custom', message: 'Proktor dan peserta harus unik.' });

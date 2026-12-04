@@ -53,6 +53,7 @@ export default async function RaporPage({ searchParams }: { searchParams: Search
     canDistribute={authority.can('report.distribute') && authority.hasRole('SUPER_ADMIN', 'KEPALA_SEKOLAH', 'TATA_USAHA')}
     canRecover={authority.can('report.recover') && authority.hasRole('SUPER_ADMIN')}
     isOperational={isOperational}
+    canUseDescriptionEditor={authority.hasRole('GURU') && authority.can('report.read')}
     learnerShell={learnerShell}
     defaultAcademicYear={semester.academicYear.code}
     defaultSemester={semester.number}

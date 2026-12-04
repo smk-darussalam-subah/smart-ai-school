@@ -2,7 +2,7 @@ import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
 import { getEffectiveRoles } from '@/lib/view-as';
 import { redirect } from 'next/navigation';
-import { apiFetch, PaginatedResponse } from '@/lib/api';
+import { apiFetch, apiFetchResult, PaginatedResponse } from '@/lib/api';
 import LoadError from '@/components/LoadError';
 import SiswaTable from './_components/SiswaTable';
 import {
@@ -78,6 +78,7 @@ export default async function SiswaPage({ searchParams }: { searchParams: Search
     registryData,
     withoutClassData,
     pendingConsentData,
+    identityClasses,
   ] = await Promise.all([
     apiFetch<PaginatedResponse<StudentItem>>(`/students?${qs.toString()}`, token),
     apiFetch<{ data: { id: string; name: string; grade?: number; majorCode?: string }[] }>('/classes?limit=100', token),
@@ -96,6 +97,9 @@ export default async function SiswaPage({ searchParams }: { searchParams: Search
     canEdit
       ? apiFetch<PaginatedResponse<StudentItem>>('/students?limit=1&consentStatus=pending', token)
       : Promise.resolve(null),
+    canEdit || roles.includes('GURU')
+      ? apiFetchResult<{ classes: { id: string }[] }>('/students/identities/classes', token)
+      : Promise.resolve(null),
   ]);
 
   if (
@@ -112,6 +116,8 @@ export default async function SiswaPage({ searchParams }: { searchParams: Search
   const withoutParentStudents = withoutParentData?.data ?? [];
   const withoutParentTotal = withoutParentData?.total ?? 0;
   const ppdbEnrollmentLead = toAcceptedPpdbEnrollmentLead(ppdbLeadData);
+  const showIdentityEditor = identityClasses?.status === 'success' &&
+    Array.isArray(identityClasses.data?.classes) && identityClasses.data.classes.length > 0;
 
   return (
     <SiswaTable
@@ -119,6 +125,7 @@ export default async function SiswaPage({ searchParams }: { searchParams: Search
       total={total}
       classes={classes}
       canEdit={canEdit}
+      showIdentityEditor={showIdentityEditor}
       withoutParentStudents={withoutParentStudents}
       withoutParentTotal={withoutParentTotal}
       readinessCounts={{
