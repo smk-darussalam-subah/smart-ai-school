@@ -75,6 +75,7 @@ import { resolveKktpThreshold, PersistedKktpProvenance } from '../academic/kktp-
 import { APPOINTMENT_ACTIVATION_LOCK_KEY } from '../appointments/appointments.service';
 import { AcademicPeriodService } from '../academic-period/academic-period.service';
 import { AssessmentWriteAdmission } from './assessment-write-admission';
+import { assertNoOfficialMakeupForRemedial } from './exam-follow-up';
 import { makeupFinalScore, readMakeupGradeSnapshot } from './exam-makeup-grade';
 import { assertExamWindow, authorizeExamDevice, effectiveExamClose, examAccessSelect, examDeadline } from './scheduled-exam-runtime';
 
@@ -162,7 +163,7 @@ const SESSION_SELECT = {
   teachingAssignment: { select: { id: true, subject: true } },
   teacher: { select: { id: true, user: { select: { fullName: true } } } },
   class: { select: { id: true, name: true } },
-  examSchedule: { select: examAccessSelect },
+  examSchedule: { select: { ...examAccessSelect, makeupOfSessionId: true } },
   program: { select: { id: true, kind: { select: { category: true, name: true } } } },
   _count: { select: { responses: true, remedialParticipants: true } },
 } as const;
@@ -4024,6 +4025,8 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
           kktpProvenance: kktp.source,
         });
       }
+      // Exam planning and remedial creation both hold the academic-period cutover lock here.
+      await assertNoOfficialMakeupForRemedial(tx, freshGrades);
       const txExistingLineage = await tx.remedialParticipant.findFirst({
         where: {
           sourceGradeId: { in: uniqueGradeIds },
@@ -4557,6 +4560,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
       });
       await this.assertRemedialManageAssignment(previous.sourceGrade.assignment, user, tx);
       await this.lockGradeSnapshots(tx, [previous.sourceGrade]);
+      await assertNoOfficialMakeupForRemedial(tx, [previous.sourceGrade]);
       const snapshot = await this.buildQuestionSnapshot(
         previous.sourceGrade.assignment.teacherId,
         previous.sourceGrade.assignment.subject,

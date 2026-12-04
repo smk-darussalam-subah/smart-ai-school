@@ -404,7 +404,7 @@ describe('academic operational UI contracts', () => {
     expect(reportHub).toContain(
       'generateReports({ classId, academicYear: defaultAcademicYear, semester: defaultSemester })',
     );
-    expect(reportHub).toContain('KKTP snapshot');
+    expect(reportHub).toContain('KKTP saat rapor dibuat');
     expect(reportHub).not.toContain('id="report-year"');
     expect(reportHub).not.toContain('setAcademicYear');
     expect(reportHub).not.toContain('setSemester');

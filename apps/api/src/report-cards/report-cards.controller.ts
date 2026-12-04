@@ -15,6 +15,7 @@ import { RequirePermission } from '../permissions/decorators/require-permission.
 import { PermissionsService } from '../permissions/permissions.service';
 import { ZodPipe } from '../common/pipes/zod-validation.pipe';
 import { ReportCardsService } from './report-cards.service';
+import { SaveReportDescriptionSchema, type SaveReportDescription } from './report-descriptions';
 import {
   GenerateReportsDto, GenerateReportsSchema, ListReportsQuerySchema,
   RecoverReportDto, RecoverReportSchema,
@@ -35,6 +36,15 @@ export class ReportCardsController {
   @Get('options/classes')
   listReadableClasses(@CurrentUser() user: AuthUser) {
     return this.service.listReadableClasses(user);
+  }
+
+  @Roles('SUPER_ADMIN', 'KEPALA_SEKOLAH', 'GURU', 'WAKA_KURIKULUM' as UserRole)
+  @RequirePermission('report.read')
+  @Get('readiness')
+  readiness(@Query() rawQuery: unknown, @CurrentUser() user: AuthUser) {
+    const parsed = GenerateReportsSchema.safeParse(rawQuery);
+    if (!parsed.success) throw new BadRequestException(parsed.error.errors);
+    return this.service.readiness(parsed.data, user);
   }
 
   // ── Rapor section endpoints (P23 — dedicated routes before :id) ───────────
@@ -108,6 +118,24 @@ export class ReportCardsController {
     const parsed = ListReportsQuerySchema.safeParse(rawQuery);
     if (!parsed.success) throw new BadRequestException(parsed.error.errors);
     return this.service.findAll(parsed.data, user);
+  }
+
+  @Roles('GURU')
+  @RequirePermission('report.read')
+  @Get(':id/descriptions')
+  descriptionOptions(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser) {
+    return this.service.descriptionOptions(id, user);
+  }
+
+  @Roles('GURU')
+  @RequirePermission('report.read')
+  @Patch(':id/descriptions')
+  saveDescription(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body(ZodPipe(SaveReportDescriptionSchema)) dto: SaveReportDescription,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.service.saveDescription(id, dto, user);
   }
 
   @Roles('GURU')

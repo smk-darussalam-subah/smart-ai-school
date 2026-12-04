@@ -226,6 +226,7 @@ model Class {
   assessmentSessions   AssessmentSession[]
   assessmentProgramClasses AssessmentProgramClass[]
   examRosterSnapshots ExamParticipant[]
+  studentIdentityBatches StudentIdentityBatch[]
 
   @@unique([name, academicYear])
   @@map("classes")
@@ -240,6 +241,8 @@ model Student {
   id        String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userId    String        @unique @map("user_id") @db.Uuid
   nis       String        @unique @db.VarChar(20) // Nomor Induk Siswa
+  nisn      String?       @unique @db.VarChar(10)
+  nisnRevision Int        @default(0) @map("nisn_revision")
   classId   String?       @map("class_id") @db.Uuid
   parentId  String?       @map("parent_id") @db.Uuid
   status    StudentStatus @default(active)
@@ -268,6 +271,33 @@ model Student {
   @@index([classId])   // StudentService.findAll(classId filter) + ownership SISWA/OT
   @@index([parentId])  // resolveChildStudentIds() — setiap request ORANG_TUA
   @@map("students")
+  @@schema("student")
+}
+
+model StudentIdentityBatch {
+  id            String                     @id @db.Uuid
+  classId       String                     @map("class_id") @db.Uuid
+  actorId       String                     @map("actor_id") @db.Uuid
+  actorRole     UserRole                   @map("actor_role")
+  reference     String                     @db.VarChar(250)
+  changes       Json
+  status        StudentIdentityBatchStatus @default(pending)
+  decidedBy     String?                    @map("decided_by") @db.Uuid
+  decisionNote  String?                    @map("decision_note") @db.VarChar(250)
+  decidedAt     DateTime?                  @map("decided_at") @db.Timestamptz(3)
+  createdAt     DateTime                   @default(now()) @map("created_at") @db.Timestamptz(3)
+  class         Class                      @relation(fields: [classId], references: [id], onDelete: Restrict)
+
+  @@index([classId, status, createdAt])
+  @@map("identity_batches")
+  @@schema("student")
+}
+
+enum StudentIdentityBatchStatus {
+  pending
+  applied
+  rejected
+
   @@schema("student")
 }
 
@@ -2555,6 +2585,7 @@ model ExamParticipant {
   attendanceRecordedAt DateTime? @map("attendance_recorded_at") @db.Timestamptz(3)
   deviceRecovery Json? @map("device_recovery") @db.JsonB
   incidents ExamIncident[]
+  followUp ExamFollowUp?
   makeupSourceGradeId String? @map("makeup_source_grade_id") @db.Uuid
   makeupGradeSnapshot Json? @map("makeup_grade_snapshot")
   schedule      ExamSchedule @relation(fields: [sessionId], references: [sessionId], onDelete: Restrict)
@@ -2568,6 +2599,30 @@ model ExamParticipant {
   @@index([roomSlotId, sessionId])
   @@index([rosterClassId])
   @@map("exam_participants")
+  @@schema("academic")
+}
+
+model ExamFollowUp {
+  sessionId String @map("session_id") @db.Uuid
+  studentId String @map("student_id") @db.Uuid
+  choice ExamFollowUpChoice
+  note String? @db.VarChar(500)
+  teacherUserId String @map("teacher_user_id") @db.Uuid
+  evidenceVersion String @map("evidence_version") @db.Char(64)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  participant ExamParticipant @relation(fields: [sessionId, studentId], references: [sessionId, studentId], onDelete: Restrict, map: "exam_follow_ups_participant_fkey")
+
+  @@id([sessionId, studentId])
+  @@index([choice, createdAt])
+  @@map("exam_follow_ups")
+  @@schema("academic")
+}
+
+enum ExamFollowUpChoice {
+  absence
+  remedial
+  improvement
+
   @@schema("academic")
 }
 

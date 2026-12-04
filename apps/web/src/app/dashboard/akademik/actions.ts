@@ -336,6 +336,17 @@ export interface OfficialReportSections {
   snapshotStatus: string;
   snapshotUpdatedAt?: string;
   identity: { studentName: string; nis: string; classId?: string };
+  document?: {
+    parentName: string | null;
+    nisn?: string | null;
+    cocurricular?: { score: number; description: string | null } | null;
+    school: {
+      name: string | null; address: string | null; email: string | null; phone: string | null;
+      website: string | null; logoUrl: string | null; headmasterName: string | null;
+    } | null;
+  } | null;
+  subjects?: { subject: string; score: number; kktp: number | null; description?: string | null }[];
+  notes?: string | null;
   muatanLokal: {
     subjects: {
       name: string;
@@ -940,7 +951,7 @@ export interface AssessmentSessionData {
   };
   dueAt?: string | null;
   createdAt?: string;
-  examSchedule?: { opensAt?: string; publishedAt: string | null; cancelledAt: string | null } | null;
+  examSchedule?: { makeupOfSessionId?: string | null; opensAt?: string; publishedAt: string | null; cancelledAt: string | null } | null;
   program?: { id: string } | null;
   instructions?: string | null;
   remedialParticipants?: RemedialParticipantData[];

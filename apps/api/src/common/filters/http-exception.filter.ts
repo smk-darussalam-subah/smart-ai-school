@@ -20,7 +20,8 @@ interface ErrorResponse {
     | 'JP_READ_BUSY'
     | 'AUTHORITY_UNAVAILABLE'
     | 'EXAM_DEVICE_CHANGED'
-    | 'EXAM_DEADLINE';
+    | 'EXAM_DEADLINE'
+    | 'EXAM_FOLLOW_UP_CHANGED';
 }
 
 @Catch()
@@ -55,7 +56,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
           reply.header('Retry-After', '2');
         } else if (
           statusCode === HttpStatus.CONFLICT &&
-          (resp.code === 'EXAM_DEVICE_CHANGED' || resp.code === 'EXAM_DEADLINE')
+          (resp.code === 'EXAM_DEVICE_CHANGED' || resp.code === 'EXAM_DEADLINE' || resp.code === 'EXAM_FOLLOW_UP_CHANGED')
         ) {
           safeCode = resp.code;
         }
