@@ -7,7 +7,6 @@ export const skillWeights = {
   AKL: { work: 40, practice: 30, theory: 30 },
 } as const;
 const components = ['work', 'practice', 'theory'] as const;
-type SkillComponent = typeof components[number];
 type Profile = keyof typeof skillWeights;
 const registeredProfiles: Partial<Record<string, Profile>> = { TKJ: 'TKJ', TJKT: 'TKJ', TO: 'TO', TKRO: 'TO', AKL: 'AKL' };
 export const skillProfile = (majorCode: string): Profile | null => registeredProfiles[majorCode] ?? null;
