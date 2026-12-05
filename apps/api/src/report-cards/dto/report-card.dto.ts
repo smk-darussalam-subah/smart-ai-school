@@ -10,6 +10,8 @@ export type GenerateReportsDto = z.infer<typeof GenerateReportsSchema>;
 export const TransitionSchema = z.object({
   action: z.enum(['check', 'return', 'publish', 'distribute']),
   reason: z.string().trim().min(3).max(5000).optional(),
+  expectedUpdatedAt: z.string().datetime().transform((value) => new Date(value)).optional(),
+  acknowledgeWarnings: z.boolean().optional(),
 }).superRefine((value, ctx) => {
   if (value.action === 'return' && !value.reason) {
     ctx.addIssue({

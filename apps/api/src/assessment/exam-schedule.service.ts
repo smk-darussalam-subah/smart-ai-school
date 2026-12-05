@@ -1,3 +1,4 @@
+import { assertNoLearningRemedialForMakeup, decisionSelect, followUpSource, makeupFollowUpWhere, plannerFollowUps, teacherFollowUps, type ReviewExamFollowUp, type SaveExamFollowUp } from './exam-follow-up';
 import { createHash } from 'node:crypto';
 import { examListPlan } from './exam-list-query';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
@@ -172,6 +173,86 @@ export class ExamScheduleService {
       }
     }
     return candidates;
+  }
+
+  teacherFollowUps(sessionId: string, user: AuthUser) {
+    return this.db.$transaction(async tx => {
+      if (!await this.permissions.hasFreshPermission(user.keycloakId, 'lms.own.manage', tx)) {
+        throw new ForbiddenException('Izin mengelola asesmen sudah tidak berlaku.');
+      }
+      const source = await followUpSource(tx, sessionId, user.keycloakId);
+      return teacherFollowUps(tx, sessionId, source);
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+  }
+
+  saveTeacherFollowUp(sessionId: string, studentId: string, input: SaveExamFollowUp, user: AuthUser) {
+    return this.db.$transaction(async tx => {
+      await this.lock(tx, sessionId);
+      const source = await followUpSource(tx, sessionId, user.keycloakId);
+      await this.periods.assertWritablePeriodWithCutoverLock(tx, source);
+      await assertFreshMutationAuthority(tx, this.permissions, user.keycloakId, 'lms.own.manage', ['GURU']);
+      const [row] = await teacherFollowUps(tx, sessionId, await followUpSource(tx, sessionId, user.keycloakId), studentId);
+      if (!row) throw new ConflictException('Kondisi siswa sudah berubah. Muat ulang daftar.');
+      const note = input.note || null;
+      if (row.decision) {
+        if (row.decision.choice === input.choice && row.decision.note === note && row.decision.evidenceVersion === input.version)
+          return row;
+        throw new ConflictException('Siswa ini sudah memiliki tindak lanjut. Periksa keputusan yang tersimpan.');
+      }
+      if (row.version !== input.version || !row.choices.includes(input.choice))
+        throw new ConflictException('Kondisi siswa sudah berubah. Muat ulang sebelum menyimpan.');
+      const decision = await tx.examFollowUp.create({ data: { sessionId, studentId, choice: input.choice, note,
+        teacherUserId: source.teacher.userId, evidenceVersion: input.version }, select: decisionSelect });
+      await this.audit(tx, user, sessionId, 'exam.follow_up.saved', {
+        studentId, choice: decision.choice, attendance: row.attendance,
+        hasSubmission: row.submitted, score: row.score, threshold: row.threshold,
+      });
+      return { ...row, decision };
+    });
+  }
+
+  reviewFollowUp(sessionId: string, studentId: string, input: ReviewExamFollowUp,
+    user: AuthUser, returnToTeacher: boolean) {
+    return this.db.$transaction(async tx => {
+      await this.lock(tx, sessionId);
+      const participantWhere = { sessionId_studentId: { sessionId, studentId } };
+      const session = returnToTeacher
+        ? await tx.assessmentSession.findUnique({ where: { id: sessionId }, select: { academicYear: true, semester: true } })
+        : await followUpSource(tx, sessionId, user.keycloakId);
+      if (!session) throw new NotFoundException('Sesi asal tidak tersedia.');
+      await this.periods.assertWritablePeriodWithCutoverLock(tx, session);
+      if (returnToTeacher) {
+        await this.assertManager(tx, user);
+        if (!input.reason) throw new BadRequestException('Tulis alasan pengembalian usulan.');
+      } else {
+        await assertFreshMutationAuthority(tx, this.permissions, user.keycloakId, 'lms.own.manage', ['GURU']);
+        await followUpSource(tx, sessionId, user.keycloakId);
+      }
+      const current = await tx.examFollowUp.findUnique({ where: participantWhere, select: decisionSelect });
+      if (!current) return { removed: true };
+      if (current.createdAt.toISOString() !== input.createdAt || (returnToTeacher && current.choice === 'remedial'))
+        throw new ConflictException('Keputusan berubah. Muat ulang sebelum melanjutkan.');
+      const [scheduled, remedial] = await Promise.all([
+        tx.examParticipant.findFirst({ where: { studentId, schedule: makeupFollowUpWhere(sessionId) }, select: { sessionId: true } }),
+        tx.remedialParticipant.findFirst({
+          where: { studentId, sourceGrade: { sourceAssessmentSessionId: sessionId },
+            status: { not: 'cancelled' }, session: { status: { not: 'cancelled' } } },
+          select: { id: true },
+        }),
+      ]);
+      if (scheduled || remedial) throw new ConflictException('Tindak lanjut sudah memiliki jadwal atau remedial. Buka alur tersebut untuk menanganinya.');
+      await tx.examFollowUp.delete({ where: participantWhere });
+      await this.audit(tx, user, sessionId, returnToTeacher ? 'exam.follow_up.returned' : 'exam.follow_up.withdrawn',
+        { studentId, choice: current.choice, createdAt: input.createdAt, reason: input.reason ?? null });
+      return { removed: true };
+    });
+  }
+
+  plannerFollowUps(user: AuthUser, cursor?: { sessionId: string; studentId: string; createdAt: Date }) {
+    return this.db.$transaction(async tx => {
+      await this.assertManager(tx, user);
+      return plannerFollowUps(tx, cursor);
+    });
   }
 
   async makeupOptions(originalId: string) {
@@ -878,12 +959,39 @@ export class ExamScheduleService {
           id: input.makeupOfSessionId, classId: session.classId, status: 'completed', gradeTarget: session.gradeTarget,
           semester: session.semester, academicYear: session.academicYear,
           teachingAssignmentId: session.teachingAssignmentId,
-        }, select: { id: true } });
+        }, select: { id: true, teacher: { select: { user: { select: { keycloakId: true } } } } } });
         if (!original) throw new BadRequestException('Sesi asal susulan harus selesai pada penugasan dan target nilai yang sama.');
+        if (input.followUp) {
+          const { studentId, version } = input.followUp;
+          const source = await followUpSource(tx, original.id, original.teacher.user.keycloakId).catch(error => {
+            if (error instanceof NotFoundException) return null;
+            throw error;
+          });
+          const [current] = source ? await teacherFollowUps(tx, original.id, source, studentId) : [];
+          const decision = current?.decision;
+          if (!current || !decision || decision.choice === 'remedial' || decision.evidenceVersion !== version) {
+            throw new ConflictException({
+              code: 'EXAM_FOLLOW_UP_CHANGED',
+              message: 'Usulan Guru sudah berubah. Buka kembali daftar tindak lanjut untuk memeriksa usulan terbaru.',
+            });
+          }
+          if (current.version !== version || !current.choices.includes(decision.choice)) {
+            throw new ConflictException({
+              code: 'EXAM_FOLLOW_UP_CHANGED',
+              message: 'Bukti sumber berubah. Kembalikan usulan agar Guru meninjau dan mengajukannya kembali.',
+            });
+          }
+        }
+        await assertNoLearningRemedialForMakeup(tx, original.id, makeup);
         const eligible = await this.makeupCandidates(tx, original.id, makeup);
         if (makeup.some((id) => !eligible.has(id))) {
           throw new ConflictException('Pilih peserta absen atau peserta dengan nilai awal di bawah KKTP resmi.');
         }
+        const existing = await tx.examSchedule.findFirst({
+          where: { ...makeupFollowUpWhere(original.id), sessionId: { not: sessionId },
+            participants: { some: { studentId: { in: makeup } } } }, select: { sessionId: true },
+        });
+        if (existing) throw new ConflictException('Peserta sudah memiliki draf atau jadwal susulan. Buka jadwal yang tersedia.');
         candidates = eligible;
       }
       const classFilter = program ? { in: program.classes.map(({ classId }) => classId) } : session.classId;
@@ -1073,6 +1181,7 @@ export class ExamScheduleService {
             throw new ConflictException('Data peserta, nilai awal, atau KKTP berubah. Simpan ulang rencana susulan.');
           }
         }
+        await assertNoLearningRemedialForMakeup(tx, draft.makeupOfSessionId, studentIds);
         const scheduledAgain = await tx.examSchedule.findFirst({
           where: { sessionId: { not: sessionId }, publishedAt: { not: null }, cancelledAt: null,
             makeupOfSessionId: draft.makeupOfSessionId,

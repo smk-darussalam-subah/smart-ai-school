@@ -1,4 +1,6 @@
 import { BadRequestException, Body, Controller, Get, Param, ParseUUIDPipe, Post, Put, Query } from '@nestjs/common';
+import { z } from 'zod';
+import { ReviewExamFollowUpSchema, SaveExamFollowUpSchema, type ReviewExamFollowUp, type SaveExamFollowUp } from './exam-follow-up';
 import { AuthUser } from '@smk/auth';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Roles } from '../auth/decorators/roles.decorator';
@@ -118,6 +120,48 @@ export class ExamScheduleController {
   @Roles('SISWA')
   ownStatus(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser) {
     return this.exams.ownStatus(id, user);
+  }
+
+  @Get('follow-ups')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  plannerFollowUps(@CurrentUser() user: AuthUser, @Query('after') after?: string) {
+    if (!after) return this.exams.plannerFollowUps(user);
+    const parsed = z.tuple([z.string().datetime(), z.string().uuid(), z.string().uuid()]).safeParse(after.split('/'));
+    if (!parsed.success) throw new BadRequestException('Halaman usulan belum valid.');
+    const [date, sessionId, studentId] = parsed.data;
+    return this.exams.plannerFollowUps(user, { createdAt: new Date(date), sessionId, studentId });
+  }
+
+  @Post('follow-ups/:id/:studentId/return')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  returnFollowUp(@Param('id', ParseUUIDPipe) id: string, @Param('studentId', ParseUUIDPipe) studentId: string,
+    @Body(ZodPipe(ReviewExamFollowUpSchema)) input: ReviewExamFollowUp, @CurrentUser() user: AuthUser) {
+    return this.exams.reviewFollowUp(id, studentId, input, user, true);
+  }
+
+  @Post(':id/teacher-follow-ups/:studentId/withdraw')
+  @Roles('GURU')
+  @RequirePermission('lms.own.manage')
+  withdrawFollowUp(@Param('id', ParseUUIDPipe) id: string, @Param('studentId', ParseUUIDPipe) studentId: string,
+    @Body(ZodPipe(ReviewExamFollowUpSchema)) input: ReviewExamFollowUp, @CurrentUser() user: AuthUser) {
+    return this.exams.reviewFollowUp(id, studentId, input, user, false);
+  }
+
+  @Put(':id/teacher-follow-ups/:studentId')
+  @Roles('GURU')
+  @RequirePermission('lms.own.manage')
+  saveTeacherFollowUp(@Param('id', ParseUUIDPipe) id: string, @Param('studentId', ParseUUIDPipe) studentId: string,
+    @Body(ZodPipe(SaveExamFollowUpSchema)) input: SaveExamFollowUp, @CurrentUser() user: AuthUser) {
+    return this.exams.saveTeacherFollowUp(id, studentId, input, user);
+  }
+
+  @Get(':id/teacher-follow-ups')
+  @Roles('GURU')
+  @RequirePermission('lms.own.manage')
+  teacherFollowUps(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser) {
+    return this.exams.teacherFollowUps(id, user);
   }
 
   @Get(':id/makeup-options')

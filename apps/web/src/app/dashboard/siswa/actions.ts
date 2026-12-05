@@ -3,12 +3,13 @@
 import { getActionSession as getServerSession } from '@/lib/action-session';
 import { authOptions } from '@/lib/auth';
 import { revalidatePath } from 'next/cache';
+import type { IdentityChange, IdentityPreview, IdentityRoster, IdentityStatus } from './identitas/identity-input';
 
 const API_BASE = process.env.API_URL ?? 'http://localhost:3001';
 
 async function fetchApi(path: string, method: string, body?: unknown) {
   const session = await getServerSession(authOptions);
-  if (!session?.accessToken) throw new Error('Unauthorized');
+  if (!session?.accessToken) return { success: false as const, status: 401, error: 'Sesi sudah berakhir. Masuk kembali.' };
 
   const url = `${API_BASE}/api/v1${path}`;
   const res = await fetch(url, {
@@ -22,10 +23,40 @@ async function fetchApi(path: string, method: string, body?: unknown) {
 
   if (!res.ok) {
     const err = await res.json().catch(() => ({ message: 'Unknown error' }));
-    return { success: false, error: err.message || 'Request failed', status: res.status };
+    const message: unknown = err.message;
+    return { success: false as const, error: typeof message === 'string' ? message :
+      Array.isArray(message) ? message.map(item => typeof item === 'string' ? item : item?.message).filter(Boolean).join(' ') || 'Periksa isi formulir.' :
+        'Permintaan belum dapat diproses.', status: res.status };
   }
 
-  return { success: true, data: await res.json() };
+  return { success: true as const, data: await res.json() };
+}
+
+const identityPath = '/students/identities';
+export async function readIdentityRoster(classId: string) {
+  const result = await fetchApi(identityPath + '/roster/' + encodeURIComponent(classId), 'GET');
+  return result.success ? { success: true as const, data: result.data as IdentityRoster } : result;
+}
+
+export async function previewStudentIdentities(classId: string, changes: IdentityChange[]) {
+  const result = await fetchApi(identityPath + '/' + encodeURIComponent(classId) + '/preview', 'POST', { changes });
+  return result.success ? { success: true as const, data: result.data as { changes: IdentityPreview[] } } : result;
+}
+
+export async function saveStudentIdentities(classId: string, body: {
+  changes: IdentityChange[]; requestId: string; reference: string;
+}) {
+  const result = await fetchApi(identityPath + '/' + encodeURIComponent(classId), 'POST', body);
+  if (!result.success) return result;
+  revalidatePath('/dashboard/rapor');
+  return { success: true as const, data: result.data as { status: IdentityStatus; count: number } };
+}
+
+export async function decideStudentIdentities(classId: string, id: string, body: { action: 'approve' } | { action: 'reject'; note: string }) {
+  const result = await fetchApi(identityPath + '/' + encodeURIComponent(classId) + '/proposals/' + encodeURIComponent(id), 'PATCH', body);
+  if (!result.success) return result;
+  revalidatePath('/dashboard/rapor');
+  return { success: true as const, data: result.data as { status: IdentityStatus; count: number } };
 }
 
 export async function updateSiswa(id: string, body: Record<string, unknown>) {

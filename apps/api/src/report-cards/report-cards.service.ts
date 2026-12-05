@@ -19,7 +19,9 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
+import { isDeepStrictEqual } from 'node:util';
 import { Prisma } from '@prisma/client';
+import { jsonObject, reportDescriptions, reportObjectives, type SaveReportDescription } from './report-descriptions';
 import { AuthUser } from '@smk/auth';
 import { PrismaService } from '../prisma/prisma.service';
 import { PermissionsService } from '../permissions/permissions.service';
@@ -39,11 +41,15 @@ import { normalizePhoneE164 } from '../common/helpers/phone';
 import { PersistedKktpProvenance, resolveKktpThreshold } from '../academic/kktp-resolver';
 import { AcademicPeriodService } from '../academic-period/academic-period.service';
 import { EVENTS, ReportDistributedPayload } from '../events/events.types';
-import { assertFreshMutationAuthority, USER_IDENTITY_MUTATION_LOCK } from '../common/helpers/identity-mutation-lock';
+import { acquireIdentityMutationLock, assertFreshMutationAuthority, USER_IDENTITY_MUTATION_LOCK } from '../common/helpers/identity-mutation-lock';
 import { APPOINTMENT_ACTIVATION_LOCK_KEY } from '../appointments/appointments.service';
 import { lockReportPermissionSnapshot } from '../permissions/permission-mutation-coordination';
 import { readAttendancePeriod, type AttendancePeriod } from '../attendance/attendance-period';
 import { readReportJpAnnexes, reportAttendanceForRead, reportAttendanceForList } from './report-jp-annex';
+import { REFLECTION_VERSION, reportReflectionGate } from './report-reflection-contract';
+import { buildSkillPassports } from './report-skill-passport';
+import { assertReportReleaseRoster, lockReportReleaseClass, lockReportReleaseStudent } from './report-release-roster';
+import { blockingFinding, inspectReport, reportDocument, reportJpSummary, reportSchoolSelect, REPORT_DOCUMENT_VERSION, type ReportFinding } from './report-readiness';
 import {
   GenerateReportsDto,
   ListReportsQueryDto,
@@ -77,8 +83,19 @@ const REPORT_SELECT = {
   },
 } as const;
 
+const READINESS_SELECT = {
+  id: true, studentId: true, classId: true, academicYear: true, semester: true, status: true,
+  studentNameSnapshot: true, studentNisSnapshot: true, classNameSnapshot: true, homeroomTeacherNameSnapshot: true,
+  grades: true, attendance: true, notes: true, generatedAt: true, updatedAt: true,
+} as const;
+
 type ReportSnapshotDb = Prisma.TransactionClient;
 class RetryReportAuthoritySnapshot extends Error {}
+
+function cocurricularSnapshot(result: { score: Prisma.Decimal; description: string | null; source: string; updatedAt: Date } | undefined) {
+  return result ? { score: Number(result.score), description: result.description, source: result.source,
+    version: result.updatedAt.toISOString() } : null;
+}
 
 // Transisi sah: action → { dari, ke, stempel waktu }
 const TRANSITIONS: Record<
@@ -98,6 +115,16 @@ interface SubjectSnapshot {
   byType: Record<string, number>;
   kktp: number;
   kktpProvenance: PersistedKktpProvenance;
+}
+const asGradesJson = (grades: SubjectSnapshot[]) => grades as unknown as Prisma.JsonValue;
+type ReportGradeSnapshot = { rows: SubjectSnapshot[]; updatedAt: Date | null };
+
+async function readAssignedReportSubjects(db: ReportSnapshotDb, period: { classId: string; academicYear: string }) {
+  const assignments = await db.teachingAssignment.findMany({
+    where: { classId: period.classId, academicYear: period.academicYear },
+    select: { subject: true }, distinct: ['subject'], orderBy: { subject: 'asc' },
+  });
+  return assignments.map(assignment => assignment.subject);
 }
 
 interface ActiveReportPeriod {
@@ -121,44 +148,48 @@ export class ReportCardsService {
     private readonly academicPeriod: AcademicPeriodService,
   ) {}
 
-  private isElevated(user: AuthUser): boolean {
-    return user.roles.some((r) => (ELEVATED as readonly string[]).includes(r));
+  private async isElevated(user: AuthUser): Promise<boolean> {
+    if (user.roles.some((r) => (ELEVATED as readonly string[]).includes(r))) return true;
+    if (!user.roles.includes('GURU')) return false;
+    const positions = await this.permissions.getActivePositionCodes(user.keycloakId);
+    return positions.has('WAKA_KURIKULUM') || positions.has('KEPALA_SEKOLAH');
   }
 
   /** Klausa ownership baca per role — selalu DI QUERY. */
-  private async ownershipWhere(user: AuthUser): Promise<Prisma.ReportCardWhereInput> {
+  private async ownershipWhere(user: AuthUser, elevated: boolean): Promise<Prisma.ReportCardWhereInput> {
     if (isKaprogScopedReader(user)) {
       return { class: kaprogClassWhere(await resolveActiveKaprogMajorScope(this.prisma, user)) };
     }
-    if (this.isElevated(user)) return {};
+    if (elevated) return {};
 
     if (user.roles.includes('GURU')) {
       const classIds = await resolveGuruClassIds(this.prisma, user.keycloakId);
       return { classId: { in: classIds } };
     }
     if (user.roles.includes('SISWA')) {
-      const student = await this.prisma.student.findFirst({
-        where: { user: { keycloakId: user.keycloakId } },
-        select: { id: true },
-      });
-      return { studentId: student?.id ?? '00000000-0000-0000-0000-000000000000' };
+      return { student: { deletedAt: null,
+        user: { keycloakId: user.keycloakId, role: 'SISWA', isActive: true, deletedAt: null } } };
     }
     if (user.roles.includes('ORANG_TUA')) {
-      const me = await this.prisma.user.findUnique({
-        where: { keycloakId: user.keycloakId },
-        select: { parent: { select: { id: true } } },
-      });
-      const childIds = me?.parent.map((c) => c.id) ?? [];
-      // Siswa/ortu hanya melihat rapor yang SUDAH dibagikan
-      return { studentId: { in: childIds }, status: 'distributed' };
+      return { student: { deletedAt: null,
+        parent: { keycloakId: user.keycloakId, role: 'ORANG_TUA', isActive: true, deletedAt: null } }, status: 'distributed' };
     }
     throw new ForbiddenException('Akses ditolak');
   }
 
-  private async draftManagerClassIds(user: AuthUser): Promise<Set<string> | null> {
+  private async optionalTeacherId(user: AuthUser) {
+    const teacher = await this.prisma.teacher.findFirst({
+      where: { deletedAt: null, user: { keycloakId: user.keycloakId, isActive: true, deletedAt: null } },
+      select: { id: true },
+    });
+    return teacher?.id ?? null;
+  }
+
+  private async draftManagerClassIds(user: AuthUser, elevated: boolean): Promise<Set<string>> {
     if (user.roles.includes('SUPER_ADMIN')) return new Set();
     if (!user.roles.includes('GURU')) return new Set();
-    const teacherId = await resolveTeacherId(this.prisma, user.keycloakId);
+    const teacherId = elevated ? await this.optionalTeacherId(user) : await resolveTeacherId(this.prisma, user.keycloakId);
+    if (!teacherId) return new Set();
     const classes = await this.prisma.class.findMany({
       where: { teacherId, isActive: true },
       select: { id: true },
@@ -167,6 +198,7 @@ export class ReportCardsService {
   }
 
   async listReadableClasses(user: AuthUser) {
+    const elevated = await this.isElevated(user);
     let where: Prisma.ClassWhereInput = { isActive: true };
     let teacherId: string | null = null;
 
@@ -175,14 +207,14 @@ export class ReportCardsService {
         ...where,
         ...kaprogClassWhere(await resolveActiveKaprogMajorScope(this.prisma, user)),
       };
-    } else if (!this.isElevated(user)) {
+    } else if (!elevated) {
       if (!user.roles.includes('GURU')) throw new ForbiddenException('Akses ditolak');
       const classIds = await resolveGuruClassIds(this.prisma, user.keycloakId);
       teacherId = await resolveTeacherId(this.prisma, user.keycloakId);
       where = { ...where, id: { in: classIds } };
     }
     if (teacherId === null && user.roles.includes('GURU') && !user.roles.includes('SUPER_ADMIN')) {
-      teacherId = await resolveTeacherId(this.prisma, user.keycloakId);
+      teacherId = await this.optionalTeacherId(user);
     }
 
     const classes = await this.prisma.class.findMany({
@@ -200,8 +232,9 @@ export class ReportCardsService {
   }
 
   async findAll(query: ListReportsQueryDto, user: AuthUser) {
-    const ownership = await this.ownershipWhere(user);
-    await this.assertReadableClassFilter(query.classId, user);
+    const elevated = await this.isElevated(user);
+    const ownership = await this.ownershipWhere(user, elevated);
+    await this.assertReadableClassFilter(query.classId, user, elevated);
     const filters: Prisma.ReportCardWhereInput[] = [];
     if (Object.keys(ownership).length > 0) filters.push(ownership);
     if (query.classId) filters.push({ classId: query.classId });
@@ -217,11 +250,13 @@ export class ReportCardsService {
         ],
       });
     }
+    const family = user.roles.includes('SISWA') || user.roles.includes('ORANG_TUA');
     if (
-      !this.isElevated(user) &&
+      !elevated &&
       (user.roles.includes('SISWA') || user.roles.includes('ORANG_TUA'))
     ) {
-      filters.push({ status: 'distributed' });
+      filters.push({ status: 'distributed' },
+        reportReflectionGate(user.keycloakId, user.roles.includes('SISWA') ? 'student' : 'parent'));
     } else if (query.status) {
       filters.push({ status: query.status });
     }
@@ -235,16 +270,19 @@ export class ReportCardsService {
         orderBy: [{ class: { name: 'asc' } }, { student: { nis: 'asc' } }],
         skip,
         take: query.limit,
-        select: REPORT_SELECT,
+        select: { ...REPORT_SELECT, ...(family ? {} : { publication: { select: {
+          approvedAt: true, releaseAt: true, completedAt: true, blockedReason: true,
+        } } }) },
       }),
       this.prisma.reportCard.count({ where }),
-      this.draftManagerClassIds(user),
+      this.draftManagerClassIds(user, elevated),
     ]);
     return {
       data: data.map((item) => ({
         ...item,
-        attendance: reportAttendanceForList(item.attendance, item),
-        canManageDraft: manageableClassIds === null || manageableClassIds.has(item.classId),
+        ...(family ? { statusEvents: [], returnReason: null } : {}),
+        attendance: reportAttendanceForList(item.attendance, item, reportJpSummary(item.attendance, item)),
+        canManageDraft: manageableClassIds.has(item.classId),
       })),
       total,
       page: query.page,
@@ -252,10 +290,129 @@ export class ReportCardsService {
     };
   }
 
+  async exportRoster(scope: GenerateReportsDto, user: AuthUser) {
+    return this.prisma.$transaction(async tx => {
+      await this.assertTransitionAuthority('distribute', user, tx);
+      const group = await tx.class.findFirst({
+        where: { id: scope.classId, academicYear: scope.academicYear },
+        select: { name: true, students: { where: { deletedAt: null, status: 'active',
+          user: { isActive: true, deletedAt: null } }, orderBy: [{ nis: 'asc' }, { id: 'asc' }],
+          select: { id: true }, take: 1001 } },
+      });
+      if (!group) throw new NotFoundException('Rombel tidak tersedia untuk periode ini');
+      if (group.students.length === 0 || group.students.length > 1000) {
+        throw new ConflictException('Jumlah peserta tidak sesuai untuk ekspor rombel');
+      }
+      const reports = await tx.reportCard.findMany({
+        where: { ...scope, status: 'distributed', studentId: { in: group.students.map(student => student.id) } },
+        select: { id: true, studentId: true, updatedAt: true },
+      });
+      const byStudent = new Map(reports.map(report => [report.studentId, report]));
+      const pending = group.students.filter(student => !byStudent.has(student.id));
+      if (pending.length) throw new ConflictException(`${pending.length} rapor rombel belum dibagikan`);
+      return { className: group.name, reports: group.students.map(student => byStudent.get(student.id)!) };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+  }
+
+  private async assertReadinessAuthority(user: AuthUser, classId: string, db: ReportSnapshotDb) {
+    const role = await this.permissions.getAuthoritativePrimaryRole(user.keycloakId, db);
+    if (!role || !await this.permissions.hasFreshPermission(user.keycloakId, 'report.read', db)) {
+      throw new ForbiddenException('Akses pemeriksaan rapor tidak tersedia.');
+    }
+    const positions = await this.permissions.getActivePositionCodes(user.keycloakId, undefined, db);
+    if ((positions.has('WAKA_KURIKULUM') && await this.permissions.hasFreshPermission(user.keycloakId, 'report.review', db)) ||
+        ((role === 'SUPER_ADMIN' || positions.has('KEPALA_SEKOLAH')) && await this.permissions.hasFreshPermission(user.keycloakId, 'report.publish', db))) {
+      return;
+    }
+    if (role === 'GURU' && await this.permissions.hasFreshPermission(user.keycloakId, 'report.wali.manage', db)) {
+      const assigned = await db.class.findFirst({
+        where: { id: classId, isActive: true, teacher: { deletedAt: null, user: { keycloakId: user.keycloakId, isActive: true, deletedAt: null } } },
+        select: { id: true },
+      });
+      if (assigned) return;
+    }
+    throw new ForbiddenException('Pemeriksaan hanya tersedia untuk rombel dalam kewenangan Anda.');
+  }
+
+  async readiness(dto: GenerateReportsDto, user: AuthUser) {
+    const result = await this.reportSnapshotTransaction(async db => {
+      await this.assertReadinessAuthority(user, dto.classId, db);
+      const period = await this.resolveActiveReportPeriod(db);
+      if (period.academicYear !== dto.academicYear || period.semester !== dto.semester) {
+        throw new BadRequestException('Pemeriksaan kelas tersedia untuk periode aktif.');
+      }
+      const classroom = await db.class.findFirst({
+        where: { id: dto.classId, academicYear: dto.academicYear, isActive: true },
+        select: {
+          name: true,
+          teacher: { select: { user: { select: { fullName: true } } } },
+          students: {
+            where: { status: 'active', deletedAt: null, user: { isActive: true, deletedAt: null } },
+            select: { id: true, nis: true, nisn: true, nisnRevision: true, joinedAt: true, user: { select: { fullName: true } } },
+            orderBy: { nis: 'asc' },
+            take: 1001,
+          },
+        },
+      });
+      if (!classroom) throw new NotFoundException('Rombel aktif untuk periode tersebut tidak ditemukan.');
+      if (classroom.students.length > 1000) throw new ConflictException('Daftar siswa terlalu besar untuk satu pemeriksaan rapor.');
+      const ids = classroom.students.map(student => student.id);
+      const reports = await db.reportCard.findMany({
+        where: { academicYear: dto.academicYear, semester: dto.semester, studentId: { in: ids } },
+        select: READINESS_SELECT,
+      });
+      const byStudent = new Map(reports.map(report => [report.studentId, report]));
+      const targets = classroom.students.filter(student => {
+        const report = byStudent.get(student.id);
+        return report?.classId === dto.classId && report.status !== 'distributed';
+      });
+      const now = new Date();
+      const [grades, annexes, assignedSubjects] = targets.length ? await Promise.all([
+        this.buildGradeSnapshots(db, targets.map(student => student.id), dto.classId, dto.academicYear, dto.semester),
+        readReportJpAnnexes(db, await readAttendancePeriod(db, dto), dto.classId,
+          targets.map(student => ({ id: student.id, joinedAt: student.joinedAt, eligible: true })), now),
+        readAssignedReportSubjects(db, dto),
+      ]) : [new Map<string, ReportGradeSnapshot>(), new Map<string, Prisma.JsonValue>(), []];
+      return {
+        className: classroom.name,
+        checkedAt: now.toISOString(),
+        students: classroom.students.map(student => {
+          const report = byStudent.get(student.id);
+          const inClass = report?.classId === dto.classId ? report : null;
+          let findings: ReportFinding[] = [];
+          if (!report) {
+            findings = [blockingFinding('DRAFT_MISSING', 'Draf rapor belum disiapkan', 'Belum ada rapor untuk siswa pada semester ini.', 'Wali Kelas', 'Siapkan draf rapor kelas.')];
+          } else if (!inClass) {
+            findings = [blockingFinding('ROSTER_CHANGED', 'Rapor masih terkait rombel lain', 'Rombel rapor berbeda dengan rombel aktif siswa.', 'Wali Kelas dan Tata Usaha', 'Rekonsiliasi mutasi rombel sebelum menerbitkan.')];
+          } else if (report.status !== 'distributed') {
+            const snapshot = grades.get(student.id);
+            findings = inspectReport(report, {
+              grades: asGradesJson(snapshot?.rows ?? []),
+              jp: annexes.get(student.id) as Prisma.JsonValue | undefined,
+              now,
+              assignedSubjects,
+              identity: { name: student.user.fullName, nis: student.nis, nisn: student.nisn, nisnRevision: student.nisnRevision, className: classroom.name,
+                homeroom: classroom.teacher?.user.fullName ?? null },
+            });
+            if (snapshot?.updatedAt && snapshot.updatedAt > report.generatedAt &&
+                !findings.some(finding => finding.code === 'GRADES_CHANGED')) {
+              findings.push(blockingFinding('GRADES_CHANGED', 'Nilai sumber diperbarui', 'Data Gradebook diperbarui setelah draf disiapkan.', 'Wali Kelas', 'Perbarui draf, lalu ulangi pemeriksaan.'));
+            }
+          }
+          return { studentId: student.id, studentName: student.user.fullName,
+            status: inClass?.status ?? 'missing', reportId: inClass?.id ?? null, findings };
+        }),
+      };
+    });
+    await this.assertReadinessAuthority(user, dto.classId, this.prisma);
+    return result;
+  }
+
   /** Generate rapor massal satu kelas — idempoten (yang sudah ada dilewati). */
   async generate(dto: GenerateReportsDto, user?: AuthUser) {
     if (user) await this.assertDraftManager(dto.classId, user);
     return this.reportSnapshotTransaction(async (tx) => {
+      const generatedAt = new Date();
       const lockKey = `${dto.classId}:${dto.academicYear}:${dto.semester}`;
       const [lock] = await tx.$queryRaw<Array<{ acquired: boolean }>>(
         Prisma.sql`SELECT pg_try_advisory_xact_lock(hashtext('report-card-generate'), hashtext(${lockKey})) AS acquired`,
@@ -309,10 +466,11 @@ export class ReportCardsService {
           name: true,
           academicYear: true,
           isActive: true,
-          teacher: { select: { user: { select: { fullName: true } } } },
+          teacher: { select: { id: true, user: { select: { fullName: true } } } },
           students: {
             where: { status: 'active', deletedAt: null },
-            select: { id: true, nis: true, joinedAt: true, user: { select: { fullName: true, isActive: true, deletedAt: true } } },
+            select: { id: true, nis: true, nisn: true, nisnRevision: true, joinedAt: true, user: { select: { fullName: true, isActive: true, deletedAt: true } },
+              parent: { select: { fullName: true, isActive: true, deletedAt: true } } },
             take: 1001,
           },
         },
@@ -327,15 +485,23 @@ export class ReportCardsService {
       }
       if (kelas.students.length > 1000) throw new ConflictException('Daftar siswa terlalu besar untuk satu proses rapor.');
 
+      const school = await tx.schoolProfile.findFirst({ select: reportSchoolSelect });
       const existing = await tx.reportCard.findMany({
         where: {
           academicYear: dto.academicYear,
           semester: dto.semester,
           studentId: { in: kelas.students.map((student) => student.id) },
         },
-        select: { id: true, studentId: true, status: true, updatedAt: true },
+        select: { id: true, studentId: true, classId: true, status: true, updatedAt: true, attendance: true },
       });
       const existingByStudent = new Map(existing.map((item) => [item.studentId, item]));
+      const cocurricular = await tx.reportCocurricularResult.findMany({
+        where: { classId: dto.classId, academicYear: dto.academicYear, semester: dto.semester },
+        select: { studentId: true, score: true, description: true, source: true, updatedAt: true },
+      });
+      const cocurricularByStudent = new Map(cocurricular.map(result => [result.studentId, result]));
+      const passports = await buildSkillPassports(tx, { classId: dto.classId, academicYear: dto.academicYear, semester: dto.semester },
+        kelas.students.map(student => student.id));
       const jpAnnexes = await readReportJpAnnexes(tx, attendancePeriod, dto.classId,
         kelas.students.filter(s => !existingByStudent.has(s.id) || existingByStudent.get(s.id)!.status === 'draft')
           .map(s => ({ id: s.id, joinedAt: s.joinedAt, eligible: s.user.isActive && !s.user.deletedAt })),
@@ -360,7 +526,18 @@ export class ReportCardsService {
           academicYear: dto.academicYear,
           semester: dto.semester,
           grades: grades as unknown as Prisma.InputJsonValue,
-          attendance: { ...attendance, jp: jpAnnexes.get(student.id)! } as unknown as Prisma.InputJsonValue,
+          attendance: { ...attendance, jp: jpAnnexes.get(student.id)!,
+            document: { version: REPORT_DOCUMENT_VERSION, school,
+              homeroomTeacherId: kelas.teacher?.id ?? null,
+              cocurricular: cocurricularSnapshot(cocurricularByStudent.get(student.id)),
+              skillPassport: passports.get(student.id) ?? null,
+              nisn: student.nisn ?? null, nisnRevision: student.nisnRevision ?? 0,
+              parentName: student.parent?.isActive && !student.parent.deletedAt ? student.parent.fullName : null,
+              descriptions: current && current.classId === dto.classId
+                ? reportDescriptions(current.attendance).filter(entry => grades.some(grade => grade.subject === entry.subject))
+                : [] },
+          } as unknown as Prisma.InputJsonValue,
+          generatedAt,
           studentNameSnapshot: student.user.fullName,
           studentNisSnapshot: student.nis,
           classNameSnapshot: kelas.name,
@@ -369,7 +546,7 @@ export class ReportCardsService {
         };
         if (current) {
           const changed = await tx.reportCard.updateMany({
-            where: { id: current.id, status: 'draft' },
+            where: { id: current.id, status: 'draft', updatedAt: current.updatedAt },
             data,
           });
           if (changed.count === 1) refreshed++;
@@ -423,14 +600,26 @@ export class ReportCardsService {
     academicYear: string,
     semester: number,
   ): Promise<SubjectSnapshot[]> {
-    const grades = await db.grade.findMany({
-      where: { studentId, academicYear, semester, assignment: { classId } },
-      select: { score: true, type: true, assignment: { select: { subject: true } } },
-    });
+    return (await this.buildGradeSnapshots(db, [studentId], classId, academicYear, semester)).get(studentId)?.rows ?? [];
+  }
 
-    const bySubject = new Map<string, { count: number; byType: Map<string, number[]> }>();
+  private async buildGradeSnapshots(
+    db: ReportSnapshotDb, studentIds: string[], classId: string, academicYear: string, semester: number,
+  ) {
+    const grades = await db.grade.findMany({
+      where: { studentId: studentIds.length === 1 ? studentIds[0] : { in: studentIds }, academicYear, semester, assignment: { classId } },
+      select: { studentId: true, score: true, type: true, updatedAt: true, assignment: { select: { subject: true } } },
+    });
+    type SubjectGroup = { count: number; byType: Map<string, number[]> };
+    const byStudent = new Map<string, Map<string, SubjectGroup>>();
+    const lastUpdates = new Map<string, Date>();
     for (const g of grades) {
       const subject = g.assignment.subject;
+      const studentId = g.studentId;
+      const lastUpdate = lastUpdates.get(studentId);
+      if (!lastUpdate || g.updatedAt > lastUpdate) lastUpdates.set(studentId, g.updatedAt);
+      const bySubject = byStudent.get(studentId) ?? new Map<string, SubjectGroup>();
+      byStudent.set(studentId, bySubject);
       const entry =
         bySubject.get(subject) ??
         { count: 0, byType: new Map<string, number[]>() };
@@ -442,27 +631,26 @@ export class ReportCardsService {
       bySubject.set(subject, entry);
     }
 
-    const subjects = [...bySubject.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([subject, e]) => ({ subject, entry: e }));
-    const snapshots: SubjectSnapshot[] = [];
-    for (const { subject, entry } of subjects) {
-      const kktp = await resolveKktpThreshold(db, {
-        subject,
-        academicYear,
-        semester,
-      });
-      if (kktp.value === null || kktp.provenance === 'unconfigured') {
-        throw new BadRequestException(`KKTP untuk ${subject} belum terkonfigurasi`);
-      }
-      snapshots.push({
+    const thresholds = new Map<string, Awaited<ReturnType<typeof resolveKktpThreshold>>>();
+    const snapshots = new Map<string, ReportGradeSnapshot>();
+    for (const [studentId, subjects] of byStudent) {
+      const rows: SubjectSnapshot[] = [];
+      for (const [subject, entry] of [...subjects].sort(([a], [b]) => a.localeCompare(b))) {
+        const kktp = thresholds.get(subject) ?? await resolveKktpThreshold(db, { subject, academicYear, semester });
+        if (kktp.value === null || kktp.provenance === 'unconfigured') {
+          throw new BadRequestException(`KKTP untuk ${subject} belum terkonfigurasi`);
+        }
+        thresholds.set(subject, kktp);
+        rows.push({
         subject,
         count: entry.count,
         average: calculateWeightedFinalScore(entry.byType),
         byType: Object.fromEntries([...entry.byType.entries()].map(([type, scores]) => [type, averageScores(scores)])),
         kktp: kktp.value,
         kktpProvenance: kktp.provenance,
-      });
+        });
+      }
+      snapshots.set(studentId, { rows, updatedAt: lastUpdates.get(studentId) ?? null });
     }
     return snapshots;
   }
@@ -498,7 +686,7 @@ export class ReportCardsService {
     `);
   }
 
-  async transition(id: string, dto: TransitionDto, user: AuthUser) {
+  async transition(id: string, dto: TransitionDto, user: AuthUser, scheduled = false) {
     await this.assertTransitionAuthority(dto.action, user);
     const actor = await this.prisma.user.findUnique({
       where: { keycloakId: user.keycloakId },
@@ -561,19 +749,13 @@ export class ReportCardsService {
         academicYear: existing.academicYear,
         semester: existing.semester,
       });
+      const releasesReport = dto.action === 'publish' || dto.action === 'distribute';
+      if (releasesReport) await lockReportReleaseClass(tx, existing.classId);
       await this.lockReportSnapshot(tx, existing);
+      await this.assertTransitionAuthority(dto.action, user, tx);
       const current = await tx.reportCard.findUnique({
         where: { id },
-        select: {
-          id: true,
-          status: true,
-          studentId: true,
-          classId: true,
-          academicYear: true,
-          semester: true,
-          generatedAt: true,
-          grades: true,
-        },
+        select: READINESS_SELECT,
       });
       if (!current) throw new NotFoundException('Rapor tidak ditemukan');
       if (current.status !== t.from) {
@@ -581,7 +763,44 @@ export class ReportCardsService {
           `Aksi '${dto.action}' butuh status '${t.from}' (sekarang '${current.status}')`,
         );
       }
-      if (dto.action === 'check') {
+      if (dto.expectedUpdatedAt && current.updatedAt.getTime() !== dto.expectedUpdatedAt.getTime()) {
+        throw new ConflictException('Versi rapor berubah. Buka ulang rincian dan periksa data terbaru.');
+      }
+      if (releasesReport) {
+        if (current.classId !== existing.classId) throw new ConflictException('Rombel rapor berubah. Periksa kembali versi rapor.');
+        await assertReportReleaseRoster(tx, current);
+        const period = { academicYear: current.academicYear, semester: current.semester };
+        await tx.$queryRaw`SELECT semester FROM academic.report_semester_policies
+          WHERE academic_year = ${period.academicYear} AND semester = ${period.semester} FOR SHARE`;
+        const policy = await tx.reportSemesterPolicy.findUnique({ where: { academicYear_semester: period } });
+        if (policy?.publishAt || scheduled) {
+          const approval = await tx.reportPublication.findUnique({ where: { reportId: id } });
+          if (!scheduled || !policy?.publishAt || !approval || approval.blockedAt || approval.completedAt ||
+              approval.policyRevision !== policy.revision || approval.releaseAt > new Date() ||
+              approval.expectedVersion.getTime() !== current.updatedAt.getTime()) {
+            throw new ConflictException('Jadwal atau versi persetujuan rapor tidak berlaku.');
+          }
+          const planner = await tx.user.findFirst({
+            where: { id: policy.updatedBy, isActive: true, deletedAt: null }, select: { keycloakId: true },
+          });
+          if (!planner || !(await this.permissions.getActivePositionCodes(planner.keycloakId, undefined, tx)).has('WAKA_KURIKULUM') ||
+              !await this.permissions.hasFreshPermission(planner.keycloakId, 'report.review', tx)) {
+            throw new ForbiddenException('Mandat penyusun jadwal sudah tidak berlaku.');
+          }
+        }
+        if (dto.action === 'publish' && policy?.signingPlace) {
+          const attendance = jsonObject(current.attendance);
+          const document = jsonObject(attendance?.document);
+          if (attendance && document) updateData.attendance = {
+            ...attendance, document: { ...document, signingPlace: policy.signingPlace },
+          } as Prisma.InputJsonValue;
+        }
+        if (dto.action === 'distribute') {
+          updateData.reflectionVersion = policy?.reflectionVersion === REFLECTION_VERSION ? REFLECTION_VERSION : null;
+        }
+      }
+      const isNewDistribution = dto.action === 'distribute' && reportDocument(current.attendance) !== null;
+      if (dto.action === 'check' || dto.action === 'publish' || isNewDistribution) {
         this.assertKktpSnapshotReady(current.grades);
         const staleGrade = await tx.grade.findFirst({
           where: {
@@ -594,11 +813,66 @@ export class ReportCardsService {
           select: { id: true },
         });
         if (staleGrade) {
-          throw new ConflictException('Draft rapor sudah tertinggal dari nilai terbaru. Wali kelas harus refresh draft sebelum diperiksa.');
+          throw new ConflictException('Rapor tertinggal dari nilai terbaru. Kembalikan ke draf bila perlu, lalu perbarui dan periksa kembali.');
+        }
+        if (releasesReport) await lockReportReleaseStudent(tx, current.studentId);
+        else await tx.$queryRaw(Prisma.sql`SELECT id FROM student.students WHERE id = ${current.studentId}::uuid FOR SHARE`);
+        const student = await tx.student.findFirst({
+          where: { id: current.studentId, status: 'active', deletedAt: null, classId: current.classId,
+            user: { isActive: true, deletedAt: null } },
+          select: { id: true, nis: true, nisn: true, nisnRevision: true, joinedAt: true, user: { select: { fullName: true } },
+            class: { select: { name: true, isActive: true, teacher: { select: { id: true, user: { select: { fullName: true } } } } } } },
+        });
+        if (!student?.class?.isActive) {
+          throw new ConflictException('Identitas atau penempatan rombel berubah. Rekonsiliasi data lalu perbarui draf.');
+        }
+        const homeroomId = jsonObject(jsonObject(current.attendance)?.document)?.homeroomTeacherId;
+        if (typeof homeroomId === 'string' && homeroomId !== student.class.teacher?.id) {
+          throw new ConflictException('Penugasan Wali Kelas berubah. Perbarui draf lalu ulangi pemeriksaan.');
+        }
+        const now = new Date();
+        const source = await tx.reportCocurricularResult.findUnique({
+          where: { studentId_classId_academicYear_semester: {
+            studentId: current.studentId, classId: current.classId,
+            academicYear: current.academicYear, semester: current.semester,
+          } },
+        });
+        const frozen = jsonObject(jsonObject(current.attendance)?.document)?.cocurricular;
+        const live = cocurricularSnapshot(source ?? undefined);
+        const snap = jsonObject(frozen);
+        if ((live !== null || frozen != null) && (!live || !snap || snap.version !== live.version ||
+            snap.score !== live.score || snap.description !== live.description || snap.source !== live.source)) {
+          throw new ConflictException('Penilaian Kokurikuler berubah. Perbarui draf dan periksa rapor kembali.');
+        }
+        const frozenPassport = jsonObject(jsonObject(current.attendance)?.document)?.skillPassport;
+        const livePassport = (await buildSkillPassports(tx, {
+          classId: current.classId, academicYear: current.academicYear, semester: current.semester,
+        }, [current.studentId])).get(current.studentId);
+        if (!isDeepStrictEqual(frozenPassport ?? null, livePassport ?? null)) {
+          throw new ConflictException('Bukti Paspor Keahlian berubah. Perbarui draf dan periksa rapor kembali.');
+        }
+        const [grades, annexes, assignedSubjects] = await Promise.all([
+          this.buildGradeSnapshot(tx, current.studentId, current.classId, current.academicYear, current.semester),
+          readReportJpAnnexes(tx, await readAttendancePeriod(tx, current), current.classId,
+            [{ id: student.id, joinedAt: student.joinedAt, eligible: true }], now),
+          readAssignedReportSubjects(tx, current),
+        ]);
+        const findings = inspectReport(current, {
+          grades: asGradesJson(grades), jp: annexes.get(student.id) as Prisma.JsonValue, now, assignedSubjects,
+          identity: { name: student.user.fullName, nis: student.nis, nisn: student.nisn, nisnRevision: student.nisnRevision, className: student.class.name,
+            homeroom: student.class.teacher?.user.fullName ?? null },
+        });
+        const blockers = findings.filter(finding => finding.severity === 'block');
+        if (blockers.length) {
+          throw new ConflictException(blockers.map(finding => `${finding.title}. ${finding.action}`).join(' '));
+        }
+        if (dto.action === 'check' && findings.some(finding => finding.severity === 'warning') && !dto.acknowledgeWarnings) {
+          throw new ConflictException('Tinjau catatan pemeriksaan sebelum menandai rapor diperiksa.');
         }
       }
+      await this.assertTransitionAuthority(dto.action, user, tx);
       const changed = await tx.reportCard.updateMany({
-        where: { id, status: current.status },
+        where: { id, status: current.status, updatedAt: current.updatedAt },
         data: updateData,
       });
       if (changed.count !== 1) {
@@ -612,11 +886,17 @@ export class ReportCardsService {
           toStatus: t.to,
           actorId: user.keycloakId,
           actorName,
-          reason: dto.reason ?? null,
+          reason: dto.action === 'check' && dto.acknowledgeWarnings ? 'Catatan pemeriksaan telah ditinjau.' : dto.reason ?? null,
         },
       });
       const result = await tx.reportCard.findUnique({ where: { id }, select: REPORT_SELECT });
       if (!result) throw new NotFoundException('Rapor tidak ditemukan setelah transisi');
+      if (scheduled) {
+        await tx.reportPublication.update({
+          where: { reportId: id },
+          data: { expectedVersion: result.updatedAt, ...(dto.action === 'distribute' ? { completedAt: new Date() } : {}) },
+        });
+      }
       const notificationLogIds = dto.action === 'distribute'
         ? await this.createReportDistributionIntents(tx, {
             reportCardId: current.id,
@@ -658,26 +938,31 @@ export class ReportCardsService {
     return updated;
   }
 
-  private async assertTransitionAuthority(action: TransitionDto['action'], user: AuthUser): Promise<void> {
+  private async assertTransitionAuthority(action: TransitionDto['action'], user: AuthUser, db?: ReportSnapshotDb): Promise<void> {
     const requiredPermission = action === 'check' || action === 'return'
       ? 'report.review'
       : action === 'publish'
         ? 'report.publish'
         : 'report.distribute';
-    if (!await this.permissions.hasPermission(user.keycloakId, user.roles, requiredPermission)) {
+    const allowedPermission = db
+      ? await this.permissions.hasFreshPermission(user.keycloakId, requiredPermission, db)
+      : await this.permissions.hasPermission(user.keycloakId, user.roles, requiredPermission);
+    if (!allowedPermission) {
       throw new ForbiddenException(`Permission '${requiredPermission}' diperlukan untuk aksi ini`);
     }
 
-    const isSuperAdmin = user.roles.includes('SUPER_ADMIN');
+    const primary = db ? await this.permissions.getAuthoritativePrimaryRole(user.keycloakId, db) : undefined;
+    if (db && !primary) throw new ForbiddenException('Akun tidak lagi aktif.');
+    const isSuperAdmin = db ? primary === 'SUPER_ADMIN' : user.roles.includes('SUPER_ADMIN');
     if (isSuperAdmin) {
       if (action === 'publish' || action === 'distribute') return;
       throw new ForbiddenException('Pemeriksaan dan pengembalian rapor hanya untuk Waka Kurikulum');
     }
 
-    const activePositions = await this.permissions.getActivePositionCodes(user.keycloakId);
+    const activePositions = await this.permissions.getActivePositionCodes(user.keycloakId, undefined, db);
     const isCurriculumDeputy = activePositions.has('WAKA_KURIKULUM');
     const isPrincipal = activePositions.has('KEPALA_SEKOLAH');
-    const isAdministration = user.roles.includes('TATA_USAHA');
+    const isAdministration = db ? primary === 'TATA_USAHA' : user.roles.includes('TATA_USAHA');
     const allowed = action === 'check' || action === 'return'
       ? isCurriculumDeputy
       : action === 'publish'
@@ -752,6 +1037,115 @@ export class ReportCardsService {
     });
   }
 
+  private async reportDescriptionScope(db: Prisma.TransactionClient, id: string, user: AuthUser) {
+    const report = await db.reportCard.findUnique({ where: { id }, select: {
+      id: true, status: true, updatedAt: true, academicYear: true, semester: true, classId: true,
+      grades: true, attendance: true,
+    } });
+    if (!report) throw new NotFoundException('Rapor tidak ditemukan');
+    const teacher = await db.teacher.findFirst({
+      where: { deletedAt: null, user: { keycloakId: user.keycloakId, role: 'GURU', isActive: true, deletedAt: null } },
+      select: { id: true },
+    });
+    if (!teacher) throw new ForbiddenException('Editor deskripsi tersedia bagi Guru Mapel pengampu.');
+    const grades = Array.isArray(report.grades) ? report.grades.map(jsonObject) : [];
+    const scores = new Map(grades.flatMap(grade => typeof grade.subject === 'string' &&
+      typeof grade.average === 'number' && Number.isFinite(grade.average) ? [[grade.subject, grade.average] as const] : []));
+    const assignments = await db.teachingAssignment.findMany({
+      where: { teacherId: teacher.id, classId: report.classId, academicYear: report.academicYear, class: { isActive: true } },
+      select: { id: true, subject: true },
+      orderBy: { subject: 'asc' },
+    });
+    return { report, teacherId: teacher.id, eligible: assignments.filter(assignment => scores.has(assignment.subject)), scores };
+  }
+
+  private descriptionModuleScope(report: { classId: string; academicYear: string; semester: number }, teacherId: string) {
+    return { classId: report.classId, academicYear: report.academicYear, semester: report.semester,
+      teacherId, status: 'approved' as const, archivedAt: null };
+  }
+
+  async descriptionOptions(id: string, user: AuthUser) {
+    const { report, teacherId, eligible, scores } = await this.reportDescriptionScope(this.prisma, id, user);
+    if (!eligible.length) throw new ForbiddenException('Tidak ada penugasan Guru Mapel pada rapor ini.');
+    if (report.status !== 'draft') throw new ConflictException('Deskripsi hanya dapat diubah ketika rapor berstatus draf.');
+    const modules = await this.prisma.rpp.findMany({
+      where: { ...this.descriptionModuleScope(report, teacherId), subject: { in: eligible.map(item => item.subject) } },
+      select: { id: true, title: true, subject: true, body: true, updatedAt: true },
+      orderBy: [{ title: 'asc' }, { id: 'asc' }],
+    });
+    const entries = reportDescriptions(report.attendance);
+    return {
+      updatedAt: report.updatedAt.toISOString(),
+      subjects: eligible.map(({ subject }) => ({
+        subject, score: scores.get(subject)!,
+        saved: entries.find(entry => entry.subject === subject) ?? null,
+        options: modules.filter(module => module.subject === subject).flatMap(module =>
+          reportObjectives(module.body).map(objective => ({
+            ...objective, title: module.title, moduleId: module.id, version: module.updatedAt.toISOString(),
+          }))),
+      })),
+    };
+  }
+
+  async saveDescription(id: string, dto: SaveReportDescription, user: AuthUser) {
+    return this.prisma.$transaction(async tx => {
+      const initial = await tx.reportCard.findUnique({
+        where: { id }, select: { academicYear: true, semester: true },
+      });
+      if (!initial) throw new NotFoundException('Rapor tidak ditemukan');
+      await this.academicPeriod.assertWritablePeriodWithCutoverLock(tx, initial);
+      await acquireIdentityMutationLock(tx);
+      await lockReportPermissionSnapshot(tx, user.keycloakId, 'report.read');
+      await assertFreshMutationAuthority(tx, this.permissions, user.keycloakId, 'report.read', ['GURU']);
+      const { report, teacherId, eligible } = await this.reportDescriptionScope(tx, id, user);
+      const assignment = eligible.find(item => item.subject === dto.subject);
+      if (!assignment) throw new ForbiddenException('Mapel ini berada di luar penugasan Anda.');
+      const mandate = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+        SELECT a.id FROM academic.teaching_assignments a
+        JOIN academic.classes c ON c.id = a.class_id
+        JOIN teacher.teachers t ON t.id = a.teacher_id
+        WHERE a.id = ${assignment.id}::uuid AND a.teacher_id = ${teacherId}::uuid AND t.deleted_at IS NULL
+          AND c.is_active = true AND a.class_id = ${report.classId}::uuid
+          AND a.academic_year = ${report.academicYear} AND a.subject = ${dto.subject}
+        FOR SHARE OF a, c, t
+      `);
+      if (!mandate.length) throw new ForbiddenException('Penugasan Guru Mapel telah berubah.');
+      if (report.status !== 'draft' || report.updatedAt.toISOString() !== dto.expectedUpdatedAt) {
+        throw new ConflictException('Draf rapor berubah. Muat ulang sebelum menyimpan deskripsi.');
+      }
+      const source = dto.source;
+      if (source) {
+        await tx.$queryRaw(Prisma.sql`SELECT id FROM academic.rpp WHERE id = ${source.moduleId}::uuid FOR SHARE`);
+        const module = await tx.rpp.findFirst({
+          where: { ...this.descriptionModuleScope(report, teacherId), id: source.moduleId, subject: dto.subject },
+          select: { body: true, updatedAt: true },
+        });
+        if (!module || module.updatedAt.toISOString() !== source.version ||
+            !reportObjectives(module.body).some(objective => objective.objectiveIndex === source.objectiveIndex)) {
+          throw new ConflictException('Saran Modul Ajar berubah. Pilih kembali sumber yang sah atau tulis deskripsi sendiri.');
+        }
+      }
+      const nextUpdatedAt = new Date(Math.max(Date.now(), report.updatedAt.getTime() + 1));
+      const attendance = jsonObject(report.attendance);
+      const descriptions = reportDescriptions(report.attendance).filter(entry => entry.subject !== dto.subject);
+      descriptions.push({ subject: dto.subject, text: dto.text, reason: dto.reason, source,
+        actorId: user.keycloakId, updatedAt: nextUpdatedAt.toISOString() });
+      const changed = await tx.reportCard.updateMany({
+        where: { id, status: 'draft', updatedAt: report.updatedAt },
+        data: { updatedAt: nextUpdatedAt, attendance: {
+          ...attendance, document: { ...jsonObject(attendance.document), descriptions },
+        } },
+      });
+      if (changed.count !== 1) throw new ConflictException('Draf rapor berubah. Muat ulang sebelum menyimpan deskripsi.');
+      await tx.auditLog.create({ data: {
+        actorId: user.keycloakId, actorRoles: ['GURU'], action: 'report.description.update',
+        resourceType: 'report-card', resourceId: id, method: 'PATCH', path: '/report-cards/:id/descriptions',
+        statusCode: 200, outcome: 'success', metadata: { subject: dto.subject, source },
+      } });
+      return { updatedAt: nextUpdatedAt.toISOString() };
+    });
+  }
+
   /** Catatan wali kelas — hanya saat draft (sebelum diperiksa). */
   async updateNotes(id: string, dto: UpdateNotesDto, user?: AuthUser) {
     if (user) this.assertRoutineReportOperator(user);
@@ -795,8 +1189,8 @@ export class ReportCardsService {
     }
   }
 
-  private async assertReadableClassFilter(classId: string | undefined, user: AuthUser): Promise<void> {
-    if (!classId || this.isElevated(user)) return;
+  private async assertReadableClassFilter(classId: string | undefined, user: AuthUser, elevated: boolean): Promise<void> {
+    if (!classId || elevated) return;
     if (isKaprogScopedReader(user)) {
       await assertClassInKaprogScope(
         this.prisma,
@@ -950,12 +1344,13 @@ export class ReportCardsService {
     semester: number,
     user: AuthUser,
   ) {
-    const ownership = await this.ownershipWhere(user);
+    const ownership = await this.ownershipWhere(user, await this.isElevated(user));
     const family = user.roles.includes('SISWA') || user.roles.includes('ORANG_TUA');
     const report = await this.prisma.reportCard.findFirst({
       where: {
         AND: [
           ownership,
+          ...(family ? [reportReflectionGate(user.keycloakId, user.roles.includes('SISWA') ? 'student' : 'parent')] : []),
           {
             studentId,
             academicYear: year,
@@ -976,6 +1371,7 @@ export class ReportCardsService {
         studentNisSnapshot: true,
         classNameSnapshot: true,
         homeroomTeacherNameSnapshot: true,
+        notes: true,
         publishedAt: true,
         publishedByName: true,
       },
@@ -1008,24 +1404,17 @@ export class ReportCardsService {
       alpha: Number(attendanceValue.alpha ?? 0),
     };
     const total = attendance.hadir + attendance.izin + attendance.sakit + attendance.alpha;
+    const descriptions = new Map(reportDescriptions(report.attendance).map(entry => [entry.subject, entry.text]));
     const scores = grades.map((grade) => grade.average);
     const average = scores.length > 0
       ? scores.reduce((sum, score) => sum + score, 0) / scores.length
       : null;
-    const allSnapshotsHaveKktp = grades.every((grade) =>
-      Number.isFinite(grade.kktp) &&
-      ['module', 'config', 'system_default'].includes(grade.kktpProvenance));
-    const averageKktp = allSnapshotsHaveKktp && grades.length > 0
-      ? grades.reduce((sum, grade) => sum + grade.kktp, 0) / grades.length
-      : null;
-    const academicLevel = average === null
-      ? '-'
-      : averageKktp === null
-        ? 'Snapshot KKTP belum tersedia'
-        : average >= averageKktp + 10 ? 'Sangat Baik' : average >= averageKktp ? 'Baik' : average >= averageKktp - 15 ? 'Cukup' : 'Perlu Bimbingan';
-    const description = average === null
+    const tenths = average === null ? null : Math.round((average + Number.EPSILON * 100) * 10);
+    const academicLevel = tenths === null ? '—'
+      : tenths >= 900 ? 'Sangat Baik' : tenths >= 800 ? 'Baik' : tenths >= 700 ? 'Cukup' : 'Perlu Penguatan';
+    const description = tenths === null
       ? 'Belum ada data nilai pada snapshot rapor ini.'
-      : `Siswa menunjukkan perkembangan akademik ${academicLevel.toLowerCase()} dengan rata-rata nilai akhir ${Math.round(average)}. Semangat belajar perlu dipertahankan dan ditingkatkan untuk mencapai hasil yang lebih optimal.`;
+      : `Rata-rata nilai akhir ${(tenths / 10).toFixed(1).replace('.', ',')}. Predikat ${academicLevel}.`;
 
     return {
       reportCardId: report.id,
@@ -1036,6 +1425,13 @@ export class ReportCardsService {
         nis: report.studentNisSnapshot ?? '-',
         classId: report.classId,
       },
+      document: reportDocument(report.attendance),
+      skillPassport: jsonObject(jsonObject(report.attendance)?.document)?.skillPassport ?? null,
+      subjects: grades.map(({ subject, average, kktp }) => ({
+        subject, score: average, kktp: Number.isFinite(kktp) ? kktp : null,
+        description: descriptions.get(subject) ?? null,
+      })),
+      notes: report.notes,
       muatanLokal: {
         subjects: grades
           .filter((grade) => grade.subject.toLowerCase().includes('muatan lokal'))
@@ -1064,7 +1460,13 @@ export class ReportCardsService {
 
   async findOfficialSections(studentId: string, year: string, semester: number, user: AuthUser) {
     const report = await this.findOfficialSectionSnapshot(studentId, year, semester, user);
-    return this.officialSectionsFromSnapshot(report, year, semester);
+    const sections = this.officialSectionsFromSnapshot(report, year, semester);
+    if (sections.document && (sections.document.parentName || sections.document.nisn) && user.roles.includes('GURU') &&
+        !await this.isElevated(user) && !(await this.draftManagerClassIds(user, false)).has(report.classId)) {
+      sections.document.parentName = null;
+      sections.document.nisn = null;
+    }
+    return sections;
   }
 
   async findMuatanLokal(studentId: string, year: string, semester: number, user: AuthUser) {

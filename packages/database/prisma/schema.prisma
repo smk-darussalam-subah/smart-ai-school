@@ -59,6 +59,7 @@ model User {
   assessmentPrograms AssessmentProgram[]
   assessmentKinds AssessmentKind[]
   examScheduleRequests ExamScheduleRequest[]
+  reportReflections ReportReflection[]
 
   @@index([role])
   @@index([isActive])
@@ -226,6 +227,7 @@ model Class {
   assessmentSessions   AssessmentSession[]
   assessmentProgramClasses AssessmentProgramClass[]
   examRosterSnapshots ExamParticipant[]
+  studentIdentityBatches StudentIdentityBatch[]
 
   @@unique([name, academicYear])
   @@map("classes")
@@ -240,6 +242,8 @@ model Student {
   id        String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userId    String        @unique @map("user_id") @db.Uuid
   nis       String        @unique @db.VarChar(20) // Nomor Induk Siswa
+  nisn      String?       @unique @db.VarChar(10)
+  nisnRevision Int        @default(0) @map("nisn_revision")
   classId   String?       @map("class_id") @db.Uuid
   parentId  String?       @map("parent_id") @db.Uuid
   status    StudentStatus @default(active)
@@ -268,6 +272,33 @@ model Student {
   @@index([classId])   // StudentService.findAll(classId filter) + ownership SISWA/OT
   @@index([parentId])  // resolveChildStudentIds() — setiap request ORANG_TUA
   @@map("students")
+  @@schema("student")
+}
+
+model StudentIdentityBatch {
+  id            String                     @id @db.Uuid
+  classId       String                     @map("class_id") @db.Uuid
+  actorId       String                     @map("actor_id") @db.Uuid
+  actorRole     UserRole                   @map("actor_role")
+  reference     String                     @db.VarChar(250)
+  changes       Json
+  status        StudentIdentityBatchStatus @default(pending)
+  decidedBy     String?                    @map("decided_by") @db.Uuid
+  decisionNote  String?                    @map("decision_note") @db.VarChar(250)
+  decidedAt     DateTime?                  @map("decided_at") @db.Timestamptz(3)
+  createdAt     DateTime                   @default(now()) @map("created_at") @db.Timestamptz(3)
+  class         Class                      @relation(fields: [classId], references: [id], onDelete: Restrict)
+
+  @@index([classId, status, createdAt])
+  @@map("identity_batches")
+  @@schema("student")
+}
+
+enum StudentIdentityBatchStatus {
+  pending
+  applied
+  rejected
+
   @@schema("student")
 }
 
@@ -1384,6 +1415,7 @@ model ReportCard {
   grades        Json         // SubjectSnapshot[]: {subject,count,average,byType}
   attendance    Json?        // {hadir,izin,sakit,alpha}
   notes         String?      @db.Text
+  reflectionVersion String? @map("reflection_version") @db.VarChar(32)
   studentNameSnapshot String? @map("student_name_snapshot") @db.VarChar(255)
   studentNisSnapshot String?  @map("student_nis_snapshot") @db.VarChar(50)
   classNameSnapshot String?   @map("class_name_snapshot") @db.VarChar(100)
@@ -1407,6 +1439,8 @@ model ReportCard {
   student Student @relation(fields: [studentId], references: [id])
   class   Class   @relation(fields: [classId], references: [id])
   statusEvents ReportCardStatusEvent[]
+  reflections ReportReflection[]
+  publication ReportPublication?
 
   @@unique([studentId, academicYear, semester])
   @@index([classId, academicYear, semester])
@@ -1421,6 +1455,132 @@ enum ReportStatus {
   published
   distributed
 
+  @@schema("academic")
+}
+
+model ReportSemesterPolicy {
+  academicYear       String   @map("academic_year") @db.VarChar(9)
+  semester           Int
+  reflectionVersion  String?  @map("reflection_version") @db.VarChar(32)
+  reviewDueAt        DateTime? @map("review_due_at")
+  publishAt          DateTime? @map("publish_at")
+  signingPlace       String?  @map("signing_place") @db.VarChar(120)
+  revision           Int      @default(1)
+  updatedBy          String   @map("updated_by") @db.Uuid
+  updatedAt          DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@id([academicYear, semester])
+  @@map("report_semester_policies")
+  @@schema("academic")
+}
+
+model ReportReflection {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  reportId          String    @map("report_id") @db.Uuid
+  authorId          String    @map("author_id") @db.Uuid
+  kind              String    @db.VarChar(12)
+  instrumentVersion String    @map("instrument_version") @db.VarChar(32)
+  answers           Json      @db.JsonB
+  supportThemes     String[]  @default([]) @map("support_themes") @db.VarChar(32)
+  revision          Int       @default(1)
+  submittedAt       DateTime? @map("submitted_at")
+  exemptedAt        DateTime? @map("exempted_at")
+  updatedAt         DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  report ReportCard @relation(fields: [reportId], references: [id])
+  author User       @relation(fields: [authorId], references: [id])
+  testimonial HomepageTestimonial?
+
+  @@unique([reportId, authorId, kind, instrumentVersion])
+  @@index([reportId, kind, submittedAt])
+  @@map("report_reflections")
+  @@schema("academic")
+}
+
+model HomepageTestimonial {
+  reflectionId String    @id @map("reflection_id") @db.Uuid
+  quote        String    @db.VarChar(500)
+  rating       Int       @db.SmallInt
+  status       String    @default("pending") @db.VarChar(12)
+  consentedAt  DateTime  @map("consented_at")
+  changedAt    DateTime  @map("changed_at")
+  publishedAt  DateTime? @map("published_at")
+
+  reflection ReportReflection @relation(fields: [reflectionId], references: [id], onDelete: Cascade)
+
+  @@index([status, changedAt, reflectionId], map: "homepage_testimonials_queue_idx")
+  @@index([status, publishedAt, reflectionId], map: "homepage_testimonials_public_idx")
+  @@map("homepage_testimonials")
+  @@schema("school")
+}
+
+model ReportPublication {
+  reportId               String    @id @map("report_id") @db.Uuid
+  approvedBy             String    @map("approved_by") @db.Uuid
+  approvedAt             DateTime  @default(now()) @map("approved_at")
+  policyRevision         Int       @map("policy_revision")
+  expectedVersion        DateTime  @map("expected_version")
+  releaseAt              DateTime  @map("release_at")
+  completedAt            DateTime? @map("completed_at")
+  blockedAt              DateTime? @map("blocked_at")
+  blockedReason          String?   @map("blocked_reason") @db.VarChar(250)
+
+  report ReportCard @relation(fields: [reportId], references: [id])
+
+  @@index([completedAt, blockedAt, releaseAt])
+  @@map("report_publications")
+  @@schema("academic")
+}
+
+model ReportCocurricularResult {
+  studentId    String   @map("student_id") @db.Uuid
+  classId      String   @map("class_id") @db.Uuid
+  academicYear String   @map("academic_year") @db.VarChar(9)
+  semester     Int
+  score        Decimal  @db.Decimal(5, 2)
+  description  String?  @db.Text
+  source       String   @db.VarChar(200)
+  updatedBy    String   @map("updated_by") @db.Uuid
+  updatedAt    DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@id([studentId, classId, academicYear, semester])
+  @@index([classId, academicYear, semester])
+  @@map("report_cocurricular_results")
+  @@schema("academic")
+}
+
+model ReportSkillPlan {
+  classId      String   @map("class_id") @db.Uuid
+  academicYear String   @map("academic_year") @db.VarChar(9)
+  semester     Int
+  profile      String   @db.VarChar(3)
+  competencies Json     @db.JsonB
+  rubricRevisions Json  @default("{}") @map("rubric_revisions") @db.JsonB
+  revision     Int      @default(1)
+  updatedBy    String   @map("updated_by") @db.Uuid
+  updatedAt    DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@id([classId, academicYear, semester])
+  @@map("report_skill_plans")
+  @@schema("academic")
+}
+
+model ReportSkillObservation {
+  studentId   String   @map("student_id") @db.Uuid
+  classId      String   @map("class_id") @db.Uuid
+  academicYear String   @map("academic_year") @db.VarChar(9)
+  semester     Int
+  evidenceKey  String   @map("evidence_key") @db.VarChar(80)
+  rubricRevision Int?  @map("rubric_revision")
+  score        Decimal  @db.Decimal(10, 3)
+  maximum      Decimal  @db.Decimal(10, 3)
+  source       String   @db.VarChar(200)
+  updatedBy    String   @map("updated_by") @db.Uuid
+  updatedAt    DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@id([studentId, classId, academicYear, semester, evidenceKey])
+  @@index([classId, academicYear, semester])
+  @@map("report_skill_observations")
   @@schema("academic")
 }
 
@@ -2555,6 +2715,7 @@ model ExamParticipant {
   attendanceRecordedAt DateTime? @map("attendance_recorded_at") @db.Timestamptz(3)
   deviceRecovery Json? @map("device_recovery") @db.JsonB
   incidents ExamIncident[]
+  followUp ExamFollowUp?
   makeupSourceGradeId String? @map("makeup_source_grade_id") @db.Uuid
   makeupGradeSnapshot Json? @map("makeup_grade_snapshot")
   schedule      ExamSchedule @relation(fields: [sessionId], references: [sessionId], onDelete: Restrict)
@@ -2568,6 +2729,30 @@ model ExamParticipant {
   @@index([roomSlotId, sessionId])
   @@index([rosterClassId])
   @@map("exam_participants")
+  @@schema("academic")
+}
+
+model ExamFollowUp {
+  sessionId String @map("session_id") @db.Uuid
+  studentId String @map("student_id") @db.Uuid
+  choice ExamFollowUpChoice
+  note String? @db.VarChar(500)
+  teacherUserId String @map("teacher_user_id") @db.Uuid
+  evidenceVersion String @map("evidence_version") @db.Char(64)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  participant ExamParticipant @relation(fields: [sessionId, studentId], references: [sessionId, studentId], onDelete: Restrict, map: "exam_follow_ups_participant_fkey")
+
+  @@id([sessionId, studentId])
+  @@index([choice, createdAt])
+  @@map("exam_follow_ups")
+  @@schema("academic")
+}
+
+enum ExamFollowUpChoice {
+  absence
+  remedial
+  improvement
+
   @@schema("academic")
 }
 

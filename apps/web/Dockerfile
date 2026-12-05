@@ -37,13 +37,14 @@ ENV API_URL=${API_URL}
 ARG NEXT_PUBLIC_VAPID_PUBLIC_KEY=
 ENV NEXT_PUBLIC_VAPID_PUBLIC_KEY=${NEXT_PUBLIC_VAPID_PUBLIC_KEY}
 
-RUN cd apps/web && npx next build
+RUN npm run build --workspace @smk/web
 
 # =============================================================================
 # Production image — Next.js standalone mode
 # =============================================================================
 
 FROM node:20-alpine AS runner
+RUN apk add --no-cache chromium font-dejavu
 WORKDIR /app
 
 ENV NODE_ENV=production
@@ -55,6 +56,15 @@ COPY --from=builder /app/apps/web/.next/static ./apps/web/.next/static
 # public/ mungkin kosong (hanya .gitkeep) — mkdir -p agar COPY tidak fail
 RUN mkdir -p ./apps/web/public
 COPY --from=builder /app/apps/web/public ./apps/web/public
+
+# Next.js writes its cache at runtime. Report exports persist in a private volume.
+RUN mkdir -p /app/apps/web/.next/cache /var/lib/diis-report-exports \
+    && chown node:node /app/apps/web/.next/cache /var/lib/diis-report-exports \
+    && chmod 0700 /var/lib/diis-report-exports \
+    && chmod -R a+rX,go-w /app/apps/web/public
+USER node
+# Check public assets as the actual runtime user, including a private checkout's modes.
+RUN node -e 'const fs = require("node:fs"); const path = require("node:path"); const base = "/app/apps/web/public"; for (const file of fs.readdirSync(base, { recursive: true })) fs.accessSync(path.join(base, file), fs.constants.R_OK);'
 
 EXPOSE 3000
 

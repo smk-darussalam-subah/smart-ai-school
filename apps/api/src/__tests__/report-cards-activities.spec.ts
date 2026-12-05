@@ -14,6 +14,7 @@ import {
 } from '@nestjs/common';
 import { AuthUser } from '@smk/auth';
 import { ReportCardsService } from '../report-cards/report-cards.service';
+import { reportReflectionGate } from '../report-cards/report-reflection-contract';
 import { ReportCardsController } from '../report-cards/report-cards.controller';
 import { ClassActivitiesService } from '../class-activities/class-activities.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -33,6 +34,10 @@ const WAKA_KURIKULUM: AuthUser = { keycloakId: 'kc-waka-kur', username: 'wk', ro
 const WAKA_KESISWAAN: AuthUser = { keycloakId: 'kc-waka-sis', username: 'ws', roles: ['GURU', 'WAKA_KESISWAAN'] } as AuthUser;
 const KAPROG: AuthUser = { keycloakId: 'kc-kaprog', username: 'kaprog', roles: ['GURU', 'KAPROG'] } as AuthUser;
 const KS: AuthUser = { keycloakId: 'kc-ks', username: 'kepsek', roles: ['KEPALA_SEKOLAH'] } as AuthUser;
+const studentOwner = { student: { deletedAt: null,
+  user: { keycloakId: SISWA.keycloakId, role: 'SISWA', isActive: true, deletedAt: null } } };
+const parentOwner = { student: { deletedAt: null,
+  parent: { keycloakId: ORTU.keycloakId, role: 'ORANG_TUA', isActive: true, deletedAt: null } }, status: 'distributed' };
 
 describe('ReportCardsService', () => {
   let service: ReportCardsService;
@@ -56,6 +61,7 @@ describe('ReportCardsService', () => {
   const teacherFindUnique = jest.fn();
   const teachingAssignmentFindMany = jest.fn();
   const studentFindFirst = jest.fn();
+  const studentCount = jest.fn();
   const studentFindUnique = jest.fn();
   const userFindUnique = jest.fn();
   const kktpConfigFindUnique = jest.fn();
@@ -68,19 +74,48 @@ describe('ReportCardsService', () => {
   const serviceHasPermission = jest.fn();
   const serviceGetActivePositionCodes = jest.fn();
   const enqueueCommittedPendingLogs = jest.fn();
+  const readyReport = (status: 'draft' | 'checked') => ({
+    id: 'rc-1', status, studentId: 's1', classId: 'c1',
+    academicYear: '2026/2027', semester: 1,
+    generatedAt: new Date('2026-08-13T00:00:00.000Z'),
+    updatedAt: new Date('2026-08-13T00:00:00.000Z'),
+    studentNameSnapshot: 'Siswa Satu', studentNisSnapshot: '1001',
+    classNameSnapshot: 'XI TKJ 1', homeroomTeacherNameSnapshot: 'Wali QA',
+    notes: 'Latih penjelasan langkah hitung.',
+    grades: [{ subject: 'Matematika', count: 1, average: 80, byType: { uh: 80 }, kktp: 75, kktpProvenance: 'system_default' }],
+    attendance: {
+      jp: { studentId: 's1', classId: 'c1', academicYear: '2026/2027', semester: 1, version: 1,
+        unit: 'student_session_jp', sessions: [], totals: { expected: 0, recorded: 0, unknown: 0, hadir: 0, izin: 0, sakit: 0, alpha: 0 } },
+      document: { version: 1, school: { name: 'Sekolah QA', address: 'Alamat QA', email: 'qa@example.invalid' },
+        descriptions: [{ subject: 'Matematika', text: 'Menjelaskan langkah hitung.', reason: 'Rubrik kelas.',
+          source: null, actorId: 'kc-guru', updatedAt: '2026-08-13T00:00:00.000Z' }] },
+    },
+  });
+  function mockReady(status: 'draft' | 'checked') {
+    const report = readyReport(status);
+    rcFindUnique.mockResolvedValue(report);
+    gradeFindMany.mockResolvedValue([{ studentId: 's1', score: '80', type: 'uh', assignment: { subject: 'Matematika' } }]);
+    studentFindFirst.mockResolvedValue({
+      id: 's1', nis: '1001', joinedAt: new Date('2026-07-13'), user: { fullName: 'Siswa Satu' },
+      class: { name: 'XI TKJ 1', isActive: true, teacher: { user: { fullName: 'Wali QA' } } },
+    });
+    return report;
+  }
 
   beforeEach(async () => {
     [emit, rcFindMany, rcFindFirst, rcFindUnique, rcCount, rcCreate, rcUpdate, rcUpdateMany, statusEventCreate,
       executeRaw, queryRaw, classFindUnique,
       classFindMany, gradeFindMany, gradeFindFirst, attGroupBy, teacherFindFirst, teacherFindUnique,
-      teachingAssignmentFindMany, studentFindFirst, studentFindUnique, userFindUnique, kktpConfigFindUnique,
+      teachingAssignmentFindMany, studentFindFirst, studentCount, studentFindUnique, userFindUnique, kktpConfigFindUnique,
       notificationLogCreateMany, notificationLogFindMany, academicYearFindMany, appointmentFindMany, classFindFirst]
       .forEach((m) => m.mockReset());
     [serviceHasPermission, serviceGetActivePositionCodes, enqueueCommittedPendingLogs].forEach((m) => m.mockReset());
     rcUpdate.mockImplementation((a: { data: Record<string, unknown> }) =>
       Promise.resolve({ id: 'rc-1', ...a.data }));
     rcUpdateMany.mockResolvedValue({ count: 1 });
+    studentCount.mockResolvedValue(0);
     classFindMany.mockResolvedValue([]);
+    teachingAssignmentFindMany.mockResolvedValue([]);
     gradeFindFirst.mockResolvedValue(null);
     academicYearFindFirst.mockResolvedValue({ code: '2025/2026' });
     academicYearFindMany.mockResolvedValue([{ id: 'ay-active', code: '2026/2027', semesters: [{ number: 1 }] }]);
@@ -91,14 +126,20 @@ describe('ReportCardsService', () => {
     enqueueCommittedPendingLogs.mockResolvedValue({ queuedCount: 3 });
     serviceHasPermission.mockResolvedValue(true);
     queryRaw.mockResolvedValue([{ acquired: true }]);
-    serviceGetActivePositionCodes.mockResolvedValue(new Set(['WAKA_KURIKULUM']));
+    serviceGetActivePositionCodes.mockImplementation((id: string) => Promise.resolve(
+      new Set(id === 'kc-waka-kur' ? ['WAKA_KURIKULUM'] : []),
+    ));
 
     const prisma = {
       reportCard: {
         findMany: rcFindMany, findFirst: rcFindFirst, findUnique: rcFindUnique, count: rcCount,
         create: rcCreate, update: rcUpdate, updateMany: rcUpdateMany,
       },
+      reportCocurricularResult: { findMany: jest.fn().mockResolvedValue([]), findUnique: jest.fn().mockResolvedValue(null) },
+      reportSkillPlan: { findUnique: jest.fn().mockResolvedValue(null) },
+      reportSemesterPolicy: { findUnique: jest.fn().mockResolvedValue(null) },
       class: { findUnique: classFindUnique, findMany: classFindMany, findFirst: classFindFirst },
+      schoolProfile: { findFirst: jest.fn().mockResolvedValue({ name: 'Sekolah QA' }) },
       grade: { findMany: gradeFindMany, findFirst: gradeFindFirst },
       attendance: { groupBy: attGroupBy },
       classSession: { findMany: jest.fn().mockResolvedValue([]) },
@@ -110,7 +151,7 @@ describe('ReportCardsService', () => {
       }]) },
       teacher: { findFirst: teacherFindFirst, findUnique: teacherFindUnique },
       teachingAssignment: { findMany: teachingAssignmentFindMany },
-      student: { findFirst: studentFindFirst, findUnique: studentFindUnique },
+      student: { findFirst: studentFindFirst, findUnique: studentFindUnique, count: studentCount },
       user: { findUnique: userFindUnique },
       kktpConfig: { findUnique: kktpConfigFindUnique },
       notificationLog: { createMany: notificationLogCreateMany, findMany: notificationLogFindMany },
@@ -131,6 +172,8 @@ describe('ReportCardsService', () => {
           provide: PermissionsService,
           useValue: {
             hasPermission: serviceHasPermission,
+            hasFreshPermission: serviceHasPermission,
+            getAuthoritativePrimaryRole: jest.fn((id: string) => Promise.resolve(id.startsWith('kc-sa') ? 'SUPER_ADMIN' : id === 'kc-ks' ? 'TATA_USAHA' : 'GURU')),
             getActivePositionCodes: serviceGetActivePositionCodes,
           },
         },
@@ -156,9 +199,9 @@ describe('ReportCardsService', () => {
     });
     rcFindMany.mockResolvedValue([{ id: 'rc-s2', studentId: 's2', status: 'checked' }]);
     gradeFindMany.mockResolvedValue([
-      { score: '80', type: 'uh', assignment: { subject: 'Matematika' } },
-      { score: '90', type: 'uts', assignment: { subject: 'Matematika' } },
-      { score: '70', type: 'uh', assignment: { subject: 'Fisika' } },
+      { studentId: 's1', score: '80', type: 'uh', assignment: { subject: 'Matematika' } },
+      { studentId: 's1', score: '90', type: 'uts', assignment: { subject: 'Matematika' } },
+      { studentId: 's1', score: '70', type: 'uh', assignment: { subject: 'Fisika' } },
     ]);
     attGroupBy.mockResolvedValue([
       { status: 'hadir', _count: { _all: 90 } },
@@ -192,8 +235,8 @@ describe('ReportCardsService', () => {
     });
     rcFindMany.mockResolvedValue([]);
     gradeFindMany.mockResolvedValue([
-      { score: '100', type: 'uh', assignment: { subject: 'Produktif' } },
-      { score: '0', type: 'praktik', assignment: { subject: 'Produktif' } },
+      { studentId: 's1', score: '100', type: 'uh', assignment: { subject: 'Produktif' } },
+      { studentId: 's1', score: '0', type: 'praktik', assignment: { subject: 'Produktif' } },
     ]);
     attGroupBy.mockResolvedValue([]);
     rcCreate.mockResolvedValue({ id: 'rc-new' });
@@ -211,8 +254,8 @@ describe('ReportCardsService', () => {
     });
     rcFindMany.mockResolvedValue([]);
     gradeFindMany.mockResolvedValue([
-      { score: '80', type: 'uh', assignment: { subject: 'Matematika' } },
-      { score: '85', type: 'uh', assignment: { subject: 'Produktif TKJ' } },
+      { studentId: 's1', score: '80', type: 'uh', assignment: { subject: 'Matematika' } },
+      { studentId: 's1', score: '85', type: 'uh', assignment: { subject: 'Produktif TKJ' } },
     ]);
     kktpConfigFindUnique.mockImplementation(({ where }: { where: { subject_academicYear_semester: { subject: string } } }) =>
       Promise.resolve(where.subject_academicYear_semester.subject === 'Matematika'
@@ -276,7 +319,7 @@ describe('ReportCardsService', () => {
 
     expect(result).toEqual({ generated: 0, refreshed: 1, skipped: 0, totalStudents: 1 });
     expect(rcUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { id: 'rc-1', status: 'draft' },
+      where: { id: 'rc-1', status: 'draft', updatedAt: new Date('2026-10-01T00:00:00.000Z') },
     }));
     expect(rcCreate).not.toHaveBeenCalled();
   });
@@ -295,19 +338,10 @@ describe('ReportCardsService', () => {
 
   it('pipeline: check draft→checked; publish butuh checked (draft → 409)', async () => {
     userFindUnique.mockResolvedValue({ fullName: 'Waka Kurikulum' });
-    rcFindUnique.mockResolvedValue({
-      id: 'rc-1',
-      status: 'draft',
-      studentId: 's1',
-      classId: 'c1',
-      academicYear: '2026/2027',
-      semester: 1,
-      generatedAt: new Date('2026-08-13T00:00:00.000Z'),
-      grades: [{ subject: 'Matematika', count: 1, average: 80, byType: { uh: 80 }, kktp: 75, kktpProvenance: 'config' }],
-    });
+    mockReady('draft');
     await service.transition('rc-1', { action: 'check' }, WAKA_KURIKULUM);
     expect(executeRaw).toHaveBeenCalled();
-    expect(queryRaw).not.toHaveBeenCalled();
+    expect(queryRaw).toHaveBeenCalledWith(expect.objectContaining({ values: ['s1'] }));
     expect(rcUpdateMany.mock.calls[0][0].data.status).toBe('checked');
     expect(rcUpdateMany.mock.calls[0][0].data.checkedAt).toBeInstanceOf(Date);
     expect(rcUpdateMany.mock.calls[0][0].data.checkedByName).toBe('Waka Kurikulum');
@@ -522,9 +556,7 @@ describe('ReportCardsService', () => {
 
   it('service mengizinkan bantuan publish SA+GURU dan mencatat identitas SA sebenarnya', async () => {
     userFindUnique.mockResolvedValue({ fullName: 'Super Admin Aktual' });
-    rcFindUnique.mockResolvedValue({
-      id: 'rc-1', status: 'checked', studentId: 's1', academicYear: '2026/2027', semester: 1,
-    });
+    mockReady('checked');
 
     await service.transition('rc-1', { action: 'publish' }, SA_GURU);
 
@@ -560,10 +592,49 @@ describe('ReportCardsService', () => {
   });
 
   it('transisi gagal tertutup bila status rapor berubah secara bersamaan', async () => {
-    rcFindUnique.mockResolvedValue({ id: 'rc-1', status: 'checked', studentId: 's1', academicYear: '2026/2027', semester: 1 });
+    mockReady('checked');
     rcUpdateMany.mockResolvedValue({ count: 0 });
     await expect(service.transition('rc-1', { action: 'publish' }, SA))
       .rejects.toThrow('Status rapor berubah');
+  });
+
+  it('menahan terbit jika nilai sumber berubah setelah telaah', async () => {
+    const report = mockReady('checked');
+    gradeFindMany.mockResolvedValue([{ studentId: 's1', score: '85', type: 'uh', assignment: { subject: 'Matematika' } }]);
+    await expect(service.transition(report.id, { action: 'publish', expectedUpdatedAt: report.updatedAt }, SA))
+      .rejects.toThrow('Nilai atau aturan KKTP berubah');
+    expect(rcUpdateMany).not.toHaveBeenCalled();
+    expect(statusEventCreate).not.toHaveBeenCalled();
+  });
+
+  it('validator rombel menandai Gradebook yang diperbarui meski skor kembali sama', async () => {
+    const report = mockReady('draft');
+    classFindFirst.mockResolvedValue({
+      name: 'XI TKJ 1', teacher: { user: { fullName: 'Wali QA' } },
+      students: [{ id: 's1', nis: '1001', joinedAt: new Date('2026-07-13'), user: { fullName: 'Siswa Satu' } }],
+    });
+    rcFindMany.mockResolvedValue([report]);
+    gradeFindMany.mockResolvedValue([{
+      studentId: 's1', score: '80', type: 'uh', assignment: { subject: 'Matematika' },
+      updatedAt: new Date('2026-08-14T00:00:00.000Z'),
+    }]);
+    const result = await service.readiness({ classId: 'c1', academicYear: '2026/2027', semester: 1 }, GURU);
+    expect(result.students[0]?.findings).toEqual([
+      expect.objectContaining({ code: 'GRADES_CHANGED', severity: 'block' }),
+    ]);
+    expect(rcUpdateMany).not.toHaveBeenCalled();
+  });
+
+  it('menolak snapshot lama dan mewajibkan konfirmasi catatan dari Waka', async () => {
+    const report = mockReady('draft');
+    rcFindUnique.mockResolvedValue({ ...report, notes: null });
+    await expect(service.transition(report.id, { action: 'check', expectedUpdatedAt: new Date('2026-08-12') }, WAKA_KURIKULUM))
+      .rejects.toThrow('Versi rapor berubah');
+    await expect(service.transition(report.id, { action: 'check' }, WAKA_KURIKULUM))
+      .rejects.toThrow('Tinjau catatan pemeriksaan');
+    expect(rcUpdateMany).not.toHaveBeenCalled();
+    await service.transition(report.id, { action: 'check', expectedUpdatedAt: report.updatedAt, acknowledgeWarnings: true }, WAKA_KURIKULUM);
+    expect(statusEventCreate).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ reason: 'Catatan pemeriksaan telah ditinjau.' }) }));
   });
 
   it('recovery SA mengembalikan rapor ke draft dengan referensi insiden', async () => {
@@ -673,7 +744,8 @@ describe('ReportCardsService', () => {
     expect(rcFindFirst).toHaveBeenCalledWith(expect.objectContaining({
       where: {
         AND: [
-          { studentId: 's1' },
+          studentOwner,
+          reportReflectionGate(SISWA.keycloakId, 'student'),
           expect.objectContaining({ studentId: 's1', status: 'distributed' }),
         ],
       },
@@ -689,7 +761,8 @@ describe('ReportCardsService', () => {
     expect(rcFindFirst).toHaveBeenCalledWith(expect.objectContaining({
       where: {
         AND: [
-          { studentId: 's1' },
+          studentOwner,
+          reportReflectionGate(SISWA.keycloakId, 'student'),
           expect.objectContaining({ studentId: 's2', status: 'distributed' }),
         ],
       },
@@ -705,7 +778,8 @@ describe('ReportCardsService', () => {
     expect(rcFindFirst).toHaveBeenCalledWith(expect.objectContaining({
       where: {
         AND: [
-          { studentId: { in: ['anak-1', 'anak-2'] }, status: 'distributed' },
+          parentOwner,
+          reportReflectionGate(ORTU.keycloakId, 'parent'),
           expect.objectContaining({ studentId: 'anak-lain', status: 'distributed' }),
         ],
       },
@@ -719,7 +793,7 @@ describe('ReportCardsService', () => {
     await service.findAll({ page: 1, limit: 100, status: 'draft' }, SISWA);
     const where = rcFindMany.mock.calls[0][0].where;
     expect(where.AND).toEqual(expect.arrayContaining([
-      { studentId: 'stu-1' },
+      studentOwner,
       { status: 'distributed' },
     ]));
   });
@@ -731,7 +805,7 @@ describe('ReportCardsService', () => {
     await service.findAll({ page: 1, limit: 100 }, ORTU);
     let where = rcFindMany.mock.calls[0][0].where;
     expect(where.AND).toEqual(expect.arrayContaining([
-      { studentId: { in: ['anak-1', 'anak-2'] }, status: 'distributed' },
+      parentOwner,
       { status: 'distributed' },
     ]));
 
@@ -752,7 +826,7 @@ describe('ReportCardsService', () => {
     await service.findAll({ page: 1, limit: 20, studentId: 'anak-2', status: 'draft' }, ORTU);
 
     expect(rcFindMany.mock.calls[0][0].where.AND).toEqual(expect.arrayContaining([
-      { studentId: { in: ['anak-1', 'anak-2'] }, status: 'distributed' },
+      parentOwner,
       { studentId: 'anak-2' },
       { status: 'distributed' },
     ]));
@@ -882,6 +956,18 @@ describe('ReportCardsService', () => {
     await service.findAll({ page: 1, limit: 20 }, WAKA_KURIKULUM);
     expect(rcFindMany.mock.calls[0][0].where).toEqual({});
     expect(teachingAssignmentFindMany).not.toHaveBeenCalled();
+  });
+
+  it('Waka dan KS melalui appointment dapat membaca rombel tanpa profil guru', async () => {
+    for (const code of ['WAKA_KURIKULUM', 'KEPALA_SEKOLAH']) {
+      serviceGetActivePositionCodes.mockResolvedValue(new Set([code]));
+      teacherFindFirst.mockResolvedValue(null);
+      classFindMany.mockResolvedValue([{ id: 'c1', name: 'Kelas QA', teacherId: null }]);
+      await expect(service.listReadableClasses(GURU)).resolves.toEqual({
+        data: [{ id: 'c1', name: 'Kelas QA', canManageDraft: false }],
+      });
+    }
+    expect(teacherFindUnique).not.toHaveBeenCalled();
   });
 
   it('KAPROG hanya membaca rapor pada jurusan appointment aktif', async () => {

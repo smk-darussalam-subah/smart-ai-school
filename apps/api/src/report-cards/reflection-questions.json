@@ -1,0 +1,392 @@
+[
+  {
+    "label": "Keimanan dan ketakwaan kepada Tuhan Yang Maha Esa",
+    "questions": [
+      {
+        "id": 1,
+        "text": "Ketika saya melakukan kesalahan, seberapa sering saya mengakuinya kepada orang yang terkait, meskipun terasa tidak nyaman?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 2,
+        "text": "Seberapa sering saya menyadari hal baik yang saya terima dalam keseharian, sekecil apa pun?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 3,
+        "text": "Saat menghadapi pilihan yang sulit, seberapa sering saya memikirkan nilai kebaikan yang ingin saya pegang sebelum memilih?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 4,
+        "text": "Saat berbicara tentang seseorang yang tidak hadir, seberapa sering saya menjaga agar perkataan saya tidak merendahkannya?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 5,
+        "text": "Ketika melihat orang yang membutuhkan bantuan, seberapa sering saya menawarkan bantuan sesuai kemampuan saya?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 6,
+        "text": "Angka pada hasil tugas di DIIS berbeda dengan catatanmu. Kamu belum tahu sebabnya. Apa yang paling mungkin kamu lakukan lebih dulu?",
+        "kind": "situation",
+        "options": [
+          "Memeriksa kembali hasil tugas.",
+          "Menunggu bila guru sudah menjadwalkan penjelasan.",
+          "Menanyakan selisihnya secara pribadi kepada guru.",
+          "Meminta saran orang tepercaya tentang cara menanyakannya."
+        ]
+      }
+    ]
+  },
+  {
+    "label": "Kewargaan",
+    "questions": [
+      {
+        "id": 7,
+        "text": "Ketika bertemu teman yang berbeda kebiasaan atau pandangan, seberapa sering saya tetap memperlakukannya dengan hormat?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 8,
+        "text": "Setelah memakai fasilitas bersama di sekolah, seberapa sering saya mengembalikannya ke kondisi yang siap digunakan orang lain?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 9,
+        "text": "Saat kelompok kami memilih anggota untuk suatu kegiatan, seberapa sering saya mengajak satu teman yang belum mendapat kesempatan ikut?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 10,
+        "text": "Ketika melihat sampah di area yang saya gunakan, seberapa sering saya ikut menjaga kebersihannya sesuai kemampuan saya?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 11,
+        "text": "Ketika aturan sekolah tetap berlaku meskipun tidak ada yang mengawasi, seberapa sering saya berusaha mengikutinya?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 12,
+        "text": "Dalam grup kelas, seorang teman dijadikan bahan bercandaan karena latar belakangnya. Kamu merasa candaan itu tidak pantas. Apa yang paling mungkin kamu lakukan?",
+        "kind": "situation",
+        "options": [
+          "Tidak ikut bercanda dan menghubungi teman itu secara pribadi.",
+          "Menyampaikan keberatan dengan tenang di grup.",
+          "Memilih diam karena khawatir suasana menjadi tegang.",
+          "Meminta bantuan guru atau wali kelas yang dipercaya."
+        ]
+      }
+    ]
+  },
+  {
+    "label": "Penalaran kritis",
+    "questions": [
+      {
+        "id": 13,
+        "text": "Sebelum meneruskan informasi yang belum pasti di grup atau media sosial, seberapa sering saya memeriksa sumbernya?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 14,
+        "text": "Ketika menemukan bukti yang berbeda dari pendapat saya, seberapa sering saya mempertimbangkan kembali pendapat tersebut?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 15,
+        "text": "Setelah mendapat hasil belajar yang tidak sesuai harapan, seberapa sering saya mencari tahu bagian yang perlu diperbaiki?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 16,
+        "text": "Ketika alat praktik atau tugas tidak berjalan sebagaimana mestinya, seberapa sering saya mencoba mencari penyebabnya sebelum menyimpulkan?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 17,
+        "text": "Sebelum mengambil keputusan yang berdampak pada orang lain, seberapa sering saya memikirkan akibat yang mungkin terjadi?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 18,
+        "text": "Seorang teman membagikan informasi bahwa besok sekolah diliburkan. Pesannya terlihat meyakinkan, tetapi sumbernya belum jelas. Apa yang paling mungkin kamu lakukan?",
+        "kind": "situation",
+        "options": [
+          "Menanyakan asal informasi kepada teman yang membagikannya.",
+          "Menunggu pengumuman dari kanal resmi sekolah.",
+          "Mengikuti informasi itu karena banyak teman mempercayainya.",
+          "Menghubungi wali kelas untuk meminta kepastian."
+        ]
+      }
+    ]
+  },
+  {
+    "label": "Kreativitas",
+    "questions": [
+      {
+        "id": 19,
+        "text": "Ketika satu cara menyelesaikan tugas tidak berhasil, seberapa sering saya mencoba cara lain yang aman?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 20,
+        "text": "Ketika ada kesempatan menyampaikan gagasan dalam pembelajaran, seberapa sering saya mengusulkan ide sendiri?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 21,
+        "text": "Ketika bahan atau alat yang tersedia terbatas, seberapa sering saya mencari alternatif yang aman dan sesuai kebutuhan tugas?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 22,
+        "text": "Setelah menerima saran terhadap karya saya, seberapa sering saya mencoba memperbaiki bagian yang disarankan?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 23,
+        "text": "Ketika ada kegiatan belajar baru yang aman untuk dicoba, seberapa sering saya bersedia mencobanya meskipun belum mahir?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 24,
+        "text": "Kelompokmu diminta membuat proyek sederhana. Kamu punya ide yang berbeda, tetapi belum yakin ide itu berhasil. Apa yang paling mungkin kamu lakukan?",
+        "kind": "situation",
+        "options": [
+          "Mengikuti ide kelompok tanpa menyampaikan ide saya.",
+          "Membuat sketsa sederhana sebelum mengusulkannya.",
+          "Menyampaikan ide saya dan meminta masukan.",
+          "Mendiskusikan ide itu dengan satu teman terlebih dahulu."
+        ]
+      }
+    ]
+  },
+  {
+    "label": "Kolaborasi",
+    "questions": [
+      {
+        "id": 25,
+        "text": "Saat mengerjakan tugas kelompok, seberapa sering saya menyelesaikan bagian pekerjaan yang telah disepakati?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 26,
+        "text": "Ketika teman terlihat kesulitan dalam tugas kelompok, seberapa sering saya menanyakan bantuan apa yang ia perlukan?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 27,
+        "text": "Ketika kelompok berhasil, seberapa sering saya mengakui kontribusi anggota lain?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 28,
+        "text": "Saat terjadi perbedaan pendapat dalam kelompok, seberapa sering saya berusaha mencari kesepakatan bersama?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 29,
+        "text": "Dalam kegiatan praktik kelompok, seberapa sering saya memberi kesempatan kepada anggota lain untuk mencoba bagian pekerjaan yang aman dan menjadi tugasnya?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 30,
+        "text": "Seorang anggota kelompok belum menyelesaikan bagiannya menjelang batas pengumpulan. Kamu belum tahu alasannya. Apa yang paling mungkin kamu lakukan?",
+        "kind": "situation",
+        "options": [
+          "Mengerjakan bagian itu sendiri agar tugas segera selesai.",
+          "Menanyakan kendalanya dan mendiskusikan pembagian tugas.",
+          "Meminta guru membantu kelompok mencari penyelesaian.",
+          "Menunggu anggota itu menyelesaikan bagiannya tanpa menghubunginya."
+        ]
+      }
+    ]
+  },
+  {
+    "label": "Kemandirian",
+    "questions": [
+      {
+        "id": 31,
+        "text": "Ketika mendapat tugas dengan batas waktu beberapa hari, seberapa sering saya mulai mengerjakannya sebelum hari terakhir?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 32,
+        "text": "Saat belajar sesuatu yang sulit, seberapa sering saya kembali mencoba setelah mengambil jeda yang saya perlukan?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 33,
+        "text": "Ketika tidak memahami materi setelah mencoba mempelajarinya, seberapa sering saya meminta bantuan yang saya perlukan?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 34,
+        "text": "Saat perlu fokus belajar, seberapa sering saya mengurangi gangguan yang masih bisa saya kendalikan?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 35,
+        "text": "Saat menyiapkan tugas sekolah atau PKL, seberapa sering saya menentukan satu keterampilan yang ingin saya latih lebih dulu?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 36,
+        "text": "Kamu sudah berusaha belajar, tetapi hasil ujianmu belum sesuai harapan. Apa yang paling mungkin kamu lakukan setelah menerima hasilnya?",
+        "kind": "situation",
+        "options": [
+          "Mengambil waktu untuk menenangkan diri sebelum memikirkan langkah berikutnya.",
+          "Memeriksa bagian yang salah dan mencoba latihan yang sesuai.",
+          "Menunggu arahan guru karena belum tahu harus mulai dari mana.",
+          "Meminta seseorang membantu saya menyusun cara belajar yang baru."
+        ]
+      },
+      {
+        "id": 37,
+        "text": "Ada ajakan bermain ketika kamu masih memiliki tugas yang harus dikumpulkan besok. Kamu juga merasa butuh istirahat. Apa yang paling mungkin kamu lakukan?",
+        "kind": "situation",
+        "options": [
+          "Mengatur waktu untuk istirahat dan mengerjakan tugas.",
+          "Menerima ajakan lalu mengerjakan tugas ketika pulang.",
+          "Menolak ajakan dan mengerjakan tugas terlebih dahulu.",
+          "Menanyakan apakah waktu bermain dapat diubah."
+        ]
+      }
+    ]
+  },
+  {
+    "label": "Kesehatan",
+    "questions": [
+      {
+        "id": 38,
+        "text": "Ketika perasaan saya berubah setelah mengalami sesuatu, seberapa sering saya mencoba mengenali apa yang sedang saya rasakan?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 39,
+        "text": "Ketika mulai kesal dalam sebuah percakapan, seberapa sering saya mengambil jeda sebelum menanggapi?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 40,
+        "text": "Saat merasa lelah di sekolah atau tempat PKL, seberapa sering saya mengambil jeda untuk beristirahat ketika ada kesempatan?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 41,
+        "text": "Ketika beban belajar terasa sulit ditangani sendiri, seberapa sering saya menghubungi orang yang saya percaya untuk meminta bantuan?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 42,
+        "text": "Sebelum memulai kegiatan praktik, seberapa sering saya memeriksa langkah keselamatan yang menjadi tanggung jawab saya?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 43,
+        "text": "Bayangkan beberapa tugas datang bersamaan dan kamu merasa kewalahan. Apa yang paling mungkin kamu lakukan terlebih dahulu?",
+        "kind": "situation",
+        "options": [
+          "Mengambil jeda singkat agar dapat berpikir lebih tenang.",
+          "Meminta guru atau orang tepercaya membantu menentukan prioritas.",
+          "Mengerjakan satu tugas yang terasa paling memungkinkan.",
+          "Menunda memulai karena belum tahu harus mengerjakan yang mana."
+        ]
+      },
+      {
+        "id": 44,
+        "text": "Saat praktik, kamu menyadari ada langkah yang belum benar-benar kamu pahami. Kamu sudah berhenti di tahap yang aman. Apa yang paling mungkin kamu lakukan lebih dulu sebelum melanjutkan?",
+        "kind": "situation",
+        "options": [
+          "Berhenti dan meminta instruktur menjelaskan langkahnya.",
+          "Membaca kembali petunjuk sebelum melanjutkan, jika diizinkan.",
+          "Mengamati contoh dari teman di bawah arahan instruktur.",
+          "Mencatat bagian yang belum saya pahami sambil menunggu giliran dibimbing."
+        ]
+      }
+    ]
+  },
+  {
+    "label": "Komunikasi",
+    "questions": [
+      {
+        "id": 45,
+        "text": "Saat seseorang sedang menjelaskan pendapatnya, seberapa sering saya memberi kesempatan ia menyelesaikan penjelasannya?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 46,
+        "text": "Ketika memerlukan bantuan dalam belajar, seberapa sering saya menjelaskan bagian yang membuat saya kesulitan?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 47,
+        "text": "Ketika mendapat ajakan yang tidak sesuai dengan batas kenyamanan saya, seberapa sering saya menyampaikan penolakan dengan cara yang terasa aman bagi saya?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 48,
+        "text": "Saat pesan dari teman terasa tidak jelas, seberapa sering saya meminta penjelasan sebelum menarik kesimpulan?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 49,
+        "text": "Ketika diminta memberi masukan pada pekerjaan teman, seberapa sering saya menyampaikan saran dengan bahasa yang menghargainya?",
+        "kind": "frequency",
+        "options": []
+      },
+      {
+        "id": 50,
+        "text": "Ucapan seorang teman membuatmu tersinggung. Kamu belum tahu apakah ia bermaksud menyakiti atau tidak. Apa yang paling mungkin kamu lakukan?",
+        "kind": "situation",
+        "options": [
+          "Menyampaikan perasaan saya secara pribadi ketika siap.",
+          "Meminta orang tepercaya membantu saya membicarakannya.",
+          "Menjauh sementara agar punya waktu menenangkan diri.",
+          "Menanyakan maksud ucapan teman tersebut ketika suasana aman."
+        ]
+      }
+    ]
+  }
+]
