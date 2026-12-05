@@ -14,6 +14,7 @@ import {
 } from '@nestjs/common';
 import { AuthUser } from '@smk/auth';
 import { ReportCardsService } from '../report-cards/report-cards.service';
+import { reportReflectionGate } from '../report-cards/report-reflection-contract';
 import { ReportCardsController } from '../report-cards/report-cards.controller';
 import { ClassActivitiesService } from '../class-activities/class-activities.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -33,6 +34,10 @@ const WAKA_KURIKULUM: AuthUser = { keycloakId: 'kc-waka-kur', username: 'wk', ro
 const WAKA_KESISWAAN: AuthUser = { keycloakId: 'kc-waka-sis', username: 'ws', roles: ['GURU', 'WAKA_KESISWAAN'] } as AuthUser;
 const KAPROG: AuthUser = { keycloakId: 'kc-kaprog', username: 'kaprog', roles: ['GURU', 'KAPROG'] } as AuthUser;
 const KS: AuthUser = { keycloakId: 'kc-ks', username: 'kepsek', roles: ['KEPALA_SEKOLAH'] } as AuthUser;
+const studentOwner = { student: { deletedAt: null,
+  user: { keycloakId: SISWA.keycloakId, role: 'SISWA', isActive: true, deletedAt: null } } };
+const parentOwner = { student: { deletedAt: null,
+  parent: { keycloakId: ORTU.keycloakId, role: 'ORANG_TUA', isActive: true, deletedAt: null } }, status: 'distributed' };
 
 describe('ReportCardsService', () => {
   let service: ReportCardsService;
@@ -56,6 +61,7 @@ describe('ReportCardsService', () => {
   const teacherFindUnique = jest.fn();
   const teachingAssignmentFindMany = jest.fn();
   const studentFindFirst = jest.fn();
+  const studentCount = jest.fn();
   const studentFindUnique = jest.fn();
   const userFindUnique = jest.fn();
   const kktpConfigFindUnique = jest.fn();
@@ -100,13 +106,14 @@ describe('ReportCardsService', () => {
     [emit, rcFindMany, rcFindFirst, rcFindUnique, rcCount, rcCreate, rcUpdate, rcUpdateMany, statusEventCreate,
       executeRaw, queryRaw, classFindUnique,
       classFindMany, gradeFindMany, gradeFindFirst, attGroupBy, teacherFindFirst, teacherFindUnique,
-      teachingAssignmentFindMany, studentFindFirst, studentFindUnique, userFindUnique, kktpConfigFindUnique,
+      teachingAssignmentFindMany, studentFindFirst, studentCount, studentFindUnique, userFindUnique, kktpConfigFindUnique,
       notificationLogCreateMany, notificationLogFindMany, academicYearFindMany, appointmentFindMany, classFindFirst]
       .forEach((m) => m.mockReset());
     [serviceHasPermission, serviceGetActivePositionCodes, enqueueCommittedPendingLogs].forEach((m) => m.mockReset());
     rcUpdate.mockImplementation((a: { data: Record<string, unknown> }) =>
       Promise.resolve({ id: 'rc-1', ...a.data }));
     rcUpdateMany.mockResolvedValue({ count: 1 });
+    studentCount.mockResolvedValue(0);
     classFindMany.mockResolvedValue([]);
     teachingAssignmentFindMany.mockResolvedValue([]);
     gradeFindFirst.mockResolvedValue(null);
@@ -128,6 +135,9 @@ describe('ReportCardsService', () => {
         findMany: rcFindMany, findFirst: rcFindFirst, findUnique: rcFindUnique, count: rcCount,
         create: rcCreate, update: rcUpdate, updateMany: rcUpdateMany,
       },
+      reportCocurricularResult: { findMany: jest.fn().mockResolvedValue([]), findUnique: jest.fn().mockResolvedValue(null) },
+      reportSkillPlan: { findUnique: jest.fn().mockResolvedValue(null) },
+      reportSemesterPolicy: { findUnique: jest.fn().mockResolvedValue(null) },
       class: { findUnique: classFindUnique, findMany: classFindMany, findFirst: classFindFirst },
       schoolProfile: { findFirst: jest.fn().mockResolvedValue({ name: 'Sekolah QA' }) },
       grade: { findMany: gradeFindMany, findFirst: gradeFindFirst },
@@ -141,7 +151,7 @@ describe('ReportCardsService', () => {
       }]) },
       teacher: { findFirst: teacherFindFirst, findUnique: teacherFindUnique },
       teachingAssignment: { findMany: teachingAssignmentFindMany },
-      student: { findFirst: studentFindFirst, findUnique: studentFindUnique },
+      student: { findFirst: studentFindFirst, findUnique: studentFindUnique, count: studentCount },
       user: { findUnique: userFindUnique },
       kktpConfig: { findUnique: kktpConfigFindUnique },
       notificationLog: { createMany: notificationLogCreateMany, findMany: notificationLogFindMany },
@@ -734,7 +744,8 @@ describe('ReportCardsService', () => {
     expect(rcFindFirst).toHaveBeenCalledWith(expect.objectContaining({
       where: {
         AND: [
-          { studentId: 's1' },
+          studentOwner,
+          reportReflectionGate(SISWA.keycloakId, 'student'),
           expect.objectContaining({ studentId: 's1', status: 'distributed' }),
         ],
       },
@@ -750,7 +761,8 @@ describe('ReportCardsService', () => {
     expect(rcFindFirst).toHaveBeenCalledWith(expect.objectContaining({
       where: {
         AND: [
-          { studentId: 's1' },
+          studentOwner,
+          reportReflectionGate(SISWA.keycloakId, 'student'),
           expect.objectContaining({ studentId: 's2', status: 'distributed' }),
         ],
       },
@@ -766,7 +778,8 @@ describe('ReportCardsService', () => {
     expect(rcFindFirst).toHaveBeenCalledWith(expect.objectContaining({
       where: {
         AND: [
-          { studentId: { in: ['anak-1', 'anak-2'] }, status: 'distributed' },
+          parentOwner,
+          reportReflectionGate(ORTU.keycloakId, 'parent'),
           expect.objectContaining({ studentId: 'anak-lain', status: 'distributed' }),
         ],
       },
@@ -780,7 +793,7 @@ describe('ReportCardsService', () => {
     await service.findAll({ page: 1, limit: 100, status: 'draft' }, SISWA);
     const where = rcFindMany.mock.calls[0][0].where;
     expect(where.AND).toEqual(expect.arrayContaining([
-      { studentId: 'stu-1' },
+      studentOwner,
       { status: 'distributed' },
     ]));
   });
@@ -792,7 +805,7 @@ describe('ReportCardsService', () => {
     await service.findAll({ page: 1, limit: 100 }, ORTU);
     let where = rcFindMany.mock.calls[0][0].where;
     expect(where.AND).toEqual(expect.arrayContaining([
-      { studentId: { in: ['anak-1', 'anak-2'] }, status: 'distributed' },
+      parentOwner,
       { status: 'distributed' },
     ]));
 
@@ -813,7 +826,7 @@ describe('ReportCardsService', () => {
     await service.findAll({ page: 1, limit: 20, studentId: 'anak-2', status: 'draft' }, ORTU);
 
     expect(rcFindMany.mock.calls[0][0].where.AND).toEqual(expect.arrayContaining([
-      { studentId: { in: ['anak-1', 'anak-2'] }, status: 'distributed' },
+      parentOwner,
       { studentId: 'anak-2' },
       { status: 'distributed' },
     ]));
