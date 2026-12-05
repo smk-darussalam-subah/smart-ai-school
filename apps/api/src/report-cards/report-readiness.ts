@@ -58,6 +58,7 @@ export function reportDocument(value: Json) {
   const cocurricular = asObject(document.cocurricular);
   return {
     parentName: text(document.parentName),
+    signingPlace: text(document.signingPlace),
     nisn: typeof document.nisn === 'string' && /^\d{10}$/.test(document.nisn) ? document.nisn : null,
     cocurricular: isScore(cocurricular?.score)
       ? { score: cocurricular.score, description: text(cocurricular.description) } : null,

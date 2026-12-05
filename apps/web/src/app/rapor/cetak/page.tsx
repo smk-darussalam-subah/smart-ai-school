@@ -62,7 +62,7 @@ export default async function ReportPrintPage({ searchParams }: { searchParams: 
       <a href="/dashboard/rapor">Kembali ke Rapor</a>
     </main>;
   }
-  return <main className={styles.page}>
+  return <main className={styles.page} data-official-report={data.data.reportCardId} data-official-version={data.data.snapshotUpdatedAt}>
     <style>{printMargin(data.data)}</style>
     <nav className={styles.toolbar} aria-label="Cetak rapor"><a href="/dashboard/rapor">Kembali ke Rapor</a><PrintButton /></nav>
     <OfficialReportDocument data={data.data} studentId={input.data.studentId} />

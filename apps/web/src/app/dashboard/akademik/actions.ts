@@ -338,6 +338,7 @@ export interface OfficialReportSections {
   identity: { studentName: string; nis: string; classId?: string };
   document?: {
     parentName: string | null;
+    signingPlace?: string | null;
     nisn?: string | null;
     cocurricular?: { score: number; description: string | null } | null;
     school: {
@@ -347,6 +348,14 @@ export interface OfficialReportSections {
   } | null;
   subjects?: { subject: string; score: number; kktp: number | null; description?: string | null }[];
   notes?: string | null;
+  skillPassport?: {
+    revision: number;
+    profile: 'TKJ' | 'TO' | 'AKL';
+    competencies: Array<{ key: string; name: string; score: number | null;
+      components: Array<{ component: 'work' | 'practice' | 'theory'; weight: number; score: number | null;
+        items: Array<{ key: string; label: string; result: { score: number; maximum: number } | null }> }>;
+    }>;
+  } | null;
   muatanLokal: {
     subjects: {
       name: string;

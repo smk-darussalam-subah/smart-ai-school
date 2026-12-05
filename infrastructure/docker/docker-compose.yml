@@ -19,6 +19,8 @@ volumes:
   uptime_data:
   prometheus_data:
   grafana_data:
+  report_exports:
+    name: smk-production-report-exports
   minio_data:
     name: ${MINIO_DATA_VOLUME_NAME:-docker_minio_data}
   backup_bin:
@@ -427,8 +429,18 @@ services:
         NEXT_PUBLIC_VAPID_PUBLIC_KEY: ${NEXT_PUBLIC_VAPID_PUBLIC_KEY:-}
     container_name: smk-web
     restart: unless-stopped
+    init: true
+    shm_size: 128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp:./report-chromium-seccomp.json
     environment:
       NODE_ENV: ${NODE_ENV:-production}
+      DIIS_REPORT_CHROMIUM_PATH: /usr/bin/chromium
+      DIIS_REPORT_WEB_ORIGIN: http://127.0.0.1:3000
+      DIIS_REPORT_EXPORT_DIR: /var/lib/diis-report-exports
       NEXT_PUBLIC_API_URL: https://api.smkdarussalamsubah.sch.id
       NEXT_PUBLIC_KEYCLOAK_URL: https://auth.smkdarussalamsubah.sch.id
       NEXT_PUBLIC_KEYCLOAK_REALM: diis
@@ -445,6 +457,8 @@ services:
       # N-26: Next.js standalone default bind 127.0.0.1 → tidak terjangkau dari nginx.
       # HOSTNAME=0.0.0.0 memaksa listen di semua interface Docker network.
       HOSTNAME: "0.0.0.0"
+    volumes:
+      - report_exports:/var/lib/diis-report-exports
     networks:
       - smk-network
     depends_on:
