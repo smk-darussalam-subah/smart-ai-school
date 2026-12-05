@@ -37,7 +37,7 @@ ENV API_URL=${API_URL}
 ARG NEXT_PUBLIC_VAPID_PUBLIC_KEY=
 ENV NEXT_PUBLIC_VAPID_PUBLIC_KEY=${NEXT_PUBLIC_VAPID_PUBLIC_KEY}
 
-RUN cd apps/web && npx next build
+RUN npm run build --workspace @smk/web
 
 # =============================================================================
 # Production image — Next.js standalone mode
