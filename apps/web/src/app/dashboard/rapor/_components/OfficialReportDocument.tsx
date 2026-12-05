@@ -10,8 +10,11 @@ function schoolLogo(value?: string | null) {
   if (/^\/(?![\\/])[\w./%-]+$/.test(value)) return value;
   try {
     const url = new URL(value);
-    return (url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password
-      ? url.toString() : null;
+    if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password) return null;
+    const isBundledSchoolLogo = url.pathname === '/landing/logo-smk.png' && !url.search && !url.hash
+      && (url.origin === 'https://smkdarussalamsubah.sch.id' || url.origin === 'https://staging.smkdarussalamsubah.sch.id');
+    // Use the same bundled asset in browser previews and in the loopback-only PDF renderer.
+    return isBundledSchoolLogo ? url.pathname : url.toString();
   } catch {
     return null;
   }

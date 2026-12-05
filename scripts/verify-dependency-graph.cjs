@@ -14,21 +14,15 @@ const apiManifest = resolve(root, 'apps/api/package.json');
 const webManifest = resolve(root, 'apps/web/package.json');
 const contexts = { api: existsSync(apiManifest), web: existsSync(webManifest) };
 assert(contexts.api || contexts.web, 'API or Web workspace manifest required');
-// GHSA-p3m5-59mp-jv5r: App Router Server Actions require the patched 15.x line.
+// GHSA-p3m5-59mp-jv5r: the reviewed 16.5.0 baseline includes the Server Actions fix.
 // The global lock remains authoritative even in an API-only Docker context.
-const nextVersionSafe = (version) => {
-  const parts = /^(15)\.(\d+)\.(\d+)$/.exec(version ?? '');
-  return !!parts && (Number(parts[2]) > 5 || (Number(parts[2]) === 5 && Number(parts[3]) >= 28));
-};
+const nextServerActionsSecurityBaseline = '16.5.0';
 const nextEntries = Object.entries(packages).filter(([name]) =>
   /(?:^|\/)node_modules\/next$/.test(name),
 );
 assert(nextEntries.length > 0, 'Next.js must be locked');
 for (const [name, entry] of nextEntries) {
-  assert(
-    nextVersionSafe(entry.version),
-    `${name}: Next.js 15.5.28 or later patched 15.x is required`,
-  );
+  assert.equal(entry.version, nextServerActionsSecurityBaseline, `${name}: unreviewed Next.js version`);
 }
 assert.equal(
   packages['node_modules/sharp']?.version,
@@ -64,10 +58,7 @@ let webProof = null;
 if (contexts.web) {
   const webRequire = createRequire(webManifest);
   const nextPackage = webRequire('next/package.json');
-  assert(
-    nextVersionSafe(nextPackage.version),
-    'installed Next.js must include the Server Actions fix',
-  );
+  assert.equal(nextPackage.version, nextServerActionsSecurityBaseline, 'unreviewed installed Next.js version');
   assert.equal(
     nextPackage.version,
     packages['node_modules/next']?.version,
@@ -122,7 +113,7 @@ process.stdout.write(
     sharp: webProof?.sharp ?? null,
     lockedNext: nextEntries.map(([, entry]) => entry.version),
     lockedSharp: packages['node_modules/sharp'].version,
-    nextServerActionsSecurityBaseline: '15.5.28',
+    nextServerActionsSecurityBaseline,
     rxjs: apiProof?.rxjs ?? null,
     sharedObservableConstructor: apiProof?.sharedObservableConstructor ?? null,
     threadStream: thread.version,
