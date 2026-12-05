@@ -31,6 +31,15 @@ export class ReportCardsController {
 
   // Static routes must stay before studentId routes.
 
+  @Roles('SUPER_ADMIN', 'KEPALA_SEKOLAH', 'TATA_USAHA')
+  @RequirePermission('report.distribute')
+  @Get('export/roster')
+  exportRoster(@Query() query: unknown, @CurrentUser() user: AuthUser) {
+    const parsed = GenerateReportsSchema.safeParse(query);
+    if (!parsed.success) throw new BadRequestException('Rombel atau periode ekspor tidak valid');
+    return this.service.exportRoster(parsed.data, user);
+  }
+
   @Roles('SUPER_ADMIN', 'KEPALA_SEKOLAH', 'TATA_USAHA', 'GURU', 'WAKA_KURIKULUM' as UserRole, 'KAPROG' as UserRole)
   @RequirePermission('report.read')
   @Get('options/classes')

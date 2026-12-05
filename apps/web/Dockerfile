@@ -44,6 +44,7 @@ RUN cd apps/web && npx next build
 # =============================================================================
 
 FROM node:20-alpine AS runner
+RUN apk add --no-cache chromium font-dejavu
 WORKDIR /app
 
 ENV NODE_ENV=production
@@ -55,6 +56,12 @@ COPY --from=builder /app/apps/web/.next/static ./apps/web/.next/static
 # public/ mungkin kosong (hanya .gitkeep) — mkdir -p agar COPY tidak fail
 RUN mkdir -p ./apps/web/public
 COPY --from=builder /app/apps/web/public ./apps/web/public
+
+# Next.js writes its cache at runtime. Report exports persist in a private volume.
+RUN mkdir -p /app/apps/web/.next/cache /var/lib/diis-report-exports \
+    && chown node:node /app/apps/web/.next/cache /var/lib/diis-report-exports \
+    && chmod 0700 /var/lib/diis-report-exports
+USER node
 
 EXPOSE 3000
 

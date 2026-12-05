@@ -271,6 +271,13 @@ const NAV_GROUPS: NavGroup[] = [
         ],
         permissions: ['announcement.read'],
       },
+      {
+        label: 'Editorial Beranda',
+        href: '/dashboard/editorial-beranda',
+        icon: MessageSquare,
+        roles: ['WAKA_HUMAS'],
+        permissions: ['school.testimonial.moderate'],
+      },
       { label: 'Asisten AI', href: '/dashboard/ai', icon: Sparkles, permissions: ['ai.chat'] },
       {
         label: 'Basis Pengetahuan',

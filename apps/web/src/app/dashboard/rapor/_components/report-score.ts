@@ -21,6 +21,5 @@ export function reportAverage(scores: readonly number[]) {
   return {
     display: display.format(score),
     words: words.replace(/\b\p{L}/gu, start => start.toLocaleUpperCase('id-ID')),
-    category: tenths >= 900 ? 'Sangat Baik' : tenths >= 800 ? 'Baik' : tenths >= 700 ? 'Cukup' : 'Perlu Penguatan',
   };
 }

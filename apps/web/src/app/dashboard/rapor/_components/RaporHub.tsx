@@ -41,6 +41,10 @@ import {
 import { generateReports, recoverReport, transitionReport, updateReportNotes } from '../actions';
 import ReportJpLoader from '@/components/academic/shared/ReportJpLoader';
 import { useDialogReturnFocus } from '@/lib/use-dialog-return-focus';
+import { apiErrorMessage } from '@/lib/api';
+import ReportExport from './ReportExport';
+import ReportPreparationActions from './ReportPreparationActions';
+import ReportSkillSetup from './ReportSkillSetup';
 import { fetchOfficialReportSections, type OfficialReportSections } from '../../akademik/actions';
 import OfficialReportDocument from './OfficialReportDocument';
 import ReportReadiness from './ReportReadiness';
@@ -57,6 +61,7 @@ interface SubjectSnapshot {
   kktpProvenance?: string | null;
 }
 export interface ReportItem {
+  publication?: { approvedAt: string; releaseAt: string; completedAt: string | null; blockedReason: string | null } | null;
   id: string;
   studentNameSnapshot?: string | null;
   studentNisSnapshot?: string | null;
@@ -104,9 +109,11 @@ interface Props {
   canPublish: boolean;
   canDistribute: boolean;
   canRecover: boolean;
+  canApproveSchedule?: boolean;
   isOperational: boolean;
   canUseDescriptionEditor: boolean;
   learnerShell?: 'student' | 'parent' | null;
+  learnerExtras?: ReactNode;
   defaultAcademicYear: string;
   defaultSemester: number;
 }
@@ -154,6 +161,7 @@ export default function RaporHub(props: Props) {
   const router = useRouter();
   const [search, setSearch] = useState(query.search);
   const [detail, setDetail] = useState<ReportItem | null>(null);
+  const [detailSection, setDetailSection] = useState<ReportDetailSection>();
   const [returning, setReturning] = useState<ReportItem | null>(null);
   const [confirming, setConfirming] = useState<{ report: ReportItem; action: ConfirmableAction } | null>(null);
   const [recovering, setRecovering] = useState<ReportItem | null>(null);
@@ -199,6 +207,10 @@ export default function RaporHub(props: Props) {
     }, { draft: 0, checked: 0, published: 0, distributed: 0 });
   }, [items]);
   const activePeriod = `${defaultAcademicYear} · Semester ${defaultSemester}`;
+  function openDetail(report: ReportItem, section?: ReportDetailSection) {
+    setDetailSection(section);
+    setDetail(report);
+  }
 
   useEffect(() => {
     if (isOperational) return;
@@ -218,13 +230,14 @@ export default function RaporHub(props: Props) {
       >
         {info && <p className="text-sm font-semibold text-[var(--em)]" role="status">{info}</p>}
         {error && <p className="text-sm font-semibold text-rose-500" role="alert">{error}</p>}
-        <LearnerReportBoard items={items} isPending={isPending} onDetail={setDetail} />
+        <LearnerReportBoard items={items} isPending={isPending} onDetail={openDetail} />
         {total > query.limit && (
           <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-2">
             <TablePagination page={query.page} limit={query.limit} total={total} onPage={(page) => setParams({ page })} />
           </div>
         )}
-        <ReportDetail report={detail} pending={busy} learnerShell={learnerShell ?? 'student'} onClose={() => setDetail(null)} run={run} />
+        {props.learnerExtras}
+        <ReportDetail report={detail} section={detailSection} pending={busy} learnerShell={learnerShell ?? 'student'} onClose={() => setDetail(null)} run={run} />
       </LearnerAppShell>
     );
   }
@@ -290,7 +303,11 @@ export default function RaporHub(props: Props) {
       )}
 
       {info && <p className="text-sm text-emerald-700" role="status">{info}</p>}
-      {error && <p className="text-sm text-destructive" role="alert">{error}</p>}
+      {error && <p className="text-sm text-red-700 dark:text-red-300" role="alert">{error}</p>}
+      {canDistribute && query.classId && query.classId !== 'all' && <ReportExport key={query.classId}
+        classId={query.classId} year={defaultAcademicYear} semester={defaultSemester} />}
+      {canCheck && query.classId && query.classId !== 'all' && <ReportSkillSetup key={query.classId}
+        scope={{ classId: query.classId, academicYear: defaultAcademicYear, semester: defaultSemester }} />}
 
       {isOperational ? (
         <OperationalReportRegistry
@@ -300,19 +317,34 @@ export default function RaporHub(props: Props) {
           isPending={isPending}
           canCheck={canCheck}
           canPublish={canPublish}
+          canApproveSchedule={props.canApproveSchedule}
+          scheduleYear={defaultAcademicYear}
+          scheduleSemester={defaultSemester}
           canDistribute={canDistribute}
           canRecover={canRecover}
           onDetail={setDetail}
           onReturn={setReturning}
           onConfirm={setConfirming}
           onRecover={setRecovering}
+          onSchedule={item => run(async () => {
+            const result = await fetch(`/api/backend/report-semester/approve/${item.id}`, {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ expectedVersion: item.updatedAt }),
+            });
+            if (result.ok) {
+              setInfo('Versi rapor disahkan untuk jadwal terbit.');
+              return { success: true };
+            }
+            const failure: unknown = await result.json().catch(() => null);
+            return { success: false, error: apiErrorMessage(failure, 'Persetujuan jadwal belum tersimpan. Buka kembali versi rapor.') };
+          })}
         />
       ) : (
-        <LearnerReportBoard items={items} isPending={isPending} onDetail={setDetail} />
+        <LearnerReportBoard items={items} isPending={isPending} onDetail={openDetail} />
       )}
 
       <TablePagination page={query.page} limit={query.limit} total={total} onPage={(page) => setParams({ page })} />
-      <ReportDetail report={detail} pending={busy} canUseDescriptionEditor={props.canUseDescriptionEditor}
+      <ReportDetail report={detail} pending={busy} canPrepare={canCheck} canUseDescriptionEditor={props.canUseDescriptionEditor}
         onDescriptionSaved={() => {
           setError('');
           setInfo('Deskripsi capaian disimpan.');
@@ -470,10 +502,13 @@ function EmptyReports({ operational }: { operational: boolean }) {
   );
 }
 
+type ReportDetailSection = 'average' | 'subjects' | 'attendance' | 'distribution';
+type OpenLearnerReport = (report: ReportItem, section?: ReportDetailSection) => void;
+
 function LearnerReportBoard({ items, isPending, onDetail }: {
   items: ReportItem[];
   isPending: boolean;
-  onDetail: (report: ReportItem) => void;
+  onDetail: OpenLearnerReport;
 }) {
   if (items.length === 0) return <EmptyReports operational={false} />;
   return (
@@ -485,7 +520,7 @@ function LearnerReportBoard({ items, isPending, onDetail }: {
   );
 }
 
-function LearnerReportCard({ report, onDetail }: { report: ReportItem; onDetail: (report: ReportItem) => void }) {
+function LearnerReportCard({ report, onDetail }: { report: ReportItem; onDetail: OpenLearnerReport }) {
   const average = averageOf(report.grades);
   const jp = report.attendance?.jpSummary;
   const rate = jp?.recorded ? new Intl.NumberFormat('id-ID', { maximumFractionDigits: 1 }).format(jp.hadir / jp.recorded * 100) + '%' : '—';
@@ -512,12 +547,12 @@ function LearnerReportCard({ report, onDetail }: { report: ReportItem; onDetail:
       </div>
 
       <div className="grid gap-0 border-b border-[var(--border)] sm:grid-cols-4">
-        <SummaryCell icon={GraduationCap} label="Rata-rata" value={average === null ? '-' : String(average)} />
-        <SummaryCell icon={ClipboardCheck} label="Mapel" value={String(report.grades.length)} />
+        <SummaryCell icon={GraduationCap} label="Rata-rata" value={average === null ? '-' : String(average)} onClick={() => onDetail(report, 'average')} />
+        <SummaryCell icon={ClipboardCheck} label="Mapel" value={String(report.grades.length)} onClick={() => onDetail(report, 'subjects')} />
         <SummaryCell icon={UserRound} label="Kehadiran" value={rate}
           detail={jp?.recorded ? `${jp.hadir} JP/${jp.recorded} JP tercatat${jp.unknown ? ' · Sementara' : ''}`
-            : jp ? 'Belum ada JP tercatat' : 'Lampiran JP belum tersedia'} onClick={() => onDetail(report)} />
-        <SummaryCell icon={CalendarDays} label="Dibagikan" value={formatDate(report.distributedAt)} />
+            : jp ? 'Belum ada JP tercatat' : 'Lampiran JP belum tersedia'} onClick={() => onDetail(report, 'attendance')} />
+        <SummaryCell icon={CalendarDays} label="Dibagikan" value={formatDate(report.distributedAt)} onClick={() => onDetail(report, 'distribution')} />
       </div>
 
       <div className="grid gap-6 p-5 sm:p-6 lg:grid-cols-[minmax(0,1fr)_280px]">
@@ -614,6 +649,7 @@ function OperationalReportRegistry({
   onReturn,
   onConfirm,
   onRecover,
+  canApproveSchedule, scheduleYear, scheduleSemester, onSchedule,
 }: {
   items: ReportItem[];
   query: Props['query'];
@@ -627,8 +663,14 @@ function OperationalReportRegistry({
   onReturn: (report: ReportItem) => void;
   onConfirm: (value: { report: ReportItem; action: ConfirmableAction }) => void;
   onRecover: (report: ReportItem) => void;
+  canApproveSchedule?: boolean;
+  scheduleYear: string;
+  scheduleSemester: number;
+  onSchedule: (report: ReportItem) => void;
 }) {
   if (items.length === 0) return <EmptyReports operational />;
+  const scheduled = (item: ReportItem) => canApproveSchedule && item.academicYear === scheduleYear &&
+    item.semester === scheduleSemester;
   return (
     <Card className={`overflow-hidden transition-opacity ${isPending ? 'opacity-60' : ''}`} aria-busy={isPending}>
       <CardHeader className="border-b border-slate-200 pb-4">
@@ -638,19 +680,28 @@ function OperationalReportRegistry({
       <CardContent className="p-0">
         <div className="overflow-x-auto">
           <Table>
-            <TableHeader><TableRow><TableHead>Siswa</TableHead><TableHead>Kelas</TableHead><TableHead>Periode</TableHead><TableHead>Status</TableHead><TableHead className="text-right">Aksi</TableHead></TableRow></TableHeader>
+            <TableHeader><TableRow className="bg-[var(--staff-inset)] hover:bg-[var(--staff-inset)]"><TableHead>Siswa</TableHead><TableHead>Kelas</TableHead><TableHead>Periode</TableHead><TableHead>Status</TableHead><TableHead className="text-right">Aksi</TableHead></TableRow></TableHeader>
             <TableBody>{items.map((item) => (
               <TableRow key={item.id}>
                 <TableCell><div className="font-medium">{item.student.user.fullName}</div><div className="text-xs text-muted-foreground">NIS {item.student.nis}</div></TableCell>
                 <TableCell>{item.class.name}</TableCell>
                 <TableCell className="whitespace-nowrap">{item.academicYear} / {item.semester}</TableCell>
-                <TableCell><span className={`inline-flex rounded-full border px-2.5 py-1 text-xs font-semibold ${STATUS_CLASS[item.status]}`}>{STATUS[item.status].label}</span></TableCell>
+                <TableCell><span className={`inline-flex rounded-full border px-2.5 py-1 text-xs font-semibold ${STATUS_CLASS[item.status]}`}>{STATUS[item.status].label}</span>
+                  {item.publication && !item.publication.completedAt && (item.status === 'checked' || item.status === 'published') &&
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      {item.publication.blockedReason ?? `Dijadwalkan ${new Intl.DateTimeFormat('id-ID', {
+                        dateStyle: 'short', timeStyle: 'short', timeZone: 'Asia/Jakarta',
+                      }).format(new Date(item.publication.releaseAt))} WIB`}
+                    </p>}
+                </TableCell>
                 <TableCell><div className="flex flex-wrap justify-end gap-2">
                   <Button size="sm" variant="outline" onClick={() => onDetail(item)}><Eye className="mr-2 h-4 w-4" aria-hidden="true" />Detail</Button>
                   {canCheck && item.status === 'draft' && <Button size="sm" disabled={busy} onClick={() => onConfirm({ report: item, action: 'check' })}><Check className="mr-2 h-4 w-4" aria-hidden="true" />Tandai diperiksa</Button>}
                   {canCheck && item.status === 'checked' && <Button size="sm" variant="outline" disabled={busy} onClick={() => onReturn(item)}><RotateCcw className="mr-2 h-4 w-4" aria-hidden="true" />Kembalikan</Button>}
-                  {canPublish && item.status === 'checked' && <Button size="sm" disabled={busy} onClick={() => onConfirm({ report: item, action: 'publish' })}><Send className="mr-2 h-4 w-4" aria-hidden="true" />Terbitkan</Button>}
-                  {canDistribute && item.status === 'published' && <Button size="sm" disabled={busy} onClick={() => onConfirm({ report: item, action: 'distribute' })}><Send className="mr-2 h-4 w-4" aria-hidden="true" />Distribusikan</Button>}
+                  {canPublish && scheduled(item) && (item.status === 'checked' || item.status === 'published') &&
+                    <Button size="sm" disabled={busy} onClick={() => onSchedule(item)}>Sahkan jadwal terbit</Button>}
+                  {canPublish && !scheduled(item) && item.status === 'checked' && <Button size="sm" disabled={busy} onClick={() => onConfirm({ report: item, action: 'publish' })}><Send className="mr-2 h-4 w-4" aria-hidden="true" />Terbitkan</Button>}
+                  {canDistribute && !scheduled(item) && item.status === 'published' && <Button size="sm" disabled={busy} onClick={() => onConfirm({ report: item, action: 'distribute' })}><Send className="mr-2 h-4 w-4" aria-hidden="true" />Distribusikan</Button>}
                   {canRecover && item.status !== 'draft' && <Button size="sm" variant="outline" disabled={busy} onClick={() => onRecover(item)}><ShieldAlert className="mr-2 h-4 w-4" aria-hidden="true" />Pemulihan</Button>}
                 </div></TableCell>
               </TableRow>
@@ -663,17 +714,20 @@ function OperationalReportRegistry({
   );
 }
 
-function ReportDetail({ report, pending, learnerShell, canUseDescriptionEditor, onDescriptionSaved, onClose, run }: {
+function ReportDetail({ report, section, pending, learnerShell, canPrepare, canUseDescriptionEditor, onDescriptionSaved, onClose, run }: {
   report: ReportItem | null; pending: boolean; learnerShell?: 'student' | 'parent' | null; onClose: () => void;
   run: (action: () => Promise<{ success: boolean; error?: string }>, onSuccess?: () => void) => void;
   canUseDescriptionEditor?: boolean;
   onDescriptionSaved?: () => void;
+  section?: ReportDetailSection;
+  canPrepare?: boolean;
 }) {
   const returnFocus = useDialogReturnFocus();
   const [notes, setNotes] = useState('');
   const [descriptionEditorFor, setDescriptionEditorFor] = useState<string | null>(null);
   const [document, setDocument] = useState<{ key: string; data: OfficialReportSections | null } | null>(null);
   const [retry, setRetry] = useState(0);
+  const [familyMessage, setFamilyMessage] = useState<{ reportId: string; value: string } | null>(null);
   const reportId = report?.id;
   const studentId = report?.studentId;
   const version = report?.updatedAt;
@@ -694,12 +748,27 @@ function ReportDetail({ report, pending, learnerShell, canUseDescriptionEditor, 
     return () => { active = false; };
   }, [key, reportId, studentId, version, year, semester, retry]);
   const official = document?.key === key ? document?.data : null;
+  useEffect(() => {
+    if (learnerShell !== 'student' || !reportId) return;
+    const abort = new AbortController();
+    void (async () => {
+      try {
+        const response = await fetch(`/api/backend/report-reflections/mine/${reportId}/parent-message`,
+          { signal: abort.signal, cache: 'no-store' });
+        if (!response.ok) return;
+        const data = await response.json() as { message: string | null };
+        if (data.message && !abort.signal.aborted) setFamilyMessage({ reportId, value: data.message });
+      } catch { /* The official report remains available when the message is unavailable. */ }
+    })();
+    return () => { abort.abort(); setFamilyMessage(null); };
+  }, [reportId, learnerShell]);
   const printHref = report ? '/rapor/cetak?' + new URLSearchParams({
     reportId: report.id, studentId: report.studentId, version: report.updatedAt,
     year: report.academicYear, semester: String(report.semester),
   }) : '';
   const shellClass = learnerShell ? (learnerShell === 'parent' ? 'ortu-app' : 'siswa-app') : '';
   const dialogTone = learnerShell ? 'border-[var(--border)] bg-[var(--bg2)] text-[var(--text)] [&_.text-muted-foreground]:text-[var(--muted)]' : 'bg-white text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:[&_.text-muted-foreground]:text-slate-300';
+  const documentAction = `w-fit min-h-11 ${learnerShell ? 'border-[var(--border)] bg-[var(--surface2)] text-[var(--text)] hover:bg-[var(--surface)] hover:text-[var(--text)] focus-visible:ring-[var(--em)] focus-visible:ring-offset-[var(--bg2)]' : ''}`;
   const close = () => {
     setDescriptionEditorFor(null);
     onClose();
@@ -708,9 +777,20 @@ function ReportDetail({ report, pending, learnerShell, canUseDescriptionEditor, 
     <DialogContent {...returnFocus} className={`${shellClass} max-h-[92vh] overflow-y-auto sm:max-w-3xl ${dialogTone} [&>button]:flex [&>button]:h-11 [&>button]:w-11 [&>button]:items-center [&>button]:justify-center [&>button]:rounded-xl`}>
       <DialogHeader className="pr-8"><DialogTitle>Rapor {report?.studentNameSnapshot ?? report?.student.user.fullName}</DialogTitle><DialogDescription className={learnerShell ? 'text-[var(--text)]' : 'text-slate-600 dark:text-slate-300'}>{report?.classNameSnapshot ?? report?.class.name} | {report?.academicYear} Semester {report?.semester}</DialogDescription></DialogHeader>
       {report && official ? <>
-        <Button asChild variant="outline" className={`w-fit min-h-11 ${learnerShell ? 'border-[var(--border)] bg-[var(--surface2)] text-[var(--text)] hover:bg-[var(--surface)] hover:text-[var(--text)]' : ''}`}>
+        {section === 'average' && <section className="rounded border p-3">
+          <h3 className="font-semibold">Rata-rata nilai akhir</h3>
+          <p>{averageOf(report.grades) ?? '—'} · {report.grades.length} mapel tercatat</p>
+        </section>}
+        {section === 'distribution' && <section className="rounded border p-3">
+          <h3 className="font-semibold">Dibagikan pada {formatDate(report.distributedAt)}</h3>
+          <p>Versi dokumen terakhir · {formatDate(official.snapshotUpdatedAt)}</p>
+        </section>}
+        <Button asChild variant="outline" className={documentAction}>
           <a href={printHref} target="_blank" rel="noopener noreferrer">Buka cetak A4</a>
         </Button>
+        {report.status === 'distributed' && <Button asChild variant="outline" className={documentAction}>
+          <a href={printHref.replace('/rapor/cetak?', '/rapor/unduh?')} target="_blank" rel="noopener noreferrer">Unduh PDF</a>
+        </Button>}
         {canUseDescriptionEditor && onDescriptionSaved && report.status === 'draft' && (descriptionEditorFor === key
           ? <ReportDescriptionEditor key={key} reportId={report.id} version={report.updatedAt} onSaved={() => {
             setDescriptionEditorFor(null);
@@ -718,24 +798,84 @@ function ReportDetail({ report, pending, learnerShell, canUseDescriptionEditor, 
           }} />
           : <Button type="button" variant="outline" className="w-fit min-h-11" onClick={() => setDescriptionEditorFor(key)}>Editor deskripsi</Button>)}
         <OfficialReportDocument data={official} studentId={report.studentId} />
-        {report.grades.length > 0 && <details className="rounded border px-3">
+        {familyMessage?.reportId === report.id && <aside className="rounded-lg border p-3">
+          <h3 className="font-semibold">Pesan dari orang tua/wali</h3>
+          <p className="whitespace-pre-wrap break-words">{familyMessage.value}</p>
+        </aside>}
+        {canPrepare && <ReportPreparationActions key={report.id} report={report} />}
+        {official.skillPassport && <SkillPassport data={official.skillPassport} />}
+        {report.grades.length > 0 && <details open={section === 'subjects'} className="rounded border px-3">
           <summary className="min-h-11 cursor-pointer py-3 text-sm font-semibold">Rincian komponen nilai dan KKTP</summary>
           <div className="overflow-x-auto pb-2"><Table><TableHeader><TableRow><TableHead>Mata pelajaran</TableHead><TableHead>KKTP saat rapor dibuat</TableHead><TableHead>Komponen</TableHead></TableRow></TableHeader>
           <TableBody>{report.grades.map((grade) => <TableRow key={grade.subject}><TableCell>{grade.subject}</TableCell><TableCell className="text-xs">{typeof grade.kktp === 'number' ? `${grade.kktp} · ${kktpProvenanceLabel(grade.kktpProvenance)}` : 'Belum tersedia'}</TableCell><TableCell className="text-xs text-muted-foreground">{Object.entries(grade.byType).map(([type, value]) => `${type.toUpperCase()}: ${value}`).join(' | ')}</TableCell></TableRow>)}</TableBody></Table></div>
         </details>}
-        <details><summary className="min-h-11 cursor-pointer py-3 text-sm font-semibold">Rincian kehadiran per JP</summary>
+        <details open={section === 'attendance'}><summary className="min-h-11 cursor-pointer py-3 text-sm font-semibold">Rincian kehadiran per JP</summary>
           <ReportJpLoader key={report.id} report={report} value={official.attendance.jp} studentName={official.identity.studentName} />
         </details>
       </> : report && (document?.key === key ?
         <div><p className="text-sm" role="alert">Rincian belum tersedia atau versi rapor berubah.</p>
           <Button type="button" variant="outline" className="mt-2 min-h-11" onClick={() => setRetry(value => value + 1)}>Muat ulang rincian</Button></div>
         : <p className="text-sm" role="status">Memuat naskah rapor…</p>)}
-      {report?.canManageDraft && report.status === 'draft' && <div className="space-y-2"><Label htmlFor="report-notes">Catatan wali kelas</Label><Textarea id="report-notes" rows={3} value={notes} onChange={(event) => setNotes(event.target.value)} /><Button size="sm" disabled={pending || !official} onClick={() => run(() => updateReportNotes(report.id, notes.trim() || null, report.updatedAt), onClose)}>Simpan catatan</Button></div>}
+      {report?.canManageDraft && report.status === 'draft' && <div className="space-y-3">
+        {official?.subjects && <ReportDevelopmentHints grades={official.subjects} onAdd={suggestion => {
+          setNotes(current => current.includes(suggestion) ? current : [current.trim(), suggestion].filter(Boolean).join('\n'));
+        }} />}
+        <Label htmlFor="report-notes">Catatan wali kelas</Label>
+        <Textarea id="report-notes" rows={3} value={notes} onChange={(event) => setNotes(event.target.value)} />
+        <Button size="sm" disabled={pending || !official} onClick={() =>
+          run(() => updateReportNotes(report.id, notes.trim() || null, report.updatedAt), onClose)}>Simpan catatan</Button>
+      </div>}
       {report?.returnReason && <p className="rounded border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive"><b>Alasan pengembalian terakhir:</b> {report.returnReason}</p>}
       {report && <div className="border-t pt-3 text-xs text-muted-foreground"><p>Diperiksa oleh: {report.checkedByName ?? '-'}</p>{report.returnedAt && <p>Dikembalikan oleh: {report.returnedByName ?? '-'}</p>}<p>Diterbitkan oleh: {report.publishedByName ?? '-'}</p><p>Didistribusikan oleh: {report.distributedByName ?? '-'}</p></div>}
       {report?.statusEvents && report.statusEvents.length > 0 && <section className="space-y-2 border-t pt-3" aria-label="Riwayat status rapor"><h3 className="text-sm font-semibold">Riwayat status</h3>{report.statusEvents.map((event) => <div key={event.id} className="text-xs text-muted-foreground"><p><b>{event.actorName}</b>: {event.fromStatus} ke {event.toStatus}</p><p>{new Date(event.createdAt).toLocaleString('id-ID')}{event.incidentReference ? ` | Insiden ${event.incidentReference}` : ''}{event.reason ? ` | ${event.reason}` : ''}</p></div>)}</section>}
     </DialogContent>
   </Dialog>;
+}
+
+function ReportDevelopmentHints({ grades, onAdd }: {
+  grades: NonNullable<OfficialReportSections['subjects']>;
+  onAdd: (value: string) => void;
+}) {
+  const evidenced = grades.filter(grade => grade.description && grade.kktp !== null);
+  const groups = [
+    { label: 'Capaian menonjol', grades: evidenced.filter(grade => grade.score >= grade.kktp!)
+      .sort((a, b) => (b.score - b.kktp!) - (a.score - a.kktp!)).slice(0, 3) },
+    { label: 'Fokus pengembangan', grades: evidenced.filter(grade => grade.score < grade.kktp!)
+      .sort((a, b) => (a.score - a.kktp!) - (b.score - b.kktp!)).slice(0, 3) },
+  ];
+  if (!groups.some(group => group.grades.length)) return null;
+  return <details className="rounded-lg border px-3">
+    <summary className="min-h-11 cursor-pointer py-3 font-semibold">Saran dari capaian yang telah ditinjau</summary>
+    {groups.filter(group => group.grades.length).map(group => <section key={group.label} className="space-y-2 pb-3">
+      <h3 className="text-sm font-semibold">{group.label}</h3>
+      {group.grades.map(grade => <div className="space-y-1 border-b pb-2" key={grade.subject}>
+        <p className="text-sm">{grade.subject} · Nilai {grade.score} · KKTP {grade.kktp}</p>
+        <p className="text-sm">{grade.description}</p>
+        <Button type="button" variant="outline" size="sm" className="min-h-11"
+          onClick={() => onAdd(`${group.label} · ${grade.subject}: ${grade.description}`)}>Tambahkan ke catatan</Button>
+      </div>)}
+    </section>)}
+  </details>;
+}
+
+function SkillPassport({ data }: { data: NonNullable<OfficialReportSections['skillPassport']> }) {
+  const formatter = new Intl.NumberFormat('id-ID', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  const labels = { work: 'Sikap Kerja', practice: 'Praktik', theory: 'Teori' };
+  return <section className="space-y-2 rounded-lg border p-3">
+    <h3 className="font-semibold">Paspor Keahlian · {data.profile}</h3>
+    {data.competencies.map(skill => <details key={skill.key} className="rounded-md border px-3">
+      <summary className="min-h-11 cursor-pointer py-3 font-medium">{skill.name} · {skill.score === null ? '--' : formatter.format(skill.score)}</summary>
+      {skill.score !== null && <progress className="w-full accent-primary" max={100} value={skill.score} aria-label={skill.name} />}
+      <dl className="space-y-3 pb-3 text-sm">{skill.components.map(part => <div key={part.component}>
+        <dt className="font-medium">{labels[part.component]} · {part.weight}%</dt>
+        <dd>{part.score === null ? '--' : formatter.format(part.score)}
+          <ul className="mt-1 space-y-1">{part.items.map(item => <li key={item.key}>
+            {item.label} · {item.result ? `${item.result.score}/${item.result.maximum}` : '--'}
+          </li>)}</ul>
+        </dd>
+      </div>)}</dl>
+    </details>)}
+  </section>;
 }
 
 function ReturnDialog({ report, pending, error, onClose, run }: { report: ReportItem | null; pending: boolean; error: string; onClose: () => void; run: (action: () => Promise<{ success: boolean; error?: string }>, onSuccess?: () => void) => void }) {

@@ -198,6 +198,10 @@ services:
       # sekaligus mencegah alias "web" di smk-network (cegah loop redirect login).
       - smk-staging-net
 
+volumes:
+  report_exports:
+    name: smk-staging-report-exports
+
 networks:
   smk-network:
     external: true

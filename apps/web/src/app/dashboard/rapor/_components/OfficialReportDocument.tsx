@@ -75,7 +75,7 @@ export default function OfficialReportDocument({ data, studentId }: { data: Offi
           {average && <tfoot><tr>
             <th scope="row">Rata-rata <span className={styles.averageScope}>{grades.length} mapel</span></th>
             <td className={styles.grade}>{average.display}</td>
-            <td><span>{average.words}</span><span className={styles.category}>{average.category}</span></td>
+            <td><span>{average.words}</span><span className={styles.category}>{data.development.academic}</span></td>
           </tr></tfoot>}
         </table>
       </> : <p>Nilai akhir belum tersedia.</p>}
@@ -85,9 +85,9 @@ export default function OfficialReportDocument({ data, studentId }: { data: Offi
       <section className={styles.entry}>
         <h3>Kokurikuler</h3>
         {document?.cocurricular ? <div className={styles.cocurricular}>
-          <p className={styles.status}>{document.cocurricular.description || 'Keterangan belum tersedia'}</p>
+          {document.cocurricular.description && <p className={styles.status}>{document.cocurricular.description}</p>}
           <div className={styles.cocurricularScore}><strong>{number.format(document.cocurricular.score)}</strong><span>/100</span></div>
-        </div> : <p className={styles.status}>Nilai kokurikuler belum tersedia</p>}
+        </div> : <p className={styles.status}>--</p>}
       </section>
       <section className={styles.entry}>
         <h3>Kehadiran</h3>
@@ -102,6 +102,7 @@ export default function OfficialReportDocument({ data, studentId }: { data: Offi
     {data.notes && <section className={styles.section}><h3>Catatan Wali Kelas</h3><p className={styles.notes}>{data.notes}</p></section>}
     <footer className={styles.sign} aria-label="Tanda tangan rapor">
       {official && <p className={styles.issuedDate}>
+        {document?.signingPlace && <span>{document.signingPlace} · </span>}
         {issuedAt ? <time dateTime={issuedAt}>Tanggal terbit {date.format(new Date(issuedAt))}</time> : 'Tanggal terbit belum tercatat'}
       </p>}
       <div className={styles.signers}>
