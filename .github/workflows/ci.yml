@@ -164,6 +164,3 @@ jobs:
 
       - name: Build all packages
         run: npm run build
-
-      - name: Build the Web deployment image
-        run: docker build --progress=plain --file apps/web/Dockerfile .
