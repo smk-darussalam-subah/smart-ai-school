@@ -32,7 +32,7 @@ function inspect(options: FixtureOptions = {}) {
   const api = options.api ?? true;
   const web = options.web ?? true;
   const packages: Record<string, LockedPackage> = {
-    'node_modules/next': { version: options.lockedNext ?? '15.5.28' },
+    'node_modules/next': { version: options.lockedNext ?? '16.5.0' },
     'node_modules/sharp': { version: options.lockedSharp ?? '0.35.5' },
     'node_modules/rxjs': { version: '7.8.2' },
     'node_modules/thread-stream': {
@@ -61,7 +61,7 @@ function inspect(options: FixtureOptions = {}) {
         accesses.push(`${anchor}:${name}`);
         if (name === 'next/package.json') {
           if (!web || options.missingNext) return missing(name);
-          return { version: options.installedNext ?? '15.5.28' };
+          return { version: options.installedNext ?? '16.5.0' };
         }
         if (name === 'sharp') {
           if (!web) return missing(name);
@@ -144,7 +144,7 @@ describe('dependency graph guard by build context', () => {
   it('verifies both physical graphs in a complete repository', () => {
     const { result } = inspect();
     expect(result.physicalChecks).toEqual({ api: true, web: true });
-    expect(result.next).toBe('15.5.28');
+    expect(result.next).toBe('16.5.0');
     expect(result.sharp).toBe('0.35.5');
     expect(result.sharedObservableConstructor).toBe(true);
   });
@@ -165,10 +165,10 @@ describe('dependency graph guard by build context', () => {
   it('rejects a context with neither workspace', () =>
     expect(() => inspect({ api: false, web: false })).toThrow('workspace manifest required'));
   it.each([true, false])('rejects the vulnerable Next lock even with web=%s', (web) => {
-    expect(() => inspect({ web, lockedNext: '15.5.25' })).toThrow('15.5.28');
+    expect(() => inspect({ web, lockedNext: '15.5.25' })).toThrow('unreviewed Next.js version');
   });
   it('rejects an unpatched nested Next lock in API-only context', () =>
-    expect(() => inspect({ web: false, nestedNext: '15.5.27' })).toThrow('15.5.28'));
+    expect(() => inspect({ web: false, nestedNext: '15.5.27' })).toThrow('unreviewed Next.js version'));
   it('rejects a missing Next lock in API-only context', () =>
     expect(() => inspect({ web: false, noNextLock: true })).toThrow('Next.js must be locked'));
   it('rejects a downgraded Sharp lock in API-only context', () =>
@@ -176,7 +176,7 @@ describe('dependency graph guard by build context', () => {
   it('rejects a vulnerable physical Next despite a safe lock', () =>
     expect(() => inspect({ installedNext: '15.5.25' })).toThrow('installed Next.js'));
   it('rejects physical Next version drift even to another patched version', () =>
-    expect(() => inspect({ installedNext: '15.5.29' })).toThrow('Next.js install/lock drift'));
+    expect(() => inspect({ installedNext: '16.4.5' })).toThrow('unreviewed installed Next.js version'));
   it('does not swallow missing Next when the Web manifest is present', () =>
     expect(() => inspect({ missingNext: true })).toThrow('Cannot find module'));
   it('rejects physical Sharp drift', () =>
