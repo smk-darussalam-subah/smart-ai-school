@@ -1,0 +1,29 @@
+name: Exact Next.js 16 Web Image Proof
+on:
+  push:
+    branches: [evidence/next16-web-docker-20261205]
+permissions:
+  contents: read
+jobs:
+  build-image:
+    name: Full Docker Web image
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Checkout reviewed candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 'cd582194c8dc6bd76d5d911b5476cf327100ad01'
+          persist-credentials: false
+      - name: Bind exact tree
+        run: |
+          test "$(git rev-parse HEAD)" = 'cd582194c8dc6bd76d5d911b5476cf327100ad01'
+          test "$(git rev-parse HEAD^{tree})" = '4ac2c9043c2df820c69bf88d1ef26cddfa605d10'
+          printf '%s\n' 'DIIS_WEB_IMAGE_SOURCE=cd582194c8dc6bd76d5d911b5476cf327100ad01' 'DIIS_WEB_IMAGE_TREE=4ac2c9043c2df820c69bf88d1ef26cddfa605d10'
+      - name: Build deployment Dockerfile
+        run: docker build --progress=plain --build-arg API_URL=http://smk-staging-api:3001 --file apps/web/Dockerfile --tag diis-web:proof .
+      - name: Verify final image without network
+        run: |
+          test "$(docker run --rm --network none --entrypoint node diis-web:proof -p 'require("next/package.json").version')" = '16.5.0'
+          test "$(docker run --rm --network none --entrypoint id diis-web:proof -u)" = '1000'
+          docker image inspect diis-web:proof --format 'IMAGE_ID={{.Id}}'
