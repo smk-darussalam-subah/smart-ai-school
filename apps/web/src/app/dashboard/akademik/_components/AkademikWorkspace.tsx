@@ -66,6 +66,7 @@ import {
   type AssessmentTeachingAssignment,
 } from './assessment-assignment-candidates';
 import {
+  academicPeriodQuery,
   academicWorkflowPresentation,
   resolveAcademicWorkflowView,
   type AcademicWorkflowView,
@@ -94,6 +95,8 @@ interface Props {
   assessmentSessionLimit?: number;
   academicYear: string;
   semester: number;
+  capaianPeriods?: { year: string; semester: number }[];
+  capaianViewerId?: string;
   /** true bila sebagian data inti (nilai/kehadiran) gagal dimuat. */
   dataWarning?: boolean;
   scheduleAvailable?: boolean;
@@ -150,6 +153,8 @@ export default function AkademikWorkspace({
   assessmentSessionLimit,
   academicYear,
   semester,
+  capaianPeriods = [],
+  capaianViewerId,
   dataWarning,
   scheduleAvailable = true,
   canManageReportCards,
@@ -198,7 +203,8 @@ export default function AkademikWorkspace({
   const navigate = (next: Screen) => {
     setScreen(next);
     const url = new URL(window.location.href);
-    url.searchParams.delete('view');
+    if (next === 'capaian') url.searchParams.set('view', 'capaian');
+    else url.searchParams.delete('view');
     url.searchParams.delete('sessionId');
     window.history.replaceState(null, '', url.toString());
   };
@@ -491,13 +497,14 @@ export default function AkademikWorkspace({
       {/* Header + filter pill (mobile) */}
       <div className="flex items-start justify-between gap-2">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-[#0f2e25]">Akademik</h1>
+          <h1 className="text-2xl font-bold tracking-tight text-[#0f2e25]">{screen === 'capaian' ? 'Capaian & Rapor' : 'Akademik'}</h1>
           <p className="text-sm text-[#6b8079]">
-            Dashboard Guru — pembelajaran, penilaian &amp; jadwal mengajar
+            {screen === 'capaian' ? 'Tinjau nilai dan tulis umpan balik untuk mapel yang Anda ampu.' :
+              'Dashboard Guru — pembelajaran, penilaian & jadwal mengajar'}
           </p>
         </div>
         {/* Filter pill — mobile only. Desktop pakai context bar inline di bawah. */}
-        {screen !== 'sesi' && (
+        {screen !== 'sesi' && screen !== 'capaian' && (
           <button
             type="button"
             onClick={() => setFilterOpen((o) => !o)}
@@ -548,7 +555,7 @@ export default function AkademikWorkspace({
       )}
 
       {/* Mobile filter sheet — collapsible (Opsi B). Desktop bar di bawah. */}
-      {filterOpen && screen !== 'sesi' && (
+      {filterOpen && screen !== 'sesi' && screen !== 'capaian' && (
         <div className="mt-2 flex flex-col gap-2 sm:hidden">
           <span className="inline-flex items-center gap-2 rounded-xl border border-[#e6efea] bg-white px-3 py-2 text-[12.5px] font-semibold text-[#355a4e] shadow-sm">
             <Calendar className="h-[15px] w-[15px] text-emerald-600" />
@@ -591,7 +598,7 @@ export default function AkademikWorkspace({
       <div
         className={clsx(
           'mt-3 flex-wrap items-center gap-2',
-          screen === 'sesi' ? 'hidden' : 'hidden sm:flex',
+          screen === 'sesi' || screen === 'capaian' ? 'hidden' : 'hidden sm:flex',
         )}
       >
         <span className="inline-flex items-center gap-2 rounded-xl border border-[#e6efea] bg-white px-3 py-2 text-[12.5px] font-semibold text-[#355a4e] shadow-sm">
@@ -1120,15 +1127,23 @@ export default function AkademikWorkspace({
 
         {screen === 'capaian' && (
           <CapaianRapor
-            key={`${academicYear}|${semester}|${selClass}`}
-            grades={grades}
-            classId={selClass === 'all' ? undefined : selClass}
-            className={selClassName}
-            academicYear={academicYear}
-            semester={semester}
-            dataState={summaryAvailability?.grades}
+            viewerId={capaianViewerId}
+            classId={selClass}
+            subject={subject}
+            onClassChange={setSelClass}
+            onSubjectChange={setSubject}
             thresholds={summaryThresholds}
             thresholdState={summaryAvailability?.kktp}
+            periods={capaianPeriods}
+            onPeriodChange={(year, term) => {
+              const query = academicPeriodQuery(routeParams.toString(), year, term);
+              query.set('view', 'capaian');
+              setSelClass('all');
+              setSubject('all');
+              router.replace('/dashboard/akademik?' + query, { scroll: false });
+            }}
+            academicYear={academicYear}
+            semester={semester}
           />
         )}
 

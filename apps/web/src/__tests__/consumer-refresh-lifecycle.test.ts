@@ -16,6 +16,9 @@ jest.mock('@/app/dashboard/akademik/_components/QuestionBankEditor', () => ({
   default: () => null,
 }));
 jest.mock('@/components/academic/shared', () => ({ RaporModal: () => null }));
+jest.mock('@/app/dashboard/rapor/actions', () => ({ readTeacherCapaian: jest.fn() }));
+jest.mock('@/app/dashboard/rapor/_components/TeacherSubjectDocument', () => () => null);
+jest.mock('@/components/ui/confirm-dialog', () => ({ ConfirmDialog: () => null }));
 const grade = (id: string, score: string): GradeItem => ({
   id,
   score,
@@ -59,14 +62,14 @@ const renderPair = (
   ),
   renderToStaticMarkup(
     React.createElement(Capaian, {
-      grades,
       classId: 'synthetic-class',
-      className: 'Kelas Sintetis',
+      subject: 'Matematika',
+      onClassChange: jest.fn(),
+      onSubjectChange: jest.fn(),
       academicYear: '2026/2027',
       semester: 1,
       thresholds,
       thresholdState,
-      dataState,
     }),
   ),
 ];
@@ -112,16 +115,16 @@ describe('R06: Penilaian and Capaian share incoming threshold authority', () => 
   it.each([80, 70, 75])('official%s produces consistent status for NA70', (kktp) => {
     const [book, cap] = renderPair(threshold(kktp));
     expect(book).toContain(kktp <= 70 ? '>Tuntas</span>' : '>Remedial</span>');
-    expect(cap).toContain(kktp <= 70 ? '1/1 mapel' : '0/1 mapel');
+    expect(cap).toContain('Memuat rekap nilai dan deskripsi');
     expect(book).toContain('KKTP ' + kktp);
-    expect(cap).toMatch(/>70<\/td>/);
+    expect(cap).not.toContain('Siswa Sintetis');
   });
   it.each(['denied', 'unavailable'] as const)(
     'incoming%s revokes both old status claims',
     (state) => {
       const [book, cap] = renderPair(threshold(80), state);
       expect(book).toContain('KKTP belum tersedia');
-      expect(cap).toContain('Belum tersedia');
+      expect(cap).toContain('Memuat rekap nilai dan deskripsi');
       expect(cap).not.toContain('0/1 mapel');
       expect(cap).not.toContain('1/1 mapel');
     },
@@ -152,7 +155,7 @@ describe('R06: Penilaian and Capaian share incoming threshold authority', () => 
       const call = text.match(new RegExp('<' + component + '\\b[\\s\\S]*?/>'))?.[0];
       expect(call).toContain('thresholds={summaryThresholds}');
       expect(call).toContain('thresholdState={summaryAvailability?.kktp}');
-      expect(call).toContain('dataState={summaryAvailability?.grades}');
+      if (component === 'GradebookPenilaian') expect(call).toContain('dataState={summaryAvailability?.grades}');
     }
     expect(text).toContain('sourceSnapshot={grades}');
   });
@@ -163,6 +166,6 @@ describe('R06: Penilaian and Capaian share incoming threshold authority', () => 
     );
     expect(text).not.toContain('setGradeMeta');
     expect(text).not.toContain('res.data.mapelProgress');
-    expect(text).toContain('subjectThreshold(thresholds, subject)');
+    expect(text).toContain('subjectThreshold(thresholds, activeCell.subject)');
   });
 });

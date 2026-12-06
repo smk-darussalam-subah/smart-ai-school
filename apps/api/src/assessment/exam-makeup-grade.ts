@@ -13,11 +13,16 @@ const snapshotSchema = z.object({
 
 export type ExamMakeupGradeSnapshot = z.infer<typeof snapshotSchema>;
 
-export function readMakeupGradeSnapshot(json: Prisma.JsonValue): ExamMakeupGradeSnapshot {
+export function parseMakeupGradeSnapshot(json: Prisma.JsonValue): ExamMakeupGradeSnapshot | null {
   const snapshot = snapshotSchema.safeParse(json);
-  if (!snapshot.success)
+  return snapshot.success ? snapshot.data : null;
+}
+
+export function readMakeupGradeSnapshot(json: Prisma.JsonValue): ExamMakeupGradeSnapshot {
+  const snapshot = parseMakeupGradeSnapshot(json);
+  if (!snapshot)
     throw new ConflictException('Riwayat nilai susulan belum lengkap. Periksa sebelum menyimpan nilai.');
-  return snapshot.data;
+  return snapshot;
 }
 
 export function makeupFinalScore(original: number, raw: number, kktp: number): number {
