@@ -27,6 +27,9 @@ jest.mock('@/app/dashboard/akademik/_components/QuestionBankEditor', () => ({
   default: () => null,
 }));
 jest.mock('@/components/academic/shared', () => ({ RaporModal: () => null }));
+jest.mock('@/app/dashboard/rapor/actions', () => ({ readTeacherCapaian: jest.fn() }));
+jest.mock('@/app/dashboard/rapor/_components/TeacherSubjectDocument', () => () => null);
+jest.mock('@/components/ui/confirm-dialog', () => ({ ConfirmDialog: () => null }));
 
 const grade = (id: string, score: string, type: GradeItem['type'] = 'uh'): GradeItem => ({
   id,
@@ -163,22 +166,20 @@ describe('CM consumer coherence: grade aggregation and official thresholds', () 
     expect((html.match(/<b class="text-\[#0f2e25\]">Siswa Sintetis/g) ?? []).length).toBe(2);
     expect(html).not.toContain('Rata-rata 2 catatan');
   });
-  it('real Capaian preview computes70 and does not pretend thresholds are loaded in SSR', () => {
+  it('Capaian waits for the authorized rekap instead of rendering unrelated preloaded grades', () => {
     const props = {
-      grades,
       classId: 'synthetic-class',
-      className: 'Kelas Sintetis',
+      subject: 'Matematika',
+      onClassChange: jest.fn(),
+      onSubjectChange: jest.fn(),
       academicYear: '2026/2027',
       semester: 1,
-      dataState: 'ready' as const,
     };
     const html = renderToStaticMarkup(React.createElement(Capaian, props));
-    expect(html).toMatch(/>70<\/td>/);
-    expect(html).toContain('Belum tersedia');
+    expect(html).toContain('Memuat rekap nilai dan deskripsi');
+    expect(html).not.toContain('Siswa Sintetis');
     expect(
-      renderToStaticMarkup(
-        React.createElement(Capaian, { ...props, grades: [...grades].reverse() }),
-      ),
+      renderToStaticMarkup(React.createElement(Capaian, { ...props, viewerId: 'akun-sintetis' })),
     ).toBe(html);
   });
 });
@@ -263,17 +264,17 @@ describe('CM KKTP scoped read and draft validation', () => {
       expect(consumer).toBeDefined();
       expect(consumer).toContain('thresholds={summaryThresholds}');
       expect(consumer).toContain('thresholdState={summaryAvailability?.kktp}');
-      expect(consumer).toContain('dataState={summaryAvailability?.grades}');
+      if (name !== 'CapaianRapor') expect(consumer).toContain('dataState={summaryAvailability?.grades}');
       expect(consumer).toContain('academicYear={academicYear}');
       expect(consumer).toContain('semester={semester}');
     }
   });
-  it('rapor prose is ordinary inline flow, not flex fragments', () => {
+  it('Capaian uses the scoped academic preview endpoint instead of the legacy modal', () => {
     const source = readFileSync(
       path.join(__dirname, '../app/dashboard/akademik/_components/CapaianRapor.tsx'),
       'utf8',
     );
-    expect(source).not.toContain('mt-2 flex items-start gap-1.5');
-    expect(source.match(/<b>mapel yang Anda ampu<\/b>/g)).toHaveLength(2);
+    expect(source).toContain('readTeacherCapaianPreview(report.id, report.version)');
+    expect(source).not.toContain('RaporModal');
   });
 });
