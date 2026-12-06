@@ -9,6 +9,7 @@ export const ACADEMIC_WORKFLOW_VIEWS = [
   'assessment-overview',
   'learning-recap',
   'attendance-recap',
+  'capaian',
 ] as const;
 
 export type AcademicWorkflowView = (typeof ACADEMIC_WORKFLOW_VIEWS)[number];
@@ -25,6 +26,7 @@ const PERSONA_VIEWS: Record<AcademicWorkflowPersona, ReadonlySet<AcademicWorkflo
     'remedial',
     'learning-recap',
     'attendance-recap',
+    'capaian',
   ]),
   principal: new Set([
     'overview',
@@ -38,7 +40,7 @@ const PERSONA_VIEWS: Record<AcademicWorkflowPersona, ReadonlySet<AcademicWorkflo
 };
 
 export interface AcademicWorkflowPresentation {
-  teacherScreen: 'ringkasan' | 'pembelajaran' | 'penilaian' | 'sesi' | 'kehadiran';
+  teacherScreen: 'ringkasan' | 'pembelajaran' | 'penilaian' | 'sesi' | 'kehadiran' | 'capaian';
   teacherAssessmentPanel: 'nilai' | 'bank' | 'remedial' | 'sesi';
   leadershipScreen: 'beranda' | 'modul' | 'sumatif' | 'sesi' | 'kehadiran';
   studentScreen: 'beranda' | 'tugas' | 'nilai';
@@ -90,6 +92,7 @@ export function academicWorkflowPresentation(
   view: AcademicWorkflowView | null,
 ): AcademicWorkflowPresentation {
   if (!view || view === 'overview' || view === 'teaching') return DEFAULT_PRESENTATION;
+  if (view === 'capaian') return { ...DEFAULT_PRESENTATION, teacherScreen: 'capaian' };
   if (view === 'learning-recap')
     return { ...DEFAULT_PRESENTATION, teacherScreen: 'sesi', leadershipScreen: 'sesi' };
   if (view === 'attendance-recap')

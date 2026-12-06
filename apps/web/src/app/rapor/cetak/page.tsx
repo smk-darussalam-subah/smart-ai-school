@@ -7,6 +7,8 @@ import { CURRENT_CONSENT_VERSION } from '@/lib/constants';
 import { SessionRecoveryNotice } from '@/components/auth/SessionRecoveryNotice';
 import type { OfficialReportSections } from '@/app/dashboard/akademik/actions';
 import OfficialReportDocument from '@/app/dashboard/rapor/_components/OfficialReportDocument';
+import TeacherSubjectDocument from '@/app/dashboard/rapor/_components/TeacherSubjectDocument';
+import type { TeacherReportPreview } from '@/lib/teacher-capaian';
 import styles from '@/app/dashboard/rapor/_components/official-report.module.css';
 import PrintButton from './PrintButton';
 
@@ -17,6 +19,7 @@ const query = z.object({
   semester: z.enum(['1', '2']),
   version: z.string().datetime(),
 });
+const subjectQuery = query.pick({ reportId: true, version: true }).extend({ view: z.literal('mapel') });
 
 export const metadata = { title: 'Cetak Rapor', robots: { index: false, follow: false } };
 
@@ -50,7 +53,23 @@ export default async function ReportPrintPage({ searchParams }: { searchParams: 
     return <SessionRecoveryNotice message="Informasi akses sekolah belum dapat dimuat." retryHref="/dashboard/rapor" />;
   }
   if (account.data.consentVersion !== CURRENT_CONSENT_VERSION) redirect('/consent');
-  const input = query.safeParse(await searchParams);
+  const params = await searchParams;
+  if (params.view === 'mapel') {
+    const input = subjectQuery.safeParse(params);
+    const result = input.success ? await apiFetchResult<TeacherReportPreview>(
+      '/report-cards/teacher-capaian/preview', session.accessToken,
+      { reportId: input.data.reportId, version: input.data.version },
+    ) : null;
+    if (!input.success || result?.status !== 'success' || result.data.version !== input.data.version) {
+      return <main className={styles.page}><h1>Pratinjau mapel belum tersedia</h1>
+        <p>Buka kembali Capaian &amp; Rapor untuk memeriksa versi dan akses Anda.</p></main>;
+    }
+    return <main className={styles.page}>
+      <nav className={styles.toolbar} aria-label="Cetak cuplikan mapel"><a href="/dashboard/akademik">Kembali ke Akademik</a><PrintButton /></nav>
+      <TeacherSubjectDocument data={result.data} />
+    </main>;
+  }
+  const input = query.safeParse(params);
   const data = input.success ? await apiFetchResult<OfficialReportSections>(
     `/report-cards/${input.data.studentId}/official-sections`, session.accessToken,
     { year: input.data.year, semester: input.data.semester },

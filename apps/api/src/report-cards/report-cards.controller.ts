@@ -21,6 +21,13 @@ import {
   RecoverReportDto, RecoverReportSchema,
   TransitionDto, TransitionSchema, UpdateNotesDto, UpdateNotesSchema,
 } from './dto/report-card.dto';
+import { z } from 'zod';
+
+const TeacherCapaianQuery = GenerateReportsSchema.partial({ classId: true }).strict();
+const TeacherDetailQuery = GenerateReportsSchema.omit({ classId: true }).extend({
+  assignmentId: z.string().uuid(), studentId: z.string().uuid(),
+}).strict();
+const TeacherPreviewQuery = z.object({ reportId: z.string().uuid(), version: z.string().datetime() }).strict();
 
 @Controller('report-cards')
 export class ReportCardsController {
@@ -30,6 +37,33 @@ export class ReportCardsController {
   ) {}
 
   // Static routes must stay before studentId routes.
+
+  @Roles('GURU')
+  @RequirePermission('academic.grade.read')
+  @Get('teacher-capaian')
+  teacherCapaian(@Query() query: unknown, @CurrentUser() user: AuthUser) {
+    const parsed = TeacherCapaianQuery.safeParse(query);
+    if (!parsed.success) throw new BadRequestException('Periode atau rombel capaian tidak valid.');
+    return this.service.teacherCapaian(parsed.data, user);
+  }
+
+  @Roles('GURU')
+  @RequirePermission('academic.grade.read')
+  @Get('teacher-capaian/detail')
+  teacherCapaianDetail(@Query() query: unknown, @CurrentUser() user: AuthUser) {
+    const parsed = TeacherDetailQuery.safeParse(query);
+    if (!parsed.success) throw new BadRequestException('Siswa, mapel, atau periode rincian tidak valid.');
+    return this.service.teacherCapaianDetail(parsed.data, user);
+  }
+
+  @Roles('GURU')
+  @RequirePermission('report.read')
+  @Get('teacher-capaian/preview')
+  teacherCapaianPreview(@Query() query: unknown, @CurrentUser() user: AuthUser) {
+    const parsed = TeacherPreviewQuery.safeParse(query);
+    if (!parsed.success) throw new BadRequestException('Rapor atau versi pratinjau tidak valid.');
+    return this.service.teacherCapaianPreview(parsed.data.reportId, parsed.data.version, user);
+  }
 
   @Roles('SUPER_ADMIN', 'KEPALA_SEKOLAH', 'TATA_USAHA')
   @RequirePermission('report.distribute')
@@ -132,8 +166,8 @@ export class ReportCardsController {
   @Roles('GURU')
   @RequirePermission('report.read')
   @Get(':id/descriptions')
-  descriptionOptions(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser) {
-    return this.service.descriptionOptions(id, user);
+  descriptionOptions(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser, @Query('context') context?: string) {
+    return this.service.descriptionOptions(id, user, context === 'capaian');
   }
 
   @Roles('GURU')
