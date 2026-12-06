@@ -5,7 +5,7 @@ import { reportAverage } from './report-score';
 
 const number = new Intl.NumberFormat('id-ID', { maximumFractionDigits: 1 });
 const date = new Intl.DateTimeFormat('id-ID', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Asia/Jakarta' });
-function schoolLogo(value?: string | null) {
+export function schoolLogo(value?: string | null) {
   if (!value) return null;
   if (/^\/(?![\\/])[\w./%-]+$/.test(value)) return value;
   try {

@@ -497,6 +497,8 @@ export default async function AkademikPage({
     return (
       <AkademikWorkspace
         initialSessionId={initialSessionId}
+        capaianPeriods={(configuredPeriods ?? []).map(period => ({ year: period.academicYear.code, semester: period.number }))}
+        capaianViewerId={session?.keycloakId}
         allowGeneralLmsClass={roles.some((role) =>
           ['SUPER_ADMIN', 'KEPALA_SEKOLAH', 'WAKA_KURIKULUM'].includes(role),
         )}
@@ -1034,6 +1036,8 @@ export default async function AkademikPage({
     const teachingWorkspace = (
       <AkademikWorkspace
         initialSessionId={initialSessionId}
+        capaianPeriods={(configuredPeriods ?? []).map(period => ({ year: period.academicYear.code, semester: period.number }))}
+        capaianViewerId={session?.keycloakId}
         allowGeneralLmsClass={roles.some((role) =>
           ['SUPER_ADMIN', 'KEPALA_SEKOLAH', 'WAKA_KURIKULUM'].includes(role),
         )}
