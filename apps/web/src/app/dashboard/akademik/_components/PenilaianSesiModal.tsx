@@ -65,7 +65,9 @@ interface Props {
   semester: number;
   initialMode?: 'preview' | 'monitor' | 'analysis';
   initialTab?: AssessmentStudioTab;
+  inspection?: import('./TeacherFollowUpPanel').FollowUpInspection;
   onClose: () => void;
+  onGradebook?: () => void;
 }
 
 type AssessmentStudioTab = 'diag' | 'form' | 'uts' | 'uas' | 'fb';
@@ -110,11 +112,15 @@ export default function PenilaianSesiModal({
   academicYear,
   semester,
   initialMode = 'preview',
+  inspection,
+  onGradebook,
   initialTab = 'diag',
   onClose,
 }: Props) {
   const returnFocus = useDialogReturnFocus();
   const [mode, setMode] = useState<'preview' | 'monitor' | 'analysis'>(initialMode);
+  const [showSession, setShowSession] = useState(false);
+  const responseFocus = showSession ? null : inspection?.responseId ?? null;
   const [tab, setTab] = useState<AssessmentStudioTab>(initialTab);
   const [workingSessionId, setWorkingSessionId] = useState<string | null>(
     session?.assessmentSessionId ?? null,
@@ -238,9 +244,9 @@ export default function PenilaianSesiModal({
   const pendingEssayCorrections = useMemo(
     () =>
       ((gradingResults ?? resultsData)?.essayCorrections ?? []).filter(
-        (item) => item.status === 'manual_pending',
+        (item) => item.status === 'manual_pending' && (!responseFocus || item.responseId === responseFocus),
       ),
-    [gradingResults, resultsData],
+    [gradingResults, resultsData, responseFocus],
   );
   const essayQuestions = useMemo(() => {
     const byId = new Map<
@@ -327,7 +333,7 @@ export default function PenilaianSesiModal({
         }
         setResultsData(res.data);
         if (openGrading) {
-          if (res.data.essayCorrections.some((item) => item.status === 'manual_pending')) {
+          if (res.data.essayCorrections.some((item) => item.status === 'manual_pending' && (!responseFocus || item.responseId === responseFocus))) {
             setGradingResults(res.data);
           } else {
             toast.info('Tidak ada jawaban esai yang perlu dikoreksi.');
@@ -902,6 +908,12 @@ export default function PenilaianSesiModal({
           </div>
         )}
 
+        {inspection && !showSession && <section aria-label="Peserta yang ditinjau" className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--staff-inset)] p-3 text-sm">
+          <div><strong>{inspection.name}</strong><p className="text-[var(--staff-muted)]">{inspection.kind === 'changed'
+            ? 'Bukti berubah. Cocokkan hasil pengerjaan dengan nilai resmi di Gradebook sebelum mengajukan kembali.'
+            : responseFocus ? 'Tinjau data peserta ini.' : 'Pengerjaan siswa belum tercatat. Rincian tersedia pada tingkat sesi.'}</p></div>
+          {responseFocus && <button type="button" className="min-h-11 rounded-lg border border-[var(--staff-line)] px-3 font-semibold" onClick={() => setShowSession(true)}>Lihat seluruh sesi</button>}
+        </section>}
         {mode === 'monitor' && (
           <div className="mt-4 space-y-3">
             {!workingSessionId ? (
@@ -981,7 +993,7 @@ export default function PenilaianSesiModal({
                       type="button"
                       onClick={() => loadResults(true)}
                       disabled={loading}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-amber-600"
+                      className="inline-flex min-h-11 items-center gap-2 rounded-lg bg-amber-800 px-3 text-sm font-semibold text-white hover:bg-amber-900"
                     >
                       <ClipboardPenLine className="h-3.5 w-3.5" />
                       Koreksi esai
@@ -1002,8 +1014,10 @@ export default function PenilaianSesiModal({
                       </tr>
                     </thead>
                     <tbody>
-                      {(liveData?.roster ?? []).map((row, index) => (
-                        <tr key={index} className="border-t border-[#eef4f1]">
+                      {responseFocus && !liveData.roster.some(row => row.responseId === responseFocus) &&
+                        <tr><td colSpan={7} className="p-3 text-sm">Pengerjaan peserta tidak tersedia di monitor sesi ini.</td></tr>}
+                      {(liveData?.roster ?? []).filter(row => !responseFocus || row.responseId === responseFocus).map((row) => (
+                        <tr key={row.responseId} className="border-t border-[#eef4f1]">
                           <td className="px-3 py-2 font-semibold text-[#0f2e25]">{row.name}</td>
                           <td className="px-3 py-2">{row.status}</td>
                           <td className="px-3 py-2">
@@ -1054,7 +1068,7 @@ export default function PenilaianSesiModal({
                                     });
                                     setLateReviewNote('');
                                   }}
-                                  className="rounded-md bg-emerald-600 px-2 py-1 text-[10px] font-bold text-white hover:bg-emerald-700"
+                                  className="min-h-11 rounded-md bg-emerald-700 px-3 text-sm font-semibold text-white hover:bg-emerald-800"
                                 >
                                   Terima
                                 </button>
@@ -1069,7 +1083,7 @@ export default function PenilaianSesiModal({
                                     });
                                     setLateReviewNote('');
                                   }}
-                                  className="rounded-md border border-rose-300 px-2 py-1 text-[10px] font-bold text-rose-700 hover:bg-rose-50"
+                                  className="min-h-11 rounded-md border border-rose-300 px-3 text-sm font-semibold text-rose-700 hover:bg-rose-50 dark:text-rose-200 dark:hover:bg-rose-950"
                                 >
                                   Tolak
                                 </button>
@@ -1139,20 +1153,31 @@ export default function PenilaianSesiModal({
                   type="button"
                   onClick={() => loadResults(true)}
                   disabled={loading}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-amber-600"
+                  className="inline-flex min-h-11 items-center gap-2 rounded-lg bg-amber-800 px-3 text-sm font-semibold text-white hover:bg-amber-900"
                 >
                   <ClipboardPenLine className="h-3.5 w-3.5" />
                   Buka Koreksi Esai
                 </button>
               </div>
             )}
-            {workingSessionId ? (
+            {workingSessionId && sessionData?.examSchedule?.makeupOfSessionId && sessionData.gradeTarget && !responseFocus &&
+              (sessionData.status === 'active' || (sessionData.status === 'completed' && onGradebook)) &&
+              <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--staff-line)] p-3 text-sm" aria-label="Hasil resmi tindak lanjut">
+                <p className="max-w-lg">{sessionData.status === 'active' ? 'Periksa kiriman dan hasil koreksi sebelum menetapkan nilai resmi.' : 'Baca nilai resmi dan riwayat hasil pada Gradebook.'}</p>
+                <button type="button" disabled={saving || loading} className="min-h-11 rounded-lg bg-emerald-700 px-4 font-semibold text-white disabled:opacity-60"
+                  onClick={sessionData.status === 'active' ? activateOrComplete : onGradebook}>
+                  {sessionData.status === 'active' ? 'Tinjau finalisasi' : 'Lihat di Gradebook'}
+                </button>
+              </section>}
+            {responseFocus && resultsData ? (() => {
+              const person = resultsData.responses.find(row => row.id === responseFocus);
+              return <section className="rounded-lg border border-[var(--staff-line)] p-3 text-sm" aria-label="Hasil peserta terpilih">
+                {person ? <p>Nilai {person.score ?? 'belum tersedia'} · {person.submittedAt ? 'Jawaban terkirim' : 'Belum terkirim'}</p>
+                  : <p>Hasil peserta belum tersedia untuk sesi ini.</p>}
+              </section>;
+            })() : !responseFocus && workingSessionId ? (
               <SessionAnalysisPanel sessionId={workingSessionId} refreshVersion={analysisVersion} />
-            ) : (
-              <div className="rounded-lg border border-[#dfe9e4] p-6 text-center text-[12px] font-semibold text-[#6b8079]">
-                Analisis tersedia setelah ada sesi.
-              </div>
-            )}
+            ) : <p role="status" className="text-sm">{workingSessionId ? resultsError ? '' : 'Memuat hasil peserta…' : 'Analisis tersedia setelah ada sesi.'}</p>}
           </div>
         )}
       </DialogContent>

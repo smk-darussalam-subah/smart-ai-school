@@ -12,8 +12,16 @@ export function readScheduledExamStatus(data: unknown) {
   if (deadlineAt !== null && (typeof deadlineAt !== 'string' || !Number.isFinite(Date.parse(deadlineAt)))) return null;
   const score = 'score' in data && typeof data.score === 'number' ? data.score : null;
   const late = 'lateSubmissionStatus' in data ? data.lateSubmissionStatus : null;
+  const continuation = 'continuation' in data ? data.continuation : undefined;
+  const progress = continuation && typeof continuation === 'object' &&
+    'savedCount' in continuation && typeof continuation.savedCount === 'number' &&
+    Number.isInteger(continuation.savedCount) && continuation.savedCount > 0 &&
+    'remainingCount' in continuation && typeof continuation.remainingCount === 'number' &&
+    Number.isInteger(continuation.remainingCount) && continuation.remainingCount > 0 &&
+    'room' in continuation && typeof continuation.room === 'string'
+    ? { savedCount: continuation.savedCount, remainingCount: continuation.remainingCount, room: continuation.room } : null;
   return { state, serverTime: Date.parse(serverNow), deadline: deadlineAt === null ? null : Date.parse(deadlineAt),
-    score, lateSubmissionStatus: late === 'pending' || late === 'rejected' ? late : null };
+    score, lateSubmissionStatus: late === 'pending' || late === 'rejected' ? late : null, ...(progress ? { continuation: progress } : {}) };
 }
 
 type ScheduledExamStatus = NonNullable<ReturnType<typeof readScheduledExamStatus>>;

@@ -2454,6 +2454,7 @@ model ExamPackage {
   weightConfig Json? @map("weight_config") @db.JsonB
   createdAt   DateTime @default(now()) @map("created_at")
   teacher     Teacher @relation(fields: [teacherId], references: [id], onDelete: Restrict)
+  followUps   ExamFollowUp[]
   schedules   ExamSchedule[]
   programs    AssessmentProgram[]
   scheduleRequests ExamScheduleRequest[]
@@ -2718,6 +2719,8 @@ model ExamParticipant {
   followUp ExamFollowUp?
   makeupSourceGradeId String? @map("makeup_source_grade_id") @db.Uuid
   makeupGradeSnapshot Json? @map("makeup_grade_snapshot")
+  sourceEvidenceVersion String? @map("source_evidence_version") @db.Char(64)
+  continuationSnapshot Json? @map("continuation_snapshot") @db.JsonB
   schedule      ExamSchedule @relation(fields: [sessionId], references: [sessionId], onDelete: Restrict)
   student       Student @relation(fields: [studentId], references: [id], onDelete: Restrict)
   printIdentity ExamParticipantPrintIdentity?
@@ -2739,6 +2742,8 @@ model ExamFollowUp {
   note String? @db.VarChar(500)
   teacherUserId String @map("teacher_user_id") @db.Uuid
   evidenceVersion String @map("evidence_version") @db.Char(64)
+  packageId String? @map("package_id") @db.Uuid
+  package ExamPackage? @relation(fields: [packageId], references: [id], onDelete: Restrict)
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   participant ExamParticipant @relation(fields: [sessionId, studentId], references: [sessionId, studentId], onDelete: Restrict, map: "exam_follow_ups_participant_fkey")
 
@@ -2752,6 +2757,7 @@ enum ExamFollowUpChoice {
   absence
   remedial
   improvement
+  continuation
 
   @@schema("academic")
 }

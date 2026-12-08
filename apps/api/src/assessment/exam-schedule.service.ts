@@ -1,5 +1,8 @@
-import { assertNoLearningRemedialForMakeup, decisionSelect, followUpSource, makeupFollowUpWhere, plannerFollowUps, teacherFollowUps, type ReviewExamFollowUp, type SaveExamFollowUp } from './exam-follow-up';
+import { assertNoLearningRemedialForMakeup, decisionSelect, followUpSource, makeupFollowUpWhere, plannerFollowUps, teacherFollowUps, type ApproveFollowUps, type FollowUpCursor, type FollowUpQueueGroup, type ReviewExamFollowUp, type SaveExamFollowUp } from './exam-follow-up';
 import { createHash } from 'node:crypto';
+import { continuationRead, continuationSnapshot } from './exam-continuation';
+import { followUpPlanVersion, followUpWindowConflict, reservedFollowUpWindows,
+  type DirectFollowUp, type MixedFollowUp, type PublishDirectFollowUp, type SaveMixedFollowUp } from './exam-follow-up-planning';
 import { examListPlan } from './exam-list-query';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -10,7 +13,8 @@ import { acquireIdentityMutationLock, assertFreshMutationAuthority } from '../co
 import { OPERATIONAL_TEACHER_WHERE } from '../common/helpers/operational-teacher';
 import { PermissionsService } from '../permissions/permissions.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { parseSnapshotQuestions, secureMatchingSnapshot } from './assessment-runtime';
+import { AnswerMapSchema, ItemScoresSchema } from './assessment-contract';
+import { countSavedAnswers, parseSnapshotQuestions, secureMatchingSnapshot } from './assessment-runtime';
 import { ExamDecision, ExamIncidentInput, ExamList, ExamPlan, ExamPlanSchema, TransferDeviceInput, RescheduleExam,
   type ExamPlanningDrafts, type ExamPlanningPackages } from './exam-contract';
 import { requireProgramStaff, programAuthority } from './assessment-program-authority';
@@ -23,6 +27,8 @@ import {
 
 const managerRoles = ['SUPER_ADMIN', 'WAKA_KURIKULUM'];
 type MakeupCandidate = { fullName: string; gradeId?: string; snapshot?: ExamMakeupGradeSnapshot };
+type FollowUpSource = Awaited<ReturnType<typeof followUpSource>>;
+type DirectFollowUpOrigin = { sessionId: string; source: FollowUpSource; choice: DirectFollowUp['choice']; packageId: string };
 const programSelect = {
   ownerId: true, packageId: true, kind: { select: { category: true, allowsGrade: true } },
   classes: { select: { classId: true, assignmentId: true,
@@ -194,14 +200,17 @@ export class ExamScheduleService {
       const [row] = await teacherFollowUps(tx, sessionId, await followUpSource(tx, sessionId, user.keycloakId), studentId);
       if (!row) throw new ConflictException('Kondisi siswa sudah berubah. Muat ulang daftar.');
       const note = input.note || null;
-      if (row.decision) {
-        if (row.decision.choice === input.choice && row.decision.note === note && row.decision.evidenceVersion === input.version)
-          return row;
-        throw new ConflictException('Siswa ini sudah memiliki tindak lanjut. Periksa keputusan yang tersimpan.');
+      if (this.followUpAlreadySaved(row, input)) return row;
+      let packageId = input.packageId;
+      if (packageId && input.choice === 'remedial') throw new BadRequestException('Pilih soal latihan melalui editor remedial.');
+      if (input.choice === 'continuation') {
+        if (packageId) throw new BadRequestException('Lanjutan memakai soal dan bobot sesi asal.');
+        packageId = source.examSchedule?.packageId;
+        if (!packageId) throw new ConflictException('Paket dari ujian asal tidak tersedia.');
+      } else if (packageId) {
+        await this.assertFollowUpPackage(tx, source, packageId);
       }
-      if (row.version !== input.version || !row.choices.includes(input.choice))
-        throw new ConflictException('Kondisi siswa sudah berubah. Muat ulang sebelum menyimpan.');
-      const decision = await tx.examFollowUp.create({ data: { sessionId, studentId, choice: input.choice, note,
+      const decision = await tx.examFollowUp.create({ data: { sessionId, studentId, choice: input.choice, note, packageId,
         teacherUserId: source.teacher.userId, evidenceVersion: input.version }, select: decisionSelect });
       await this.audit(tx, user, sessionId, 'exam.follow_up.saved', {
         studentId, choice: decision.choice, attendance: row.attendance,
@@ -209,6 +218,59 @@ export class ExamScheduleService {
       });
       return { ...row, decision };
     });
+  }
+
+  private followUpAlreadySaved(row: Awaited<ReturnType<typeof teacherFollowUps>>[number], input: SaveExamFollowUp) {
+    if (row.decision) {
+      if (row.decision.choice === input.choice && row.decision.note === (input.note || null) &&
+          row.decision.evidenceVersion === input.version &&
+          (input.choice === 'continuation' || row.decision.packageId === (input.packageId ?? null))) return true;
+      throw new ConflictException('Siswa ini sudah memiliki tindak lanjut. Periksa keputusan yang tersimpan.');
+    }
+    if (row.version !== input.version || !row.choices.includes(input.choice))
+      throw new ConflictException('Kondisi siswa sudah berubah. Muat ulang sebelum menyimpan.');
+    return false;
+  }
+
+  private async assertFollowUpPackage(tx: Prisma.TransactionClient, source: Awaited<ReturnType<typeof followUpSource>>, packageId: string) {
+    if (packageId === source.examSchedule?.packageId && process.env.EXAM_FOLLOW_UP_REUSE_SOURCE_PACKAGE !== 'true')
+      throw new ConflictException('Pilih paket setara. Sekolah belum mengaktifkan pemakaian ulang paket asal.');
+    if (!await tx.examPackage.findFirst({ where: {
+      id: packageId, teacherId: source.teacherId, subject: source.subject,
+    }, select: { id: true } })) throw new BadRequestException('Pilih paket untuk mata pelajaran dan penugasan ini.');
+  }
+
+  /** Satu pemeriksaan bukti dan paket untuk seluruh persetujuan kelompok. */
+  approveFollowUps(sessionId: string, input: ApproveFollowUps, user: AuthUser) {
+    return this.db.$transaction(async tx => {
+      await this.lock(tx, sessionId);
+      const initialSource = await followUpSource(tx, sessionId, user.keycloakId);
+      await this.periods.assertWritablePeriodWithCutoverLock(tx, initialSource);
+      await assertFreshMutationAuthority(tx, this.permissions, user.keycloakId, 'lms.own.manage', ['GURU']);
+      const source = await followUpSource(tx, sessionId, user.keycloakId);
+      const rows = await teacherFollowUps(tx, sessionId, source);
+      const byStudent = new Map(rows.map(row => [row.studentId, row]));
+      const decisions = input.participants.flatMap(({ studentId, version }) => {
+        const row = byStudent.get(studentId);
+        if (!row) throw new ConflictException('Kondisi siswa sudah berubah. Muat ulang daftar.');
+        return this.followUpAlreadySaved(row, { choice: input.choice, packageId: input.packageId, version })
+          ? [] : [{ row, version }];
+      });
+      if (decisions.length) {
+        await this.assertFollowUpPackage(tx, source, input.packageId);
+        await tx.examFollowUp.createMany({ data: decisions.map(({ row, version }) => ({
+          sessionId, studentId: row.studentId, choice: input.choice, packageId: input.packageId,
+          teacherUserId: source.teacher.userId, evidenceVersion: version,
+        })) });
+        for (const { row } of decisions) {
+          await this.audit(tx, user, sessionId, 'exam.follow_up.saved', {
+            studentId: row.studentId, choice: input.choice, attendance: row.attendance,
+            hasSubmission: row.submitted, score: row.score, threshold: row.threshold,
+          });
+        }
+      }
+      return { approved: input.participants.length };
+    }, { timeout: 20_000 });
   }
 
   reviewFollowUp(sessionId: string, studentId: string, input: ReviewExamFollowUp,
@@ -248,11 +310,412 @@ export class ExamScheduleService {
     });
   }
 
-  plannerFollowUps(user: AuthUser, cursor?: { sessionId: string; studentId: string; createdAt: Date }) {
+  plannerFollowUps(user: AuthUser, cursor?: FollowUpCursor, group?: FollowUpQueueGroup) {
     return this.db.$transaction(async tx => {
       await this.assertManager(tx, user);
-      return plannerFollowUps(tx, cursor);
+      return plannerFollowUps(tx, cursor, group);
     });
+  }
+
+  teacherFollowUpGroups(user: AuthUser, cursor?: FollowUpCursor, filter?: import('./exam-follow-up').TeacherFollowUpGroupFilter) {
+    return this.db.$transaction(async tx => {
+      if (!await this.permissions.hasFreshPermission(user.keycloakId, 'lms.own.manage', tx))
+        throw new ForbiddenException('Izin mengelola asesmen sudah tidak berlaku.');
+      return plannerFollowUps(tx, cursor, undefined, user.keycloakId, filter);
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+  }
+
+
+
+  /** Saran latihan dari soal salah atau bernilai sebagian yang sudah dikoreksi. */
+  async remedialSuggestions(sessionId: string, studentId: string, user: AuthUser) {
+    return this.db.$transaction(async tx => {
+      if (!await this.permissions.hasFreshPermission(user.keycloakId, 'lms.own.manage', tx))
+        throw new ForbiddenException('Izin mengelola asesmen sudah tidak berlaku.');
+      const source = await followUpSource(tx, sessionId, user.keycloakId);
+      const [row] = await teacherFollowUps(tx, sessionId, source, studentId);
+      if (!row || (row.decision?.choice !== 'remedial' && !row.choices.includes('remedial')))
+        throw new ConflictException('Siswa belum memenuhi syarat remedial pembelajaran.');
+      const response = await tx.assessmentResponse.findUnique({
+        where: { sessionId_studentId: { sessionId, studentId } }, select: { answers: true, itemScores: true },
+      });
+      const gradeItems = ItemScoresSchema.safeParse(response?.itemScores);
+      const answers = AnswerMapSchema.safeParse(response?.answers);
+      if (!gradeItems.success || !answers.success) return { rows: [], correct: null, wrong: 0, partial: 0, blank: null };
+      const assessed = gradeItems.data.filter(item => {
+        const answer = answers.data[item.questionId];
+        return item.status !== 'manual_pending' && answer && countSavedAnswers({ [item.questionId]: answer }) > 0;
+      });
+      const weakItems = assessed.filter(item => item.points < item.maxPoints);
+      const weak = weakItems.slice(0, 100);
+      const sourceSelect = { sourceType: true, sourceId: true } satisfies Prisma.AiGenerationSelect;
+      const fromBank = await tx.question.findMany({ where: {
+        id: { in: weak.map(item => item.questionId) }, teacherId: source.teacherId, subject: source.subject,
+      }, select: { id: true, tpRefs: true, type: true, body: true, difficulty: true,
+        aiGeneration: { select: { ...sourceSelect, contextSnapshot: true } } } });
+      const byId = new Map(fromBank.map(question => [question.id, question]));
+      const refs = [...new Set(fromBank.flatMap(question => question.tpRefs))];
+      const alternatives = refs.length ? await tx.question.findMany({
+        where: { teacherId: source.teacherId, subject: source.subject, tpRefs: { hasSome: refs },
+          id: { notIn: parseSnapshotQuestions(source.questions).map(question => question.id) } },
+        select: { id: true, tpRefs: true, type: true, body: true, difficulty: true,
+          aiGeneration: { select: sourceSelect } },
+        orderBy: [{ updatedAt: 'desc' }, { id: 'asc' }], take: 120,
+      }) : [];
+      const selected = new Set<string>();
+      const rows = weak.flatMap(item => {
+        if (selected.size >= 12) return [];
+        const original = byId.get(item.questionId);
+        if (!original) return [];
+        const provenance = original.aiGeneration;
+        const equivalent = alternatives.find(question => !selected.has(question.id) && question.type === original.type &&
+          question.difficulty === original.difficulty && original.tpRefs.some(ref =>
+            question.tpRefs.includes(ref) && (provenance?.sourceId
+              ? question.aiGeneration?.sourceId === provenance.sourceId && question.aiGeneration.sourceType === provenance.sourceType
+              : !question.aiGeneration?.sourceId && !/^TP\s*\d/i.test(ref))));
+        const question = equivalent ?? original;
+        if (selected.has(question.id)) return [];
+        selected.add(question.id);
+        const ref = original.tpRefs.find(value => question.tpRefs.includes(value));
+        const context = provenance?.contextSnapshot;
+        const options = context && typeof context === 'object' && !Array.isArray(context) ? context.tpOptions : undefined;
+        const objective = Array.isArray(options) ? options.find(option =>
+          option && typeof option === 'object' && !Array.isArray(option) && option.ref === ref) : undefined;
+        const label = objective && typeof objective === 'object' && !Array.isArray(objective) && typeof objective.text === 'string'
+          ? objective.text : ref ?? 'Tujuan pembelajaran belum ditautkan';
+        return [{ id: question.id, type: question.type, body: question.body, difficulty: question.difficulty,
+          competencyKey: (provenance?.sourceId ?? '') + ':' + (ref ?? ''), competency: label,
+          source: original.body, outcome: item.points === 0 ? 'salah' : 'sebagian', equivalent: Boolean(equivalent) }];
+      });
+      const questions = parseSnapshotQuestions(source.questions);
+      return { rows, correct: assessed.length - weakItems.length,
+        wrong: weakItems.filter(item => item.points === 0).length,
+        partial: weakItems.filter(item => item.points > 0).length,
+        blank: questions.filter(({id}) => !answers.data[id] || !countSavedAnswers({ [id]: answers.data[id]! })).length };
+    });
+  }
+
+  /** Paket privat milik Guru untuk ujian asal yang masih dalam penugasannya. */
+  async teacherFollowUpPackages(sessionId: string, user: AuthUser, after?: string) {
+    return this.db.$transaction(async tx => {
+      if (!await this.permissions.hasFreshPermission(user.keycloakId, 'lms.own.manage', tx))
+        throw new ForbiddenException('Izin mengelola asesmen sudah tidak berlaku.');
+      const source = await followUpSource(tx, sessionId, user.keycloakId);
+      const sourcePackageId = source.examSchedule?.packageId ?? null;
+      const allowSource = process.env.EXAM_FOLLOW_UP_REUSE_SOURCE_PACKAGE === 'true';
+      const rows = await tx.examPackage.findMany({
+        where: { teacherId: source.teacherId, subject: source.subject, id: { gt: after, ...(!allowSource && sourcePackageId
+          ? { not: sourcePackageId } : {}) } },
+        orderBy: { id: 'asc' }, take: 41, select: requestPackageSelect,
+      });
+      return { sourcePackageId: allowSource ? sourcePackageId : null,
+        sourcePackage: allowSource && sourcePackageId ? source.examSchedule?.package ?? null : null, rows: rows.slice(0, 40),
+        next: rows.length === 41 ? rows[39]?.id : null };
+    });
+  }
+
+  /** Menyusun rencana dari bukti ujian dan slot yang sudah ada. */
+  private async inspectMixedFollowUps(tx: Prisma.TransactionClient, input: MixedFollowUp, direct?: DirectFollowUpOrigin) {
+    const ids = [...new Set(input.placements.map(row => row.sessionId))].sort();
+    const slotIds = [...new Set(input.placements.map(row => row.slotId))].sort();
+    const [origins, slots] = await Promise.all([
+      tx.assessmentSession.findMany({
+        where: { id: { in: ids }, status: 'completed' },
+        select: { id: true, title: true, classId: true, teachingAssignmentId: true, moduleId: true, teacherId: true,
+          academicYear: true, semester: true, durationMinutes: true, randomizeOrder: true, gradeTarget: true,
+          questions: true, weightConfig: true,
+          class: { select: { name: true, grade: true } }, teacher: { select: { user: { select: { keycloakId: true } } } } },
+      }),
+      tx.examRoomSlot.findMany({ where: { id: { in: slotIds }, supervisor: examStaffWhere },
+        select: { id: true, agendaId: true, room: true, opensAt: true, closesAt: true, capacity: true,
+          supervisorId: true, supervisor: { select: { fullName: true } },
+          agenda: { select: { academicYear: true, semester: true,
+            proctors: { where: { user: examStaffWhere }, select: { grade: true, userId: true } } } } } }),
+    ]);
+    if (origins.length !== ids.length || slots.length !== slotIds.length)
+      throw new ConflictException('Ujian asal atau slot ruang berubah. Muat ulang pilihan.');
+    const sourceById = new Map(origins.map(row => [row.id, row]));
+    const slotById = new Map(slots.map(row => [row.id, row]));
+    const entryLimit = input.entryLimit && new Date(input.entryLimit.latestEntryAt);
+    if (input.entryLimit && entryLimit) {
+      const slot = slotById.get(input.entryLimit.slotId);
+      if (!slot || entryLimit < slot.opensAt || entryLimit > slot.closesAt)
+        throw new BadRequestException('Batas masuk harus berada di antara jam buka dan tutup slot.');
+    }
+    const evidence = new Map<string, Awaited<ReturnType<typeof teacherFollowUps>>[number]>();
+    const sources = new Map<string, Awaited<ReturnType<typeof followUpSource>>>();
+    for (const origin of origins) {
+      const source = direct?.source ?? await followUpSource(tx, origin.id, origin.teacher.user.keycloakId);
+      sources.set(origin.id, source);
+      for (const row of await teacherFollowUps(tx, origin.id, source)) evidence.set(origin.id + '/' + row.studentId, row);
+    }
+    const targets = input.placements.map(selection => {
+      const origin = sourceById.get(selection.sessionId)!;
+      const source = sources.get(selection.sessionId)!;
+      const slot = slotById.get(selection.slotId)!;
+      const row = evidence.get(selection.sessionId + '/' + selection.studentId);
+      const decision = row?.decision;
+      const choice = direct?.choice ?? decision?.choice;
+      const packageId = direct?.packageId ?? decision?.packageId;
+      if (!row || !packageId || !choice || choice === 'remedial' ||
+        row.version !== selection.version || !row.choices.includes(choice) ||
+        (!direct && !decision) || (decision && (decision.choice !== choice || decision.evidenceVersion !== selection.version ||
+          (decision.packageId && decision.packageId !== packageId))) ||
+        (direct && (row.schedule || row.score !== null))) {
+        throw new ConflictException('Peserta, bukti, atau paket berubah. Periksa kembali tindak lanjut.');
+      }
+      if (!origin.classId || !origin.teachingAssignmentId || !origin.class || !origin.durationMinutes ||
+        origin.academicYear !== slot.agenda.academicYear || origin.semester !== slot.agenda.semester ||
+        !slot.agenda.proctors.some(({ grade }) => grade === origin.class!.grade) ||
+        +slot.opensAt <= Date.now() || +slot.closesAt - +slot.opensAt < origin.durationMinutes * 60_000)
+        throw new ConflictException('Slot harus memiliki durasi, periode, dan proktor angkatan yang sesuai.');
+      return { ...selection, origin, slot, name: row.name, subject: source.subject, choice, packageId, evidence: row,
+        opensAt: slot.opensAt, closesAt: slot.closesAt,
+        progress: choice === 'continuation' && row.savedCount && row.remainingCount
+          ? { savedCount: row.savedCount, remainingCount: row.remainingCount } : null,
+        latestEntryAt: entryLimit && input.entryLimit?.slotId === slot.id ? entryLimit : slot.closesAt };
+    });
+    const [reservations, occupants] = await Promise.all([
+      reservedFollowUpWindows(tx, targets),
+      tx.examParticipant.findMany({ where: { roomSlotId: { in: slotIds },
+        schedule: { cancelledAt: null, session: { status: { in: ['draft', 'active'] } } } },
+        select: { roomSlotId: true, studentId: true, schedule: { select: { cohortGrade: true } } }, take: 15_001 }),
+    ]);
+    if (occupants.length > 15_000) throw new ConflictException('Periksa lebih sedikit slot dalam satu rencana.');
+    const occupied = new Map(slotIds.map(id=>[id,new Set<string>()]));
+    const cohorts = new Map(slotIds.map(id => [id, new Set<number>()]));
+    for (const row of occupants) {
+      if (!row.roomSlotId) continue;
+      occupied.get(row.roomSlotId)?.add(row.studentId);
+      if (row.schedule.cohortGrade !== null) cohorts.get(row.roomSlotId)?.add(row.schedule.cohortGrade);
+    }
+    for (const row of targets) {
+      occupied.get(row.slotId)?.add(row.studentId);
+      if (row.origin.class) cohorts.get(row.slotId)?.add(row.origin.class.grade);
+    }
+    const conflicts = targets.flatMap((target, index) => {
+      const others = targets.filter((other, otherIndex) => index !== otherIndex && followUpWindowConflict(target, other));
+      const existing = reservations.filter(other => followUpWindowConflict(target, other));
+      return others.length || existing.length ? [{ sessionId: target.sessionId, studentId: target.studentId, name: target.name,
+        slotId: target.slotId, against: [...others.map(({ origin, slot }) => ({ title: origin.title, room: slot.room,
+          opensAt: slot.opensAt, closesAt: slot.closesAt })), ...existing.map(({ title, room, opensAt, closesAt }) =>
+          ({ title, room, opensAt, closesAt }))] }] : [];
+    });
+    const roomSummary = slots.map(slot => ({ id: slot.id, room: slot.room, opensAt: slot.opensAt, closesAt: slot.closesAt,
+      latestEntryAt: entryLimit && input.entryLimit?.slotId === slot.id ? entryLimit : slot.closesAt,
+      capacity: slot.capacity, distributed: occupied.get(slot.id)?.size ?? 0, supervisor: slot.supervisor.fullName,
+      proctorGrades: slot.agenda.proctors.flatMap(({ grade }) => cohorts.get(slot.id)?.has(grade) ? [grade] : []).sort() }))
+      .sort((a,b)=>+a.opensAt - +b.opensAt || a.room.localeCompare(b.room));
+    const version = followUpPlanVersion([
+      input.placements.slice().sort((a, b) => (a.sessionId + a.studentId).localeCompare(b.sessionId + b.studentId)),
+      targets.map(row => [row.sessionId, row.studentId, row.packageId, row.choice, row.origin.durationMinutes]).sort(),
+      roomSummary.slice().sort((a, b) => a.id.localeCompare(b.id)),
+      slots.map(slot => [slot.id, slot.supervisorId, slot.agenda.proctors.map(p => [p.grade, p.userId]).sort()]).sort(),
+    ]);
+    const continuation = targets.flatMap(({ sessionId, studentId, progress }) => progress ? [{ sessionId, studentId, ...progress }] : []);
+    return { targets, version, conflicts, rooms: roomSummary, continuation,
+      overCapacity: roomSummary.some(room => room.distributed > room.capacity) };
+  }
+
+  mixedFollowUpSlots(day: string, user: AuthUser, page?: string, minimumMinutes?: number) {
+    return this.db.$transaction(async tx => {
+      await this.assertManager(tx, user);
+      return this.followUpSlots(tx, day, page, minimumMinutes);
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+  }
+
+  private async followUpSlots(tx: Prisma.TransactionClient, day: string, page?: string, minimumMinutes?: number,
+    source?: FollowUpSource) {
+    const start = new Date(day + 'T00:00:00+07:00');
+    const end = new Date(+start + 86_400_000);
+    const grade = source?.class?.grade;
+    const limit = 150;
+    const where: Prisma.ExamRoomSlotWhereInput = {
+      opensAt: { gt: new Date(Math.max(+start - 1, Date.now())), lt: end }, supervisor: examStaffWhere,
+      ...(source && { agenda: { academicYear: source.academicYear, semester: source.semester,
+        proctors: { some: { grade, user: examStaffWhere } } } }),
+    };
+    const select = {
+      id: true, room: true, opensAt: true, closesAt: true, capacity: true,
+      supervisor: { select: { fullName: true } },
+      agenda: { select: { title: true,
+        proctors: { where: { user: examStaffWhere, grade }, orderBy: { grade: 'asc' }, select: { grade: true } } } },
+    } as const satisfies Prisma.ExamRoomSlotSelect;
+    const durationMs = (source?.durationMinutes ?? minimumMinutes ?? 0) * 60_000;
+    const eligible: Prisma.ExamRoomSlotGetPayload<{ select: typeof select }>[] = [];
+    let after = page === 'first' ? undefined : page;
+    if (after) {
+      const anchor = await tx.examRoomSlot.findFirst({
+        where: { ...where, id: after }, select: { opensAt: true, closesAt: true },
+      });
+      if (!anchor || +anchor.closesAt - +anchor.opensAt < durationMs) {
+        throw new ConflictException({
+          code: 'EXAM_SLOT_PAGE_CHANGED',
+          message: 'Daftar slot berubah. Muat ulang slot untuk tanggal ini.',
+        });
+      }
+    }
+    // Batas baca per batch tidak boleh menjadi batas hasil sebelum kelayakan durasi diperiksa.
+    while (eligible.length <= limit) {
+      const slots = await tx.examRoomSlot.findMany({
+        where, select, orderBy: [{ opensAt: 'asc' }, { room: 'asc' }, { id: 'asc' }], take: limit + 1,
+        ...(after && { cursor: { id: after }, skip: 1 }),
+      });
+      eligible.push(...slots.filter(slot => +slot.closesAt - +slot.opensAt >= durationMs));
+      if (slots.length <= limit) break;
+      after = slots[limit]!.id;
+    }
+    const rows = eligible.slice(0, limit).map(({ agenda, supervisor, ...slot }) => ({
+      ...slot, agenda: { title: agenda.title }, supervisor: supervisor.fullName,
+      proctorGrades: agenda.proctors.map(({ grade }) => grade),
+    }));
+    return page ? { rows, next: eligible.length > limit ? rows[limit - 1]!.id : null } : rows;
+  }
+
+  private async directFollowUpSource(tx: Prisma.TransactionClient, sessionId: string, user: AuthUser, write = false) {
+    if (!user.roles.includes('GURU') || !await this.permissions.hasFreshPermission(user.keycloakId, 'lms.own.manage', tx))
+      throw new ForbiddenException('Jadwal tindak lanjut langsung memerlukan Guru pengampu.');
+    let source = await followUpSource(tx, sessionId, user.keycloakId);
+    if (write) {
+      await this.periods.assertWritablePeriodWithCutoverLock(tx, source);
+      await assertFreshMutationAuthority(tx, this.permissions, user.keycloakId, 'lms.own.manage', ['GURU']);
+      source = await followUpSource(tx, sessionId, user.keycloakId);
+    }
+    if (source.status !== 'completed' || !source.durationMinutes || !source.class?.isActive ||
+        source.class.academicYear !== source.academicYear || source.teachingAssignment.academicYear !== source.academicYear)
+      throw new ConflictException('Jalur langsung tersedia setelah ujian asal selesai dan penugasan masih berlaku.');
+    return source;
+  }
+
+  directFollowUpSlots(sessionId: string, day: string, user: AuthUser, page?: string) {
+    return this.db.$transaction(async tx => this.followUpSlots(tx, day, page, undefined,
+      await this.directFollowUpSource(tx, sessionId, user)),
+    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+  }
+
+  private async inspectDirectFollowUp(tx: Prisma.TransactionClient, sessionId: string, source: FollowUpSource, input: DirectFollowUp) {
+    const packageId = input.choice === 'absence' ? input.packageId : source.examSchedule?.packageId;
+    if (!packageId) throw new ConflictException('Paket dari ujian asal tidak tersedia.');
+    if (input.choice === 'absence') await this.assertFollowUpPackage(tx, source, packageId);
+    const officialGrade = await tx.grade.findFirst({ where: {
+      assignmentId: source.teachingAssignment.id, academicYear: source.academicYear, semester: source.semester,
+      type: source.gradeTarget, studentId: { in: input.participants.map(row => row.studentId) },
+    }, select: { id: true } });
+    if (officialGrade) throw new ConflictException('Sebagian peserta sudah memiliki nilai resmi. Tinjau kembali daftar siswa.');
+    const direct = { sessionId, source, choice: input.choice, packageId };
+    const result = await this.inspectMixedFollowUps(tx, {
+      placements: input.participants.map(row => ({ ...row, sessionId, slotId: input.slotId })),
+    }, direct);
+    return { direct, result };
+  }
+
+  previewDirectFollowUp(sessionId: string, input: DirectFollowUp, user: AuthUser) {
+    return this.db.$transaction(async tx => {
+      const source = await this.directFollowUpSource(tx, sessionId, user);
+      const { result } = await this.inspectDirectFollowUp(tx, sessionId, source, input);
+      return { version: result.version, room: result.rooms[0]!, hasConflict: result.conflicts.length > 0,
+        overCapacity: result.overCapacity, continuation: result.continuation };
+    });
+  }
+
+  publishDirectFollowUp(sessionId: string, input: PublishDirectFollowUp, user: AuthUser) {
+    return this.db.$transaction(async tx => {
+      await this.lock(tx, sessionId);
+      const source = await this.directFollowUpSource(tx, sessionId, user, true);
+      const action = 'exam.follow_up.publish_direct';
+      const digest = followUpPlanVersion([sessionId, input.plan, input.version]);
+      const receipt = await tx.auditLog.findFirst({ where: { resourceType: 'ExamSchedule', action,
+        resourceId: input.requestId, actorId: user.keycloakId }, select: { metadata: true } });
+      if (receipt) {
+        const data = receipt.metadata;
+        if (!data || typeof data !== 'object' || Array.isArray(data) || data.digest !== digest || typeof data.sessionId !== 'string')
+          throw new ConflictException('Kode penerbitan sudah dipakai untuk jadwal lain.');
+        return { sessionId: data.sessionId };
+      }
+      const { direct, result } = await this.inspectDirectFollowUp(tx, sessionId, source, input.plan);
+      if (result.conflicts.length || result.overCapacity)
+        throw new ConflictException('Slot sudah penuh atau jadwal peserta beririsan. Periksa slot lain.');
+      if (result.version !== input.version) throw new ConflictException('Rencana berubah. Periksa kembali sebelum menerbitkan.');
+      for (const { studentId, version, evidence } of result.targets) {
+        if (!evidence.decision) {
+          await tx.examFollowUp.create({ data: { sessionId, studentId, choice: direct.choice, packageId: direct.packageId,
+            evidenceVersion: version, teacherUserId: source.teacher.userId } });
+        } else if (!evidence.decision.packageId) {
+          await tx.examFollowUp.update({ where: { sessionId_studentId: { sessionId, studentId } }, data: { packageId: direct.packageId } });
+        }
+      }
+      const published = await this.createFollowUpDraft(tx, result.targets, user, direct);
+      await this.audit(tx, user, input.requestId, action, { digest, originSessionId: sessionId, sessionId: published,
+        choice: direct.choice, participantCount: result.targets.length });
+      return { sessionId: published };
+    }, { timeout: 30_000 });
+  }
+
+  previewMixedFollowUps(input: MixedFollowUp, user: AuthUser) {
+    return this.db.$transaction(async tx => {
+      await this.assertManager(tx, user);
+      const { version, conflicts, rooms, continuation, overCapacity } = await this.inspectMixedFollowUps(tx, input);
+      return { version, conflicts, rooms, continuation, overCapacity };
+    });
+  }
+
+  /** Semua draf terbentuk sekaligus. Kunci yang sama dipakai jalur rencana lama. */
+  saveMixedFollowUps(input: SaveMixedFollowUp, user: AuthUser) {
+    return this.db.$transaction(async tx => {
+      await lockExamPlanning(tx);
+      await this.assertManager(tx, user);
+      const digest = followUpPlanVersion([input.plan, input.version]);
+      const prior = await tx.auditLog.findFirst({ where: { resourceType: 'ExamSchedule', resourceId: input.requestId,
+        action: 'exam.follow_up.plan_group', actorId: user.keycloakId }, select: { metadata: true } });
+      if (prior) {
+        const data = prior.metadata;
+        if (!data || typeof data !== 'object' || Array.isArray(data) || data.digest !== digest || !Array.isArray(data.sessionIds))
+          throw new ConflictException('Kode simpan sudah dipakai untuk rencana berbeda.');
+        return { sessionIds: data.sessionIds as string[] };
+      }
+      const result = await this.inspectMixedFollowUps(tx, input.plan);
+      if (result.conflicts.length || result.overCapacity)
+        throw new ConflictException({ message: 'Jadwal peserta atau kapasitas ruang berubah. Periksa kembali rencana.',
+          conflicts: result.conflicts, rooms: result.rooms });
+      if (result.version !== input.version) throw new ConflictException('Rencana berubah. Periksa kembali sebelum menyimpan.');
+      const grouped = new Map<string, typeof result.targets>();
+      for (const target of result.targets) {
+        const key = [target.sessionId, target.slotId, target.choice, target.packageId].join('/');
+        const group = grouped.get(key) ?? [];
+        group.push(target);
+        grouped.set(key, group);
+      }
+      const sessionIds: string[] = [];
+      for (const group of grouped.values()) sessionIds.push(await this.createFollowUpDraft(tx, group, user));
+      await this.audit(tx, user, input.requestId, 'exam.follow_up.plan_group', { digest, sessionIds });
+      return { sessionIds };
+    }, { timeout: 30_000 });
+  }
+
+  private async createFollowUpDraft(tx: Prisma.TransactionClient,
+    group: Awaited<ReturnType<ExamScheduleService['inspectMixedFollowUps']>>['targets'], user: AuthUser, direct?: DirectFollowUpOrigin) {
+    const { origin, slot, packageId, choice, latestEntryAt } = group[0]!;
+    const studentIds = group.map(row => row.studentId);
+    await this.periods.assertWritablePeriodWithCutoverLock(tx, origin);
+    const snapshot = choice === 'continuation' ? origin : await tx.examPackage.findUniqueOrThrow({
+      where: { id: packageId }, select: { questions: true, weightConfig: true },
+    });
+    const titlePrefix = choice === 'continuation' ? 'Lanjutan' : choice === 'absence' ? 'Susulan' : 'Perbaikan';
+    const draft = await tx.assessmentSession.create({ data: {
+      teacherId: origin.teacherId, teachingAssignmentId: origin.teachingAssignmentId, moduleId: origin.moduleId,
+      classId: origin.classId, academicYear: origin.academicYear, semester: origin.semester, durationMinutes: origin.durationMinutes,
+      gradeTarget: origin.gradeTarget, type: 'sumatif', title: (titlePrefix + ' · ' + origin.title).slice(0, 255),
+      randomizeOrder: choice !== 'continuation' && origin.randomizeOrder,
+      questions: snapshot.questions as Prisma.InputJsonValue, weightConfig: snapshot.weightConfig ?? Prisma.DbNull,
+    }, select: { id: true } });
+    await this.plan(draft.id, {
+      packageId, createOnly: true, agendaId: slot.agendaId, makeupOfSessionId: origin.id, participantIds: studentIds,
+      opensAt: slot.opensAt.toISOString(), closesAt: slot.closesAt.toISOString(), latestEntryAt: latestEntryAt.toISOString(),
+      roomAssignments: [{ slotId: slot.id, studentIds }],
+    }, user, tx, { followUpGroup: group.map(({ studentId, version }) => ({ studentId, version })), direct });
+    await this.assertFinalRoster(tx, [origin.classId!], studentIds.map(id => ({ id, classId: origin.classId })), true);
+    if (direct) await this.publish(draft.id, user, tx, undefined, undefined, direct);
+    return draft.id;
   }
 
   async makeupOptions(originalId: string) {
@@ -281,7 +744,7 @@ export class ExamScheduleService {
     const byGroup = groups.map((group) => ({ AND: [scope, ...filters, group.where] }));
     const select = { ...examWindowSelect, participants: {
       where: { student: { user: { keycloakId: user.keycloakId } } },
-      select: { roomSlot: { select: { room: true } } }, take: 1,
+      select: { roomSlot: { select: { room: true } }, makeupSourceGradeId: true, continuationSnapshot: true }, take: 1,
     } } satisfies Prisma.ExamScheduleSelect;
     type Row = Prisma.ExamScheduleGetPayload<{ select: typeof select }>;
     const rows: Row[] = [];
@@ -333,7 +796,13 @@ export class ExamScheduleService {
       WHERE session_id IN (${Prisma.join(ids.map((id) => Prisma.sql`${id}::uuid`))})
       GROUP BY session_id`);
     const stats = new Map(counts.map((row) => [row.sessionId, { working: row.working, done: row.done, started: row.started }]));
-    return { rows: page.map(({ participants, ...row }) => ({ ...row, room: participants[0]?.roomSlot?.room ?? row.room, counts: stats.get(row.sessionId) })),
+    return { rows: page.map(({ participants, ...row }) => {
+      const entry = participants[0];
+      const followUpKind = student && row.makeupOfSessionId
+        ? entry?.continuationSnapshot ? 'continuation' : entry?.makeupSourceGradeId ? 'improvement' : 'absence'
+        : undefined;
+      return { ...row, room: entry?.roomSlot?.room ?? row.room, followUpKind, counts: stats.get(row.sessionId) };
+    }),
       asOf, nextCursor: rows.length > input.limit ? page.at(-1)?.sessionId : null };
   }
 
@@ -386,7 +855,7 @@ export class ExamScheduleService {
       where: { agendaId_grade: { agendaId: row.agendaId, grade: row.cohortGrade } },
       select: { user: { select: { fullName: true } } },
     }) : null;
-    const roster = (report || draft) && started === 0 && row.agendaId ? await this.db.examParticipant.findMany({ where: { sessionId },
+    const roster = (report || draft) && started === 0 && (row.agendaId || row.makeupOfSessionId) ? await this.db.examParticipant.findMany({ where: { sessionId },
       select: { studentId: true, roomSlotId: true, student: { select: { user: { select: { fullName: true } } } } },
       orderBy: [{ student: { user: { fullName: 'asc' } } }, { studentId: 'asc' }],
     }) : [];
@@ -420,7 +889,7 @@ export class ExamScheduleService {
       const opensAt = new Date(input.opensAt), latestEntryAt = new Date(input.latestEntryAt), closesAt = new Date(input.closesAt);
       if (opensAt <= new Date()) throw new BadRequestException('Pilih waktu buka di masa depan.');
       const roster = await tx.examParticipant.findMany({ where: { sessionId }, select: {
-        studentId: true, roomSlotId: true,
+        studentId: true, roomSlotId: true, sourceEvidenceVersion: true,
         student: { select: { status: true, deletedAt: true, user: { select: { isActive: true, deletedAt: true } } } },
       } });
       if (this.scheduleVersion(current, roster) !== input.version)
@@ -454,6 +923,11 @@ export class ExamScheduleService {
         }, select: { id: true } });
         if (roomReserved) throw new ConflictException('Ruang atau Proktor bertabrakan dengan slot agenda.');
       }
+      const windows = roster.map(row => ({ studentId: row.studentId,
+        slotId: placements?.get(row.studentId) ?? row.roomSlotId, opensAt, closesAt }));
+      const reserved = await reservedFollowUpWindows(tx, windows, sessionId, !roster.some(row => row.sourceEvidenceVersion));
+      if (windows.some(window => reserved.some(other => followUpWindowConflict(window, other))))
+        throw new ConflictException('Peserta sudah memiliki jadwal pada sesi yang sama atau pada waktu yang beririsan.');
       const conflict = await tx.examSchedule.findFirst({ where: {
         sessionId: { not: sessionId }, publishedAt: { not: null }, cancelledAt: null,
         session: { status: 'active' }, opensAt: { lt: closesAt }, closesAt: { gt: opensAt },
@@ -572,8 +1046,9 @@ export class ExamScheduleService {
       where: { sessionId, student: { status: 'active', deletedAt: null,
         user: { keycloakId: user.keycloakId, role: 'SISWA', isActive: true, deletedAt: null } },
         schedule: { publishedAt: { not: null }, cancelledAt: null } },
-      select: { studentId: true, extraMinutes: true, schedule: { select: {
-        closesAt: true, session: { select: { durationMinutes: true, dueAt: true } },
+      select: { studentId: true, extraMinutes: true, continuationSnapshot: true, roomSlot: { select: { room: true } },
+        schedule: { select: {
+        room: true, closesAt: true, session: { select: { durationMinutes: true, dueAt: true } },
       } } },
     });
     if (!participant) throw new NotFoundException('Anda belum terdaftar untuk ujian ini.');
@@ -586,7 +1061,14 @@ export class ExamScheduleService {
     const deadline = response?.startedAt && session.durationMinutes
       ? examDeadline(closesAt, response.startedAt, session.durationMinutes, participant.extraMinutes) : closesAt;
     const now = new Date();
+    const continuation = continuationRead(participant.continuationSnapshot);
+    const questions = continuation && await this.db.assessmentSession.findUniqueOrThrow({
+      where: { id: sessionId }, select: { questions: true },
+    });
     return { state: response?.submittedAt ? 'submitted' : now >= deadline ? 'expired' : 'working',
+      continuation: continuation && questions ? { savedCount: continuation.lockedIds.length,
+        remainingCount: parseSnapshotQuestions(questions.questions).length - continuation.lockedIds.length,
+        room: participant.roomSlot?.room ?? participant.schedule.room } : undefined,
       serverNow: now, deadlineAt: response?.startedAt ? deadline : null,
       confirmedRevision: response?.clientRevision ?? null, score: response?.submittedAt ? response.score : null,
       lateSubmissionStatus: response?.submittedAt ? response.lateSubmissionStatus : null };
@@ -908,10 +1390,12 @@ export class ExamScheduleService {
   }
 
   async plan(sessionId: string, input: ExamPlan, user: AuthUser, transaction?: Prisma.TransactionClient,
-    { prepareLate = false, confirmedRosterVersion, preparedPrintIdentities }: {
+    { prepareLate = false, confirmedRosterVersion, preparedPrintIdentities, followUpGroup, direct }: {
       prepareLate?: boolean;
       confirmedRosterVersion?: string;
       preparedPrintIdentities?: Prisma.ExamParticipantPrintIdentityCreateManyInput[];
+      followUpGroup?: readonly { studentId: string; version: string }[];
+      direct?: DirectFollowUpOrigin;
     } = {}) {
     const operation = async (tx: Prisma.TransactionClient) => {
       await this.lock(tx, sessionId);
@@ -921,7 +1405,7 @@ export class ExamScheduleService {
           durationMinutes: true, gradeTarget: true, academicYear: true, semester: true, teachingAssignmentId: true,
           class: { select: { grade: true, academicYear: true, isActive: true } },
           teachingAssignment: { select: { subject: true, classId: true, teacherId: true, academicYear: true } },
-          examSchedule: { select: { publishedAt: true, agendaId: true } }, program: { select: programSelect },
+          examSchedule: { select: { publishedAt: true, agendaId: true, makeupOfSessionId: true } }, program: { select: programSelect },
           scheduleRequest: { select: { sessionId: true } } },
       });
       const assignment = session?.teachingAssignment;
@@ -935,9 +1419,17 @@ export class ExamScheduleService {
       if (program && (input.packageId !== program.packageId || input.makeupOfSessionId || input.agendaId))
         throw new BadRequestException('Pilih paket program yang tersimpan serta ruang dan proktor sesi.');
       await this.periods.assertWritablePeriodWithCutoverLock(tx, session);
-      await this.assertScheduler(tx, user, program);
+      if (direct) {
+        if (!transaction || program || !input.createOnly || !input.agendaId || !followUpGroup?.length ||
+            input.makeupOfSessionId !== direct.sessionId || input.packageId !== direct.packageId ||
+            session.teacherId !== direct.source.teacherId || session.teachingAssignmentId !== direct.source.teachingAssignment.id)
+          throw new ForbiddenException('Jadwal langsung harus memakai konteks ujian asal.');
+      } else await this.assertScheduler(tx, user, program);
       if (input.createOnly && (session.examSchedule || session.scheduleRequest))
         throw new ConflictException('Draf ini sudah memiliki pengajuan atau jadwal. Lanjutkan dari rekaman yang tersedia.');
+      if (session.examSchedule?.makeupOfSessionId && await tx.examParticipant.findFirst({
+        where: { sessionId, sourceEvidenceVersion: { not: null } }, select: { studentId: true },
+      })) throw new ConflictException('Ubah waktu atau ruang melalui Detail jadwal untuk mempertahankan usulan Guru.');
       const opensAt = new Date(input.opensAt), latestEntryAt = new Date(input.latestEntryAt), closesAt = new Date(input.closesAt);
       if (opensAt <= new Date() && !(transaction && prepareLate))
         throw new BadRequestException('Pilih waktu buka di masa depan.');
@@ -954,6 +1446,8 @@ export class ExamScheduleService {
         throw new BadRequestException('Proktor harus staf aktif.');
       const makeup = input.makeupOfSessionId && input.participantIds;
       let candidates: Map<string, MakeupCandidate> | undefined;
+      const continuations = new Map<string, NonNullable<ReturnType<typeof continuationRead>>>();
+      const evidenceVersions = new Map<string, string>();
       if (makeup && input.makeupOfSessionId) {
         const original = await tx.assessmentSession.findFirst({ where: {
           id: input.makeupOfSessionId, classId: session.classId, status: 'completed', gradeTarget: session.gradeTarget,
@@ -961,15 +1455,18 @@ export class ExamScheduleService {
           teachingAssignmentId: session.teachingAssignmentId,
         }, select: { id: true, teacher: { select: { user: { select: { keycloakId: true } } } } } });
         if (!original) throw new BadRequestException('Sesi asal susulan harus selesai pada penugasan dan target nilai yang sama.');
-        if (input.followUp) {
-          const { studentId, version } = input.followUp;
+        const approved = followUpGroup ?? (input.followUp ? [input.followUp] : []);
+        for (const { studentId, version } of approved) {
+          if (!makeup.includes(studentId)) throw new BadRequestException('Peserta usulan tidak sesuai.');
           const source = await followUpSource(tx, original.id, original.teacher.user.keycloakId).catch(error => {
             if (error instanceof NotFoundException) return null;
             throw error;
           });
           const [current] = source ? await teacherFollowUps(tx, original.id, source, studentId) : [];
           const decision = current?.decision;
-          if (!current || !decision || decision.choice === 'remedial' || decision.evidenceVersion !== version) {
+          if (!source || !current || !decision || decision.choice === 'remedial' || decision.evidenceVersion !== version ||
+            (decision.packageId && decision.packageId !== input.packageId) || (followUpGroup && !decision.packageId) ||
+            (!followUpGroup && decision.choice === 'continuation')) {
             throw new ConflictException({
               code: 'EXAM_FOLLOW_UP_CHANGED',
               message: 'Usulan Guru sudah berubah. Buka kembali daftar tindak lanjut untuk memeriksa usulan terbaru.',
@@ -981,10 +1478,24 @@ export class ExamScheduleService {
               message: 'Bukti sumber berubah. Kembalikan usulan agar Guru meninjau dan mengajukannya kembali.',
             });
           }
+          evidenceVersions.set(studentId, version);
+          if (decision.choice === 'continuation') {
+            const response = await tx.assessmentResponse.findUnique({ where: {
+              sessionId_studentId: { sessionId: original.id, studentId },
+            }, select: { id: true, answers: true, updatedAt: true } });
+            const snapshot = response && continuationSnapshot(response, parseSnapshotQuestions(source.questions));
+            if (!snapshot) throw new ConflictException('Bukti lanjutan telah berubah. Periksa kembali usulan.');
+            continuations.set(studentId, snapshot);
+          }
         }
+        const continuationPending = await tx.examFollowUp.findFirst({
+          where: { sessionId: original.id, choice: 'continuation',
+            studentId: { in: makeup.filter(id => !continuations.has(id)) } }, select: { studentId: true },
+        });
+        if (continuationPending) throw new ConflictException('Gunakan rencana sesi campuran untuk persetujuan lanjutan Guru.');
         await assertNoLearningRemedialForMakeup(tx, original.id, makeup);
         const eligible = await this.makeupCandidates(tx, original.id, makeup);
-        if (makeup.some((id) => !eligible.has(id))) {
+        if (makeup.some(id => !continuations.has(id) && !eligible.has(id))) {
           throw new ConflictException('Pilih peserta absen atau peserta dengan nilai awal di bawah KKTP resmi.');
         }
         const existing = await tx.examSchedule.findFirst({
@@ -1015,6 +1526,14 @@ export class ExamScheduleService {
         room = (slots.length === 1 ? slots[0]?.room : null) ?? 'Beberapa ruang';
       } else {
         await assertNoAgendaProctorConflict(tx, { opensAt, closesAt }, proctorIds);
+      }
+      if (input.agendaId || evidenceVersions.size) {
+        const windows = roster.map(({ id: studentId }) => ({
+          studentId, slotId: placements.get(studentId) ?? null, opensAt, closesAt,
+        }));
+        const reserved = await reservedFollowUpWindows(tx, windows, sessionId, !evidenceVersions.size);
+        if (windows.some(window => reserved.some(other => followUpWindowConflict(window, other))))
+          throw new ConflictException('Peserta sudah memiliki jadwal pada sesi yang sama atau pada waktu yang beririsan.');
       }
       const roomKey = examRoomKey(room);
       if (!roomKey || roomKey.length > 80) throw new BadRequestException('Nama ruang tidak valid.');
@@ -1051,10 +1570,11 @@ export class ExamScheduleService {
       }
       await tx.examParticipant.deleteMany({ where: { sessionId } });
       await tx.examParticipant.createMany({ data: roster.map(({ id, classId }) => {
-        const item = candidates?.get(id);
+        const item = continuations.has(id) ? undefined : candidates?.get(id);
         return { sessionId, studentId: id, ...(program ? { rosterClassId: classId } : {}),
           roomSlotId: placements.get(id) ?? null, makeupSourceGradeId: item?.gradeId,
-          makeupGradeSnapshot: item?.snapshot };
+          makeupGradeSnapshot: item?.snapshot, sourceEvidenceVersion: evidenceVersions.get(id),
+          continuationSnapshot: continuations.get(id) };
       }) });
       if (printIdentities?.length) await tx.examParticipantPrintIdentity.createMany({ data: printIdentities });
       await this.audit(tx, user, sessionId, 'exam.plan', { opensAt: input.opensAt, closesAt: input.closesAt, participantCount: roster.length });
@@ -1130,13 +1650,14 @@ export class ExamScheduleService {
   }
 
   async publish(sessionId: string, user: AuthUser, transaction?: Prisma.TransactionClient,
-    immediate?: { reason: string; version?: string }) {
+    immediate?: { reason: string; version?: string }, reviewedVersion?: string, direct?: DirectFollowUpOrigin) {
     const operation = async (tx: Prisma.TransactionClient) => {
       await this.lock(tx, sessionId);
       const draft = await tx.examSchedule.findUnique({
         where: { sessionId }, include: { session: { include: { class: { select: { grade: true, academicYear: true, isActive: true } },
           program: { select: programSelect } } }, package: { include: { teacher: { select: { userId: true } } } }, participants: {
           select: { studentId: true, rosterClassId: true, roomSlotId: true, makeupSourceGradeId: true, makeupGradeSnapshot: true,
+            sourceEvidenceVersion: true, continuationSnapshot: true,
             student: { select: { deletedAt: true, classId: true, status: true,
             user: { select: { isActive: true, deletedAt: true } } } } },
         }, proctors: { select: { userId: true, user: { select: { isActive: true, deletedAt: true, staff: { select: { deletedAt: true } } } } } } },
@@ -1144,13 +1665,20 @@ export class ExamScheduleService {
       if (!draft || draft.cancelledAt) throw new NotFoundException('Rencana ujian belum tersedia.');
       await this.periods.assertWritablePeriodWithCutoverLock(tx, draft.session);
       const program = draft.session.program;
-      if (immediate) await this.assertManager(tx, user);
+      if (direct) {
+        if (!transaction || immediate || program || !draft.agendaId || draft.makeupOfSessionId !== direct.sessionId ||
+            draft.packageId !== direct.packageId || draft.session.teacherId !== direct.source.teacherId ||
+            draft.session.teachingAssignmentId !== direct.source.teachingAssignment.id ||
+            draft.participants.some(row => !row.sourceEvidenceVersion || row.makeupSourceGradeId))
+          throw new ForbiddenException('Penerbitan langsung harus memakai bukti dari ujian asal.');
+      } else if (immediate) await this.assertManager(tx, user);
       else await this.assertScheduler(tx, user, program);
       if (!immediate && draft.publishedAt)
         return tx.examSchedule.findUniqueOrThrow({ where: { sessionId }, select: examWindowSelect });
       const now = new Date();
+      const version = immediate?.version ?? reviewedVersion;
       if (draft.publishedAt || draft.session.status !== 'draft' || (!immediate && draft.opensAt <= now) ||
-          (immediate?.version && this.scheduleVersion(draft, draft.participants) !== immediate.version))
+          (version && this.scheduleVersion(draft, draft.participants) !== version))
         throw new ConflictException('Status atau waktu ujian berubah. Muat ulang dan periksa rencana.');
       if (immediate && (latePublicationState(draft, draft.session.durationMinutes, now) !== 'ready' ||
           await tx.assessmentResponse.count({ where: { sessionId } })))
@@ -1172,7 +1700,32 @@ export class ExamScheduleService {
       if (draft.makeupOfSessionId) {
         const studentIds = students.map(({ studentId }) => studentId);
         const candidates = await this.makeupCandidates(tx, draft.makeupOfSessionId, studentIds);
+        const recheck = students.filter(row => row.sourceEvidenceVersion);
+        const currentById = new Map<string, Awaited<ReturnType<typeof teacherFollowUps>>[number]>();
+        if (recheck.length) {
+          await this.lock(tx, draft.makeupOfSessionId);
+          const origin = await tx.assessmentSession.findUniqueOrThrow({ where: { id: draft.makeupOfSessionId },
+            select: { teacher: { select: { user: { select: { keycloakId: true } } } } } });
+          const source = await followUpSource(tx, draft.makeupOfSessionId, origin.teacher.user.keycloakId);
+          for (const { studentId } of recheck) {
+            const [row] = await teacherFollowUps(tx, draft.makeupOfSessionId, source, studentId, sessionId);
+            if (row) currentById.set(studentId, row);
+          }
+        }
         for (const participant of students) {
+          const current = currentById.get(participant.studentId);
+          if (participant.sourceEvidenceVersion && (!current?.decision ||
+            current.decision.evidenceVersion !== participant.sourceEvidenceVersion ||
+            current.version !== participant.sourceEvidenceVersion || !current.choices.includes(current.decision.choice) ||
+            (current.decision.packageId && current.decision.packageId !== draft.packageId)))
+            throw new ConflictException('Usulan Guru atau bukti sumber berubah. Periksa kembali jadwal tindak lanjut.');
+          if (direct && (current?.decision?.choice !== direct.choice || current.score !== null))
+            throw new ConflictException('Peserta tidak lagi memenuhi syarat penerbitan langsung.');
+          if (continuationRead(participant.continuationSnapshot)) {
+            if (current?.decision?.choice !== 'continuation')
+              throw new ConflictException('Persetujuan lanjutan tidak lagi berlaku.');
+            continue;
+          }
           const candidate = candidates.get(participant.studentId);
           const stored = participant.makeupSourceGradeId ? readMakeupGradeSnapshot(participant.makeupGradeSnapshot) : null;
           if (!candidate || participant.makeupSourceGradeId !== (candidate.gradeId ?? null) ||
@@ -1206,6 +1759,12 @@ export class ExamScheduleService {
         }, select: { id: true } });
         if (roomReserved) throw new ConflictException('Waktu ruang atau Pengawas bertabrakan dengan slot agenda.');
       }
+      if (students.some(row => row.sourceEvidenceVersion)) {
+        const windows = students.map(row => ({ studentId: row.studentId, slotId: row.roomSlotId, opensAt, closesAt: draft.closesAt }));
+        const reserved = await reservedFollowUpWindows(tx, windows, sessionId);
+        if (windows.some(window => reserved.some(other => followUpWindowConflict(window, other))))
+          throw new ConflictException('Peserta memiliki rencana yang beririsan. Periksa kembali jadwal.');
+      }
       const conflict = await tx.examSchedule.findFirst({ where: {
         sessionId: { not: sessionId }, publishedAt: { not: null }, cancelledAt: null,
         opensAt: { lt: draft.closesAt }, closesAt: { gt: opensAt },
@@ -1227,6 +1786,9 @@ export class ExamScheduleService {
           throw new ConflictException('Paket program tidak lagi tersedia untuk pemiliknya.');
         await this.assertProgramClasses(tx, program, draft.session, draft.package.subject);
       }
+      const continuationCount = students.filter(row=>continuationRead(row.continuationSnapshot)).length;
+      if (continuationCount && continuationCount !== students.length)
+        throw new ConflictException('Jadwal lanjutan harus memakai soal asal untuk seluruh pesertanya.');
       const activated = await tx.assessmentSession.updateMany({ where: {
         id: sessionId,
         status: 'draft',
@@ -1238,8 +1800,9 @@ export class ExamScheduleService {
           subject: draft.package.subject, academicYear: draft.session.academicYear,
         } } } : {}),
       }, data: {
-        status: 'active', dueAt: draft.closesAt, questions: draft.package.questions as Prisma.InputJsonValue,
-        weightConfig: draft.package.weightConfig ?? Prisma.DbNull,
+        status: 'active', dueAt: draft.closesAt,
+        ...(continuationCount ? {} : { questions: draft.package.questions as Prisma.InputJsonValue,
+          weightConfig: draft.package.weightConfig ?? Prisma.DbNull }),
       } });
       if (activated.count !== 1) throw new ConflictException('Penugasan atau guru ujian sudah berubah. Periksa kembali rencana.');
       const publishedAt = new Date();

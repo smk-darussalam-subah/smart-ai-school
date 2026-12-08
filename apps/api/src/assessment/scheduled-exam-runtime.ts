@@ -39,12 +39,13 @@ export function assertExamWindow(window: ExamWindow, now: Date, starting: boolea
 }
 
 export async function authorizeExamDevice(tx: Prisma.TransactionClient, sessionId: string, studentId: string,
-  deviceId: string | undefined, mayBind: boolean): Promise<{ extraMinutes: number }> {
+  deviceId: string | undefined, mayBind: boolean): Promise<{ extraMinutes: number; continuationSnapshot?: Prisma.JsonValue }> {
   if (!deviceId || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(deviceId))
     throw new ForbiddenException('Perangkat ini belum terverifikasi untuk ujian.');
   // A participant-row lock serializes binding and transfer with the current write.
-  const [row] = await tx.$queryRaw<{ deviceHash: string | null; extraMinutes: number }[]>(Prisma.sql`
-    SELECT p.device_hash AS "deviceHash", p.extra_minutes AS "extraMinutes"
+  const [row] = await tx.$queryRaw<{ deviceHash: string | null; extraMinutes: number; continuationSnapshot: Prisma.JsonValue }[]>(Prisma.sql`
+    SELECT p.device_hash AS "deviceHash", p.extra_minutes AS "extraMinutes",
+      p.continuation_snapshot AS "continuationSnapshot"
     FROM academic.exam_participants p
     JOIN student.students s ON s.id = p.student_id
     JOIN auth.users u ON u.id = s.user_id
@@ -61,5 +62,5 @@ export async function authorizeExamDevice(tx: Prisma.TransactionClient, sessionI
     throw new ConflictException({ code: 'EXAM_DEVICE_CHANGED',
       message: 'Ujian terikat ke perangkat lain. Verifikasi perangkat ini kepada proktor.' });
   }
-  return { extraMinutes: row.extraMinutes };
+  return { extraMinutes: row.extraMinutes, ...(row.continuationSnapshot ? { continuationSnapshot: row.continuationSnapshot } : {}) };
 }

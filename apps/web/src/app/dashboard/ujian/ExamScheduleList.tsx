@@ -3,10 +3,12 @@
 import { Archive, CalendarDays, Clock3, RefreshCw, Search } from 'lucide-react';
 import Link from 'next/link';
 import { useEffect, useState, type MouseEvent } from 'react';
+import { type FollowUpRequest, followUpLabel, followUpTone } from './exam-follow-up-ui';
 
 export type Exam = {
   sessionId: string; room: string; opensAt: string; latestEntryAt: string; closesAt: string;
   publishedAt: string | null; cancelledAt: string | null; makeupOfSessionId: string | null; agendaId?: string | null;
+  followUpKind?: FollowUpRequest['choice'];
   package: { title: string; version: number; subject: string };
   session: { title: string; status: string; dueAt?: string | null; completedAt?: string | null;
     durationMinutes: number; academicYear: string; semester: number; class: { name: string } | null;
@@ -14,7 +16,7 @@ export type Exam = {
   _count: { participants: number; incidents: number }; counts?: { working: number; done: number; started?: number };
 };
 export type ExamView = 'schedule' | 'archive';
-export type ExamFilters = { day: string; through: string; className: string; subject: string; search: string; status: string; sort: string };
+export type ExamFilters = { day: string; through: string; className: string; subject: string; search: string; status: string; sort: string; followUp?: '' | 'yes' };
 export type ExamPageResult = { rows: Exam[]; asOf: string; nextCursor: string | null };
 export const examSurface = 'border-[var(--staff-line,var(--border,#e2e8f0))] bg-[var(--staff-panel,var(--surface,#fff))] text-[var(--staff-text,var(--text,#0f172a))]';
 export const examControl = `min-h-11 rounded-lg border px-3 py-2 text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600 disabled:opacity-60 ${examSurface}`;
@@ -91,7 +93,7 @@ export function ExamScheduleList({ view, filters, result, loading, error, studen
   const archive = view === 'archive';
   const watchDrafts = !archive && canPlan && result?.rows.some((exam) => !exam.publishedAt && exam.session.status === 'draft');
   const draftClock = useExamServerClock(watchDrafts ? result?.asOf : undefined);
-  const filtered = Boolean(filters.search || filters.className || filters.subject || filters.status);
+  const filtered = Boolean(filters.search || filters.className || filters.subject || filters.status || filters.followUp);
   const invalidDates = Boolean(filters.through && filters.through < filters.day);
   return (
     <section aria-labelledby="daftar-ujian" className={`min-w-0 overflow-hidden rounded-2xl border ${examSurface}`}>
@@ -155,6 +157,11 @@ export function ExamScheduleList({ view, filters, result, loading, error, studen
           </div>
         </div>
       </div>
+      {student && <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--staff-line)] px-4 py-2 sm:px-5">
+        <p className={muted}>{archive ? 'Riwayat ujian pribadi' : 'Jadwal pribadi · jam ujian dalam WIB'}</p>
+        <button type="button" className={examControl} aria-pressed={filters.followUp === 'yes'}
+          onClick={() => onFilters({ followUp: filters.followUp === 'yes' ? '' : 'yes' })}>Tindak lanjut saja</button>
+      </div>}
       <div aria-busy={loading}>
         {invalidDates ? <p role="alert" className="p-5 text-sm">Tanggal akhir harus sama atau setelah tanggal mulai.</p>
           : error && <p role="alert" className="p-5 text-sm text-rose-700 dark:text-rose-200">{error}</p>}
@@ -178,7 +185,9 @@ export function ExamScheduleList({ view, filters, result, loading, error, studen
                   <div className="flex flex-wrap items-center gap-2">
                     <h3 className="break-words text-base font-bold">{exam.session.title}</h3>
                     <span className={`rounded-md px-2 py-0.5 text-xs font-semibold ${phaseStyle[phase].style}`}>{statusLabel(phase, exam, student)}</span>
-                    {exam.makeupOfSessionId && <span className={`text-xs font-semibold ${muted}`}>Susulan</span>}
+                    {exam.followUpKind ? <span className={'rounded-md px-2 py-0.5 text-xs font-semibold ' + followUpTone[exam.followUpKind]}>
+                      {followUpLabel[exam.followUpKind]}</span>
+                      : exam.makeupOfSessionId && <span className={`text-xs font-semibold ${muted}`}>Tindak lanjut</span>}
                   </div>
                   <p className={`break-words text-sm ${muted}`}>{classLabel} · {exam.package.subject} · {exam.room}</p>
                   <p className={`text-sm tabular-nums ${muted}`}><Clock3 className="mr-1 inline h-4 w-4" aria-hidden />
@@ -196,10 +205,13 @@ export function ExamScheduleList({ view, filters, result, loading, error, studen
                   {student && exam.publishedAt && !exam.cancelledAt && (
                     <Link className={`inline-flex items-center ${examControl}`} href={{ pathname: '/dashboard/akademik', query: {
                       view: 'assessment', sessionId: exam.sessionId, academicYear: exam.session.academicYear, semester: exam.session.semester,
-                    } }}>Lihat detail ujian</Link>
+                    } }}>{exam.followUpKind === 'continuation' && phase === 'ongoing' ? 'Buka ujian lanjutan' : 'Lihat detail ujian'}</Link>
                   )}
                   {!student && !archive && <button type="button" className={examControl} onClick={(event) => onMonitor(exam, event)}>Pantau sesi</button>}
-                  {publication === 'upcoming' && <button type="button" className={examControl} onClick={() => onPublish(exam)}>Terbitkan</button>}
+                  {publication === 'upcoming' && <button type="button" className={examControl}
+                    onClick={(event) => exam.makeupOfSessionId ? onDetail(exam, event) : onPublish(exam)}>
+                    {exam.makeupOfSessionId ? 'Periksa dan terbitkan' : 'Terbitkan'}
+                  </button>}
                   {publication === 'ready' && <button type="button" className={examControl} onClick={(event) => onDetail(exam, event, 'publish')}>Terbitkan sekarang</button>}
                   {publication === 'reschedule' && <button type="button" className={examControl} onClick={(event) => onDetail(exam, event, 'edit')}>Atur jadwal baru</button>}
                   {canPlan && (phase === 'draft' || phase === 'upcoming') && !archive && (

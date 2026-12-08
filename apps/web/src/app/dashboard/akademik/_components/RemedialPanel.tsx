@@ -23,6 +23,7 @@ import {
 interface Props {
   initialSearch?: string;
   initialGradeId?: string;
+  fromExam?: { sessionId: string; studentId: string };
   subject: string;
   classId: string;
   className: string;
@@ -55,11 +56,12 @@ const PARTICIPANT_LABEL: Record<string, string> = {
 
 function toWibIso(localValue: string): string | undefined {
   if (!localValue) return undefined;
-  return new Date(`${localValue}:00+07:00`).toISOString();
+  const value = new Date(localValue + ':00+07:00');
+  return Number.isFinite(+value) ? value.toISOString() : undefined;
 }
 
 export default function RemedialPanel({
-  initialSearch, initialGradeId,
+  initialSearch, initialGradeId, fromExam,
   subject,
   classId,
   className,
@@ -75,14 +77,53 @@ export default function RemedialPanel({
   const [selectedGradeIds, setSelectedGradeIds] = useState<string[]>([]);
   const [selectedQuestionIds, setSelectedQuestionIds] = useState<string[]>([]);
   const [title, setTitle] = useState('');
+  const [opensAt, setOpensAt] = useState('');
   const [dueAt, setDueAt] = useState('');
   const [instructions, setInstructions] = useState('');
+  const [duration, setDuration] = useState(60);
+  const [replacement, setReplacement] = useState<string | null>(null);
+  const questionBank = useRef<HTMLDetailsElement>(null);
+  const [step, setStep] = useState<'questions' | 'schedule'>('questions');
+  const editedQuestions = useRef(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [loading, setLoading] = useState(false);
   const [pending, startTransition] = useTransition();
   const requestSeq = useRef(0);
   const targetGrade = useRef(initialGradeId);
+  const [suggestion, setSuggestion] = useState<{ rows: Array<QuestionOption & {
+    equivalent: boolean; source: string; outcome: string; competencyKey: string; competency: string;
+  }>; correct: number | null; wrong: number; partial: number; blank: number | null } | null>(null);
+  const [suggestionError, setSuggestionError] = useState('');
+  const sourceSession = fromExam?.sessionId;
+  const sourceStudent = fromExam?.studentId;
+  useEffect(() => {
+    if (!sourceSession || !sourceStudent) return;
+    const abort = new AbortController();
+    fetch('/api/backend/exam-schedule/' + sourceSession + '/teacher-follow-ups/' + sourceStudent + '/remedial-suggestions',
+      { signal: abort.signal, cache: 'no-store' }).then(async response => {
+      if (!response.ok || response.redirected) throw new Error();
+      const data: NonNullable<typeof suggestion> = await response.json();
+      if (abort.signal.aborted) return;
+      setSuggestion(data);
+      if (!editedQuestions.current) setSelectedQuestionIds(data.rows.map(row => row.id));
+    }).catch(() => { if (!abort.signal.aborted) setSuggestionError('Saran belum tersedia. Pilih soal dari Bank Soal.'); });
+    return () => abort.abort();
+  }, [sourceSession, sourceStudent]);
+  const questionOptions = useMemo(() => [...new Map([
+    ...(suggestion?.rows ?? []), ...questions,
+  ].map(question => [question.id, question])).values()], [questions, suggestion]);
+
+  const selectedCandidate = candidates.find(candidate => selectedGradeIds.includes(candidate.gradeId));
+  const selection = new Set(selectedQuestionIds);
+  const chosenQuestions = questionOptions.filter(question => selection.has(question.id));
+  const suggestedQuestions = new Map(suggestion?.rows.map(row => [row.id, row]));
+  const competencies = new Map<string, { name: string; ids: string[] }>();
+  for (const row of suggestion?.rows ?? []) {
+    const group = competencies.get(row.competencyKey);
+    if (group) group.ids.push(row.id);
+    else competencies.set(row.competencyKey, { name: row.competency, ids: [row.id] });
+  }
 
   const questionSelections = useMemo<QuestionSelectionData[]>(
     () => selectedQuestionIds.map((questionId, order) => ({ questionId, order, points: 10 })),
@@ -179,24 +220,41 @@ export default function RemedialPanel({
     });
   };
 
-  const create = () => {
+  const create = (activateNow: boolean) => {
     run(async () => {
+      const opening = toWibIso(opensAt);
+      const deadline = toWibIso(dueAt);
+      if ((opensAt && !opening) || (dueAt && !deadline)) return { success: false, error: 'Periksa tanggal dan jam remedial.' };
+      if (opening && (!deadline || +new Date(deadline) - +new Date(opening) < duration * 60_000)) {
+        return { success: false, error: 'Waktu tutup harus memberi ruang untuk durasi pengerjaan penuh.' };
+      }
       const result = await createRemedialSession({
         title: title.trim(),
         sourceGradeIds: selectedGradeIds,
         questionSelections,
-        ...(dueAt ? { dueAt: toWibIso(dueAt) } : {}),
+        ...(opening ? { opensAt: opening } : {}),
+        ...(deadline ? { dueAt: deadline } : {}),
         ...(instructions.trim() ? { instructions: instructions.trim() } : {}),
-        durationMinutes: 60,
+        durationMinutes: duration,
         randomizeOrder: true,
       });
-      if (result.success) {
-        setSelectedGradeIds([]);
-        setSelectedQuestionIds([]);
-      }
-      return result;
-    }, 'Sesi remedial dibuat sebagai draft.');
+      if (!result.success || !result.data?.id) return result.success ? {
+        success: false, error: 'Status draf belum dapat dibaca. Perbarui Daftar remedial sebelum menyimpan ulang.',
+      } : result;
+      setSelectedGradeIds([]);
+      setSelectedQuestionIds([]);
+      if (!activateNow) return result;
+      const activated = await activateRemedialSession(result.data.id);
+      if (activated.success) return activated;
+      await refresh();
+      return { success: false, error: 'Draf tersimpan. Periksa statusnya di Daftar remedial untuk melanjutkan aktivasi.' };
+    }, activateNow
+      ? opensAt ? 'Remedial terjadwal. Peserta dapat mulai pada waktu buka.' : 'Remedial aktif. Peserta dapat mulai mengerjakan.'
+      : 'Draf remedial tersimpan di Daftar remedial.');
   };
+
+  const canCreate = !pending && selectedGradeIds.length > 0 && selectedQuestionIds.length > 0 &&
+    title.trim().length >= 3 && Number.isInteger(duration) && duration >= 1 && duration <= 300;
 
   if (!ready) {
     return (
@@ -230,21 +288,22 @@ export default function RemedialPanel({
         </p>
       )}
 
-      <section className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_360px]">
-        <div className="space-y-3">
+      <section className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+        <div className="min-w-0 space-y-3 rounded-xl border border-[var(--staff-line)] bg-[var(--staff-panel)] p-4">
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
             <div>
-              <h4 className="text-sm font-bold text-[#0f2e25]">Kandidat di bawah KKTP</h4>
-              <p className="text-xs font-semibold text-[#6b8079]">
-                {candidates.length} tampil dari {candidateTotal} kandidat
+              <h4 className="text-sm font-bold">Kandidat di bawah KKTP</h4>
+              <p className="text-xs font-semibold text-[var(--staff-muted)]">
+                {loading ? 'Memuat daftar…' : candidates.length + ' tampil dari ' + candidateTotal + ' kandidat'}
               </p>
             </div>
-            <div className="relative sm:w-64">
+            <div className="relative min-w-0">
               <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-[#8aa096]" />
               <Input
                 value={candidateSearch}
                 onChange={(event) => setCandidateSearch(event.target.value)}
-                className="pl-8"
+                className="min-h-11 pl-8"
+                aria-label="Cari kandidat remedial"
                 placeholder="Cari siswa..."
               />
             </div>
@@ -260,7 +319,7 @@ export default function RemedialPanel({
               candidates.map((candidate) => (
                 <label
                   key={candidate.gradeId}
-                  className="flex cursor-pointer items-center gap-3 border-b border-[#eef4f1] px-3 py-2 last:border-b-0"
+                  className="flex min-h-11 cursor-pointer items-center gap-3 border-b border-[var(--staff-line)] px-3 py-2 last:border-b-0"
                 >
                   <input
                     type="checkbox"
@@ -270,10 +329,10 @@ export default function RemedialPanel({
                     }
                   />
                   <span className="min-w-0 flex-1">
-                    <span className="block text-sm font-bold text-[#0f2e25]">
+                    <span className="block text-sm font-bold text-[var(--staff-text)]">
                       {candidate.studentName}
                     </span>
-                    <span className="block text-xs font-semibold text-[#6b8079]">
+                    <span className="block text-xs font-semibold text-[var(--staff-muted)]">
                       {candidate.nis} | {candidate.type.toUpperCase()} | nilai {candidate.score} /
                       KKTP {candidate.kktpValue} ({candidate.kktpProvenance})
                     </span>
@@ -284,75 +343,162 @@ export default function RemedialPanel({
           </div>
         </div>
 
-        <div className="space-y-3 rounded-xl border border-[#e6efea] p-3">
-          <h4 className="text-sm font-bold text-[#0f2e25]">Buat sesi remedial</h4>
+        <div className="space-y-3 rounded-xl border border-[var(--staff-line)] bg-[var(--staff-panel)] p-4">
+          <h4 className="font-bold">{step === 'questions' ? 'Tinjau soal latihan' : 'Atur remedial'}</h4>
+          {selectedCandidate && <p className="rounded-lg bg-[var(--staff-inset)] p-3 text-sm">
+            <strong>{selectedCandidate.studentName}</strong> · {className} · {subject} · Nilai awal {selectedCandidate.score} · KKTP {selectedCandidate.kktpValue}
+            {selectedGradeIds.length > 1 && ' · ' + selectedGradeIds.length + ' peserta terpilih'}
+          </p>}
+          <ol aria-label="Tahapan remedial" className="flex flex-wrap gap-3 text-sm font-semibold">
+            <li aria-current={step === 'questions' ? 'step' : undefined}>1. Tinjau soal</li>
+            <li aria-current={step === 'schedule' ? 'step' : undefined}>2. Atur waktu</li>
+          </ol>
+          {step === 'schedule' && <>
+          <p className="text-sm text-[var(--staff-muted)]">{selectedGradeIds.length} peserta · {selectedQuestionIds.length} soal. Nilai mencapai KKTP setelah lulus dan difinalisasi.</p>
+          <label className="grid gap-1 text-sm font-semibold">Judul latihan
           <Input
             value={title}
             onChange={(event) => setTitle(event.target.value)}
             placeholder="Judul sesi remedial"
-          />
-          <Input
-            type="datetime-local"
-            step={60}
-            value={dueAt}
-            onChange={(event) => setDueAt(event.target.value)}
-          />
+          /></label>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="grid gap-1 text-sm font-semibold">Waktu buka (WIB)
+              <Input type="datetime-local" step={60} value={opensAt} className="min-w-0"
+                onChange={event => setOpensAt(event.target.value)} aria-describedby="remedial-opening-help" />
+              <span id="remedial-opening-help" className="font-normal text-[var(--staff-muted)]">Kosongkan untuk buka saat diaktifkan.</span>
+            </label>
+            <label className="grid content-start gap-1 text-sm font-semibold">Waktu tutup (WIB)
+              <Input type="datetime-local" step={60} value={dueAt} min={opensAt || undefined}
+                required={Boolean(opensAt)} className="min-w-0" onChange={event => setDueAt(event.target.value)} />
+            </label>
+            <label className="grid gap-1 text-sm font-semibold">Durasi pengerjaan (menit)
+              <Input type="number" min={1} max={300} value={duration || ''} onChange={event => setDuration(Number(event.target.value))} />
+            </label>
+            <div className="text-sm">
+              <p className="font-semibold">Cara mengerjakan</p>
+              <p className="mt-2 text-[var(--staff-muted)]">Mandiri di DIIS</p>
+            </div>
+          </div>
+          <label className="grid gap-1 text-sm font-semibold">Petunjuk pengerjaan
           <textarea
             value={instructions}
             onChange={(event) => setInstructions(event.target.value)}
             maxLength={2000}
             className="min-h-20 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
             placeholder="Instruksi untuk siswa..."
-          />
-          <div className="space-y-2">
-            <div className="text-xs font-bold uppercase text-[#6b8079]">Soal dari Bank Soal</div>
-            <div className="max-h-44 overflow-y-auto rounded-lg border border-[#e6efea]">
-              {questions.length === 0 ? (
+          /></label>
+          </>}
+          {step === 'questions' && <div className="space-y-2">
+            {suggestionError && <p role="status" className="text-sm">{suggestionError}</p>}
+            {suggestion && <div className="space-y-3">
+              <section aria-label="Bukti dari ujian asal" className="space-y-1 rounded-lg bg-[var(--staff-inset)] p-3 text-sm">
+                <h5 className="font-bold">Bukti dari ujian asal</h5>
+                {suggestion.correct !== null ? <>
+                  <p>{suggestion.correct} benar · {suggestion.wrong} salah · {suggestion.partial} bernilai sebagian
+                    {suggestion.blank !== null && ' · ' + suggestion.blank + ' kosong'}</p>
+                  {Boolean(suggestion.blank) && <p className="text-[var(--staff-muted)]">Tinjau penyebab jawaban kosong sebelum menambahkan latihan.</p>}
+                </> : <p>Bukti per soal belum tersedia.</p>}
+              </section>
+              {competencies.size ? <ul aria-label="Saran per tujuan pembelajaran" className="space-y-2">
+                {[...competencies].map(([key, group]) => {
+                  const count = group.ids.filter(id => selectedQuestionIds.includes(id)).length;
+                  return <li key={key} className="rounded-lg border border-[var(--staff-line)]">
+                    <label className="flex min-h-11 cursor-pointer items-center gap-3 px-3 py-2">
+                      <input type="checkbox" disabled={Boolean(replacement)} checked={count === group.ids.length} aria-checked={count > 0 && count < group.ids.length ? 'mixed' : count > 0}
+                        onChange={() => {
+                          editedQuestions.current = true;
+                          setSelectedQuestionIds(previous => count === group.ids.length
+                            ? previous.filter(id => !group.ids.includes(id))
+                            : [...new Set([...previous, ...group.ids])]);
+                        }} />
+                      <span className="min-w-0 text-sm">
+                        <strong className="block break-words">{group.name}</strong>
+                        <span className="text-[var(--staff-muted)]">{count} dari {group.ids.length} soal dipilih</span>
+                      </span>
+                    </label>
+                  </li>;
+                })}
+              </ul> : <p className="text-sm">Pilih latihan dari Bank Soal.</p>}
+            </div>}
+            {chosenQuestions.length > 0 && <ul aria-label="Soal terpilih" className="divide-y divide-[var(--staff-line)] rounded-lg border border-[var(--staff-line)]">
+              {chosenQuestions.map(question => {
+                const reason = suggestedQuestions.get(question.id);
+                return <li key={question.id} className="flex flex-wrap items-start justify-between gap-2 p-3 text-sm">
+                  <div className="min-w-0 flex-1 basis-48"><QuestionContent body={question.body} />
+                    {reason && <p className="text-xs text-[var(--staff-muted)]">{reason.competency} · {reason.equivalent ? 'Soal setara' : 'Soal asal'} · {reason.outcome}</p>}
+                  </div>
+                  <Button id={'ganti-soal-' + question.id} type="button" variant="outline" className="min-h-11" disabled={pending} onClick={() => {
+                    setReplacement(question.id);
+                    if (questionBank.current) questionBank.current.open = true;
+                    requestAnimationFrame(() => questionBank.current?.querySelector('summary')?.focus());
+                  }}>Ganti soal</Button>
+                </li>;
+              })}
+            </ul>}
+            <details ref={questionBank} open={!competencies.size || undefined} className="rounded-lg border border-[var(--staff-line)]">
+              <summary className="min-h-11 cursor-pointer px-3 py-3 text-sm font-bold">Lihat dan ganti soal · {selectedQuestionIds.length} dipilih</summary>
+              {replacement && <p role="status" className="px-3 pb-2 text-sm">Pilih satu soal pengganti.
+                <button type="button" className="ml-2 min-h-11 underline" onClick={() => {
+                  setReplacement(null);
+                  requestAnimationFrame(() => document.getElementById('ganti-soal-' + replacement)?.focus());
+                }}>Batal mengganti</button>
+              </p>}
+              {questionOptions.length === 0 ? (
                 <div className="p-4 text-center text-xs text-muted-foreground">
                   Belum ada soal untuk mapel ini.
                 </div>
               ) : (
-                questions.map((question) => (
-                  <label
+                <div className="max-h-72 overflow-y-auto">{questionOptions.map((question) => {
+                  const suggested = suggestedQuestions.get(question.id);
+                  if (replacement) return <div key={question.id} className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--staff-line)] px-3 py-2 text-sm">
+                    <div className="min-w-0 flex-1 basis-48"><QuestionContent body={question.body} /></div>
+                    {selection.has(question.id) ? <span className="text-xs text-[var(--staff-muted)]">Sudah dipilih</span>
+                      : <Button type="button" variant="outline" className="min-h-11" disabled={pending || !selection.has(replacement)}
+                        onClick={() => {
+                          editedQuestions.current = true;
+                          setSelectedQuestionIds(previous => previous.map(id => id === replacement ? question.id : id));
+                          setReplacement(null);
+                          requestAnimationFrame(() => document.getElementById('ganti-soal-' + question.id)?.focus());
+                        }}>Gunakan soal ini</Button>}
+                  </div>;
+                  return <label
                     key={question.id}
-                    className="flex cursor-pointer gap-2 border-b border-[#eef4f1] px-3 py-2 text-xs last:border-b-0"
+                    className="flex min-h-11 cursor-pointer items-start gap-2 border-b border-[var(--staff-line)] px-3 py-2 text-sm last:border-b-0"
                   >
                     <input
                       type="checkbox"
                       checked={selectedQuestionIds.includes(question.id)}
-                      onChange={() =>
-                        toggle(question.id, selectedQuestionIds, setSelectedQuestionIds)
-                      }
+                      onChange={() => { editedQuestions.current = true; toggle(question.id, selectedQuestionIds, setSelectedQuestionIds); }}
                     />
                     <span>
-                      <span className="font-bold text-[#0f2e25]">
-                        {question.type} | {question.difficulty}
-                      </span>
-                      <div className="mt-2 text-[#6b8079]"><QuestionContent body={question.body} /></div>
+                      {suggested && <span className="block font-semibold text-[var(--staff-muted)]">
+                        {suggested.equivalent ? 'Soal setara' : 'Soal asal'} · Jawaban {suggested.outcome}
+                      </span>}
+                      <span className="block"><QuestionContent body={question.body} /></span>
                     </span>
-                  </label>
-                ))
+                  </label>;
+                })}</div>
               )}
-            </div>
+            </details>
+          </div>}
+          <div className="flex flex-wrap gap-2">
+            {step === 'schedule' && <Button type="button" variant="outline" className="min-h-11" disabled={pending}
+              onClick={() => setStep('questions')}>Kembali ke soal</Button>}
+            {step === 'questions'
+              ? <Button type="button" className="min-h-11" disabled={pending || Boolean(replacement) || !selectedGradeIds.length || !selectedQuestionIds.length}
+                onClick={() => setStep('schedule')}>Lanjut ke jadwal</Button>
+              : <>
+                <Button type="button" variant="outline" className="min-h-11" disabled={!canCreate}
+                  onClick={() => create(false)}>Simpan draf</Button>
+                <Button type="button" className="min-h-11" disabled={!canCreate}
+                  onClick={() => create(true)}>Aktifkan remedial</Button>
+              </>}
           </div>
-          <Button
-            type="button"
-            disabled={
-              pending ||
-              selectedGradeIds.length === 0 ||
-              selectedQuestionIds.length === 0 ||
-              title.trim().length < 3
-            }
-            onClick={create}
-            className="w-full"
-          >
-            Buat Draft Remedial
-          </Button>
         </div>
       </section>
 
       <section className="space-y-2">
-        <h4 className="text-sm font-bold text-[#0f2e25]">Registry remedial</h4>
+        <h4 className="font-bold">Daftar remedial</h4>
         {sessions.length === 0 ? (
           <div className="rounded-xl border border-dashed border-[#dfe9e4] p-5 text-center text-sm text-muted-foreground">
             Belum ada sesi remedial.
@@ -365,8 +511,9 @@ export default function RemedialPanel({
                   <div className="text-sm font-bold text-[#0f2e25]">{session.title}</div>
                   <div className="text-xs font-semibold text-[#6b8079]">
                     {session.teachingAssignment?.subject ?? subject} |{' '}
-                    {session.class?.name ?? className} | jatuh tempo{' '}
-                    {session.dueAt ? new Date(session.dueAt).toLocaleString('id-ID') : '-'}
+                    {session.class?.name ?? className}
+                    {session.startedAt && ' · Buka ' + new Date(session.startedAt).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' }) + ' WIB'}
+                    {session.dueAt && ' · Tutup ' + new Date(session.dueAt).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' }) + ' WIB'}
                   </div>
                 </div>
                 <Badge
@@ -378,7 +525,8 @@ export default function RemedialPanel({
                         : 'secondary'
                   }
                 >
-                  {STATUS_LABEL[session.status] ?? session.status}
+                  {session.status === 'active' && session.startedAt && +new Date(session.startedAt) > Date.now()
+                    ? 'Terjadwal' : STATUS_LABEL[session.status] ?? session.status}
                 </Badge>
               </div>
               <div className="mt-3 space-y-2">
