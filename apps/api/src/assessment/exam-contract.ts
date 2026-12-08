@@ -25,6 +25,7 @@ export const ExamListSchema = z.object({
   className: z.string().trim().min(1).max(80).optional(),
   subject: z.string().trim().min(1).max(100).optional(),
   search: z.string().trim().min(1).max(100).optional(),
+  followUp: z.literal('yes').optional(),
   sort: z.enum(['priority', 'oldest', 'newest', 'title']).optional(),
   asOf: iso.optional(),
   limit: z.coerce.number().int().min(1).max(60).default(30),

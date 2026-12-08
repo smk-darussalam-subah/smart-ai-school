@@ -33,6 +33,7 @@ const task = z.object({
   sessionStatus: z.string().optional(),
   attemptStarted: z.boolean().optional(),
   dueAt: date.nullable().optional(),
+  remedialOpensAt: date.nullable().optional(),
   examSchedule: z.object({
     opensAt: date, latestEntryAt: date, closesAt: date, durationMinutes: z.number().int().positive(),
   }).optional(),
@@ -108,7 +109,7 @@ export function readStudentTasks(
         attemptStarted: item.attemptStarted,
         purpose: item.purpose,
         sessionStatus: item.sessionStatus,
-        dueAt, examSchedule: item.examSchedule,
+        dueAt, examSchedule: item.examSchedule, remedialOpensAt: item.remedialOpensAt,
         remedialParticipant: item.remedialParticipant ?? null,
         mp: item.subject,
         title: item.title,

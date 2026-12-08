@@ -244,9 +244,10 @@ export default function AkademikWorkspace({
     session: TodayClass;
     mode: 'preview' | 'monitor' | 'analysis';
     tab: 'diag' | 'form' | 'fb';
+    inspection?: import('./TeacherFollowUpPanel').FollowUpInspection;
   } | null>(null);
   const [followSession, setFollowSession] = useState('');
-  const [remedialTarget, setRemedialTarget] = useState<{ name: string; gradeId: string; classId: string; subject: string } | null>(null);
+  const [remedialTarget, setRemedialTarget] = useState<{ name: string; gradeId: string; classId: string; subject: string; sessionId: string; studentId: string } | null>(null);
   const [penilaianPanel, setPenilaianPanel] = useState<
     'nilai' | 'sesi' | 'bank' | 'koreksi' | 'follow' | 'remedial'
   >(initialWorkflow.teacherAssessmentPanel);
@@ -255,6 +256,7 @@ export default function AkademikWorkspace({
       setPenilaianPanel(academicWorkflowPresentation(routeWorkflow).teacherAssessmentPanel);
   }, [routeWorkflow]);
   const [penilaianBankOpen, setPenilaianBankOpen] = useState(false);
+  const [followUpBank, setFollowUpBank] = useState<{ subject: string; classId: string }>();
   const [sessFlow, setSessFlow] = useState<TodayClass | null>(null);
   const [recapRefresh, setRecapRefresh] = useState(0);
   // Step "Buka Modul Ajar" dari session flow: buka ModulAjarForm DI ATAS modal sesi.
@@ -1090,15 +1092,19 @@ export default function AkademikWorkspace({
               </div>
             )}
             {penilaianPanel === 'follow' && <TeacherFollowUpPanel
-              sessions={followCards.map(c => ({id:c.assessmentSessionId,title:c.assessmentTitle,className:c.className}))}
+              sessions={followCards.map(c => ({id:c.assessmentSessionId,title:c.assessmentTitle,className:c.className,subject:c.subject}))}
               sessionId={followCard?.assessmentSessionId ?? ''} selectSession={setFollowSession}
               more={hasMoreSessions} loadingSessions={sessionLoading} loadMore={loadMoreSessions} registryError={sessionError} retryRegistry={retrySessionRegistry}
-              onInspect={monitor => { if (followCard) setPenilaian({ session: followCard, mode: monitor ? 'monitor' : 'analysis', tab: 'form' }); }}
+              refreshed={recapRefresh}
+              onBank={() => { if (followCard) setFollowUpBank({ subject: followCard.subject, classId: followCard.classId }); }}
+              onInspect={inspection => { if (followCard) setPenilaian({ session: followCard,
+                mode: ['late', 'incident', 'verify'].includes(inspection.kind) ? 'monitor' : 'analysis', tab: 'form', inspection }); }}
               onRemedial={row => { if (!followCard) return; setSelClass(followCard.classId); setSubject(followCard.subject);
                 setRemedialTarget({ ...row, classId:followCard.classId, subject:followCard.subject }); setPenilaianPanel('remedial'); }} />}
             {penilaianPanel === 'remedial' && (
               <RemedialPanel
                 key={selClass + '/' + subject + '/' + (remedialTarget?.gradeId ?? '')}
+                fromExam={remedialTarget?.classId === selClass && remedialTarget.subject === subject ? remedialTarget : undefined}
                 initialGradeId={remedialTarget?.classId === selClass && remedialTarget.subject === subject ? remedialTarget.gradeId : undefined}
                 initialSearch={remedialTarget?.classId === selClass && remedialTarget.subject === subject ? remedialTarget.name : undefined}
 
@@ -1248,6 +1254,14 @@ export default function AkademikWorkspace({
           academicYear={academicYear}
           semester={semester}
           initialMode={penilaian.mode}
+          inspection={penilaian.inspection}
+          onGradebook={() => {
+            setSelClass(penilaian.session.classId);
+            setSubject(penilaian.session.subject);
+            setPenilaianPanel('nilai');
+            setPenilaian(null);
+            setRecapRefresh(version => version + 1);
+          }}
           initialTab={penilaian.tab}
           onClose={() => {
             setPenilaian(null);
@@ -1258,14 +1272,14 @@ export default function AkademikWorkspace({
 
       {/* Modul Ajar popup dari session flow (step "Buka Modul Ajar") — DI ATAS modal sesi.
           z-50 (Dialog) > z-40 (SessionFlowModal). Modal sesi tetap terbuka di bawah. */}
-      {penilaianBankOpen && subject !== 'all' && (
+      {(followUpBank || (penilaianBankOpen && subject !== 'all')) && (
         <QuestionBankEditor
-          subject={subject}
+          subject={followUpBank?.subject ?? subject}
           sourceOptions={bankSourceOptions}
-          classId={selClass === 'all' ? undefined : selClass}
+          classId={followUpBank?.classId ?? (selClass === 'all' ? undefined : selClass)}
           academicYear={academicYear}
           semester={semester}
-          onClose={() => setPenilaianBankOpen(false)}
+          onClose={() => { setPenilaianBankOpen(false); setFollowUpBank(undefined); }}
         />
       )}
       {modulFromSession && (
