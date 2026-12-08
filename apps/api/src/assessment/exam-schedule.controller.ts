@@ -1,6 +1,7 @@
 import { BadRequestException, Body, Controller, Get, Param, ParseUUIDPipe, Post, Put, Query } from '@nestjs/common';
 import { z } from 'zod';
-import { ReviewExamFollowUpSchema, SaveExamFollowUpSchema, type ReviewExamFollowUp, type SaveExamFollowUp } from './exam-follow-up';
+import { ApproveFollowUpsSchema, FollowUpQueueGroupSchema, TeacherFollowUpGroupFilterSchema, ReviewExamFollowUpSchema, SaveExamFollowUpSchema,
+  type ApproveFollowUps, type ReviewExamFollowUp, type SaveExamFollowUp } from './exam-follow-up';
 import { AuthUser } from '@smk/auth';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Roles } from '../auth/decorators/roles.decorator';
@@ -8,9 +9,26 @@ import { ZodPipe } from '../common/pipes/zod-validation.pipe';
 import { RequirePermission } from '../permissions/decorators/require-permission.decorator';
 import { ExamCancelSchema, ExamDecision, ExamDecisionSchema, ExamIncidentInput, ExamIncidentSchema, ExamListSchema,
   ExamPlan, ExamPlanSchema, ExamPlanningDraftsSchema, ExamPlanningPackagesSchema, RescheduleExam, RescheduleExamSchema, PublishExamNowSchema, PublishRequestNowSchema, TransferDeviceSchema, type TransferDeviceInput } from './exam-contract';
+import { DirectFollowUpSchema, MixedFollowUpSchema, PublishDirectFollowUpSchema, SaveMixedFollowUpSchema,
+  type DirectFollowUp, type MixedFollowUp, type PublishDirectFollowUp, type SaveMixedFollowUp } from './exam-follow-up-planning';
 import { ExamScheduleService } from './exam-schedule.service';
 import { programStaffRoles } from './assessment-program-authority';
 import { ScheduleRequestSchema, PublishScheduleRequestSchema, ScheduleRequestPackagesQuerySchema, type ScheduleRequest } from './assessment-program-contract';
+
+const followUpSlotsQuery = z.object({
+  day: z.string().date(),
+  page: z.union([z.literal('first'), z.string().uuid()]).optional(),
+  minimumMinutes: z.coerce.number().int().min(1).max(1440).optional(),
+});
+
+function followUpCursor(after: unknown) {
+  if (after === undefined) return undefined;
+  const parts = typeof after === 'string' ? after.split('/') : [];
+  const parsed = z.tuple([z.string().datetime(), z.string().uuid(), z.string().uuid()]).safeParse(parts);
+  if (!parsed.success) throw new BadRequestException('Halaman usulan belum valid.');
+  const [date, sessionId, studentId] = parsed.data;
+  return { createdAt: new Date(date), sessionId, studentId };
+}
 
 @Controller('exam-schedule')
 export class ExamScheduleController {
@@ -125,12 +143,83 @@ export class ExamScheduleController {
   @Get('follow-ups')
   @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
   @RequirePermission('academic.schedule.edit')
-  plannerFollowUps(@CurrentUser() user: AuthUser, @Query('after') after?: string) {
-    if (!after) return this.exams.plannerFollowUps(user);
-    const parsed = z.tuple([z.string().datetime(), z.string().uuid(), z.string().uuid()]).safeParse(after.split('/'));
-    if (!parsed.success) throw new BadRequestException('Halaman usulan belum valid.');
-    const [date, sessionId, studentId] = parsed.data;
-    return this.exams.plannerFollowUps(user, { createdAt: new Date(date), sessionId, studentId });
+  plannerFollowUps(@CurrentUser() user: AuthUser, @Query('after') after?: unknown, @Query('group') group?: unknown) {
+    const cursor = followUpCursor(after);
+    if (group === undefined) return this.exams.plannerFollowUps(user, cursor);
+    const [sessionId, packageId, choice, extra] = typeof group === 'string' ? group.split('/') : [];
+    const selection = FollowUpQueueGroupSchema.safeParse({ sessionId, packageId, choice });
+    if (extra !== undefined || !selection.success) throw new BadRequestException('Kelompok usulan belum valid.');
+    return this.exams.plannerFollowUps(user, cursor, selection.data);
+  }
+
+  @Get('teacher-follow-up-groups')
+  @Roles('GURU')
+  @RequirePermission('lms.own.manage')
+  teacherFollowUpGroups(@CurrentUser() user: AuthUser, @Query('after') after?: unknown,
+    @Query('className') className?: unknown, @Query('choice') choice?: unknown) {
+    const filter = TeacherFollowUpGroupFilterSchema.safeParse({ className, choice });
+    if (!filter.success) throw new BadRequestException('Filter tindak lanjut belum valid.');
+    return this.exams.teacherFollowUpGroups(user, followUpCursor(after), filter.data);
+  }
+
+  @Get('follow-ups/slots')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  mixedSlots(@Query() query: unknown, @CurrentUser() user: AuthUser) {
+    const parsed = followUpSlotsQuery.safeParse(query);
+    if (!parsed.success) throw new BadRequestException('Tanggal, halaman, atau durasi slot belum valid.');
+    const { day, page, minimumMinutes } = parsed.data;
+    return this.exams.mixedFollowUpSlots(day, user, page, minimumMinutes);
+  }
+
+  @Post('follow-ups/mixed/preview')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  previewMixed(@Body(ZodPipe(MixedFollowUpSchema)) input: MixedFollowUp, @CurrentUser() user: AuthUser) {
+    return this.exams.previewMixedFollowUps(input, user);
+  }
+
+  @Post('follow-ups/mixed')
+  @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
+  @RequirePermission('academic.schedule.edit')
+  saveMixed(@Body(ZodPipe(SaveMixedFollowUpSchema)) input: SaveMixedFollowUp, @CurrentUser() user: AuthUser) {
+    return this.exams.saveMixedFollowUps(input, user);
+  }
+
+  @Get(':id/teacher-follow-ups/direct/slots')
+  @Roles('GURU')
+  @RequirePermission('lms.own.manage')
+  directFollowUpSlots(@Param('id', ParseUUIDPipe) id: string, @Query() query: unknown, @CurrentUser() user: AuthUser) {
+    const parsed = followUpSlotsQuery.safeParse(query);
+    if (!parsed.success) throw new BadRequestException('Tanggal atau halaman slot belum valid.');
+    return this.exams.directFollowUpSlots(id, parsed.data.day, user, parsed.data.page);
+  }
+
+  @Post(':id/teacher-follow-ups/direct/preview')
+  @Roles('GURU')
+  @RequirePermission('lms.own.manage')
+  previewDirectFollowUp(@Param('id', ParseUUIDPipe) id: string, @Body(ZodPipe(DirectFollowUpSchema)) input: DirectFollowUp,
+    @CurrentUser() user: AuthUser) { return this.exams.previewDirectFollowUp(id, input, user); }
+
+  @Post(':id/teacher-follow-ups/direct')
+  @Roles('GURU')
+  @RequirePermission('lms.own.manage')
+  publishDirectFollowUp(@Param('id', ParseUUIDPipe) id: string, @Body(ZodPipe(PublishDirectFollowUpSchema)) input: PublishDirectFollowUp,
+    @CurrentUser() user: AuthUser) { return this.exams.publishDirectFollowUp(id, input, user); }
+
+  @Get(':id/teacher-follow-ups/:studentId/remedial-suggestions')
+  @Roles('GURU')
+  @RequirePermission('lms.own.manage')
+  remedialSuggestions(@Param('id', ParseUUIDPipe) id: string, @Param('studentId', ParseUUIDPipe) studentId: string,
+    @CurrentUser() user: AuthUser) { return this.exams.remedialSuggestions(id, studentId, user); }
+
+  @Get(':id/teacher-follow-up-packages')
+  @Roles('GURU')
+  @RequirePermission('lms.own.manage')
+  followUpPackages(@Param('id', ParseUUIDPipe) id: string, @Query('after') after: string | undefined,
+    @CurrentUser() user: AuthUser) {
+    if (after && !z.string().uuid().safeParse(after).success) throw new BadRequestException('Halaman paket belum valid.');
+    return this.exams.teacherFollowUpPackages(id, user, after);
   }
 
   @Post('follow-ups/:id/:studentId/return')
@@ -140,6 +229,12 @@ export class ExamScheduleController {
     @Body(ZodPipe(ReviewExamFollowUpSchema)) input: ReviewExamFollowUp, @CurrentUser() user: AuthUser) {
     return this.exams.reviewFollowUp(id, studentId, input, user, true);
   }
+
+  @Post(':id/teacher-follow-ups/approve-group')
+  @Roles('GURU')
+  @RequirePermission('lms.own.manage')
+  approveGroup(@Param('id', ParseUUIDPipe) id: string, @Body(ZodPipe(ApproveFollowUpsSchema)) input: ApproveFollowUps,
+    @CurrentUser() user: AuthUser) { return this.exams.approveFollowUps(id, input, user); }
 
   @Post(':id/teacher-follow-ups/:studentId/withdraw')
   @Roles('GURU')
@@ -181,8 +276,10 @@ export class ExamScheduleController {
   @Post(':id/publish')
   @Roles('SUPER_ADMIN', 'WAKA_KURIKULUM')
   @RequirePermission('academic.schedule.edit')
-  publish(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser) {
-    return this.exams.publish(id, user);
+  publish(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser, @Body() body?: unknown) {
+    const parsed = z.object({ version: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict().safeParse(body ?? {});
+    if (!parsed.success) throw new BadRequestException('Versi jadwal belum valid.');
+    return this.exams.publish(id, user, undefined, undefined, parsed.data.version);
   }
 
   @Post(':id/publish-now')

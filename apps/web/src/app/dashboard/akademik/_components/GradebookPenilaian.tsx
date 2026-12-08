@@ -43,6 +43,21 @@ const COLS = [
 interface CellVal {
   id: string;
   score: number;
+  improvement?: GradeItem['examImprovement'];
+}
+
+function ExamImprovementHistory({ history }: { history: NonNullable<GradeItem['examImprovement']> }) {
+  return <details className="mt-1 rounded-md border border-[var(--staff-line,#cbd5e1)] p-1 text-left">
+    <summary className="min-h-11 cursor-pointer px-2 py-3 text-xs font-semibold">Riwayat perbaikan</summary>
+    <dl className="grid min-w-32 grid-cols-[1fr_auto] gap-x-2 gap-y-1 p-2 text-xs">
+      {([
+        ['Nilai awal', history.original], ['Nilai perbaikan', history.raw], ['KKTP', history.threshold],
+        ['Resmi saat finalisasi', history.officialAtFinalization],
+      ] as const).map(([label, score]) =>
+        <React.Fragment key={label}><dt>{label}</dt><dd className="font-bold tabular-nums">{score.toLocaleString('id-ID')}</dd></React.Fragment>)}
+    </dl>
+    <p className="px-2 pb-2 text-xs text-[var(--staff-muted)]">Dasar hasil: {(history.original + history.raw) / 2 < history.threshold ? 'batas KKTP' : 'rata-rata nilai awal dan perbaikan'}.</p>
+  </details>;
 }
 
 // Warna sel per status ketuntasan (ambang via gradeStatus = identik perilaku lama).
@@ -140,7 +155,7 @@ function PeriodGradebook({
         byStudent.set(sid, row);
       }
       const records = row.cells.get(g.type) ?? [];
-      records.push({ id: g.id, score: Number(g.score) });
+      records.push({ id: g.id, score: Number(g.score), improvement: g.examImprovement });
       row.cells.set(g.type, records);
     }
     for (const row of byStudent.values())
@@ -452,7 +467,10 @@ function PeriodGradebook({
                     return (
                       <td key={c.key} className="px-2 py-2 text-center">
                         {records?.length === 1 ? (
-                          recordEditor(records[0]!, `${c.label} ${r.name}`)
+                          <>
+                            {recordEditor(records[0]!, `${c.label} ${r.name}`)}
+                            {records[0]!.improvement && <ExamImprovementHistory history={records[0]!.improvement} />}
+                          </>
                         ) : records?.length ? (
                           <details className="min-w-28 rounded-lg border border-[#e6efea] bg-[#f9fbfa]">
                             <summary className="min-h-11 cursor-pointer px-2 py-1 text-[12px] font-bold text-[#355a4e] focus-visible:ring-2 focus-visible:ring-emerald-600">
@@ -472,7 +490,10 @@ function PeriodGradebook({
                                   <span className="text-[10px] text-[#526b62]">
                                     Catatan {index + 1}
                                   </span>
-                                  {recordEditor(cell, `${c.label} ${r.name}, catatan ${index + 1}`)}
+                                  <div>
+                                    {recordEditor(cell, `${c.label} ${r.name}, catatan ${index + 1}`)}
+                                    {cell.improvement && <ExamImprovementHistory history={cell.improvement} />}
+                                  </div>
                                 </div>
                               ))}
                             </div>

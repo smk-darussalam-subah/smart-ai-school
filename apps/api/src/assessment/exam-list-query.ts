@@ -26,6 +26,7 @@ export function examListPlan(input: ExamList, now: Date, studentIdentity?: strin
     cancelled: { cancelledAt: { not: null } },
   };
   const filters: Where[] = [];
+  if (input.followUp === 'yes') filters.push({ makeupOfSessionId: { not: null } });
   if (input.className) {
     const name = { contains: input.className, mode: 'insensitive' } as const;
     filters.push({ OR: [{ session: { class: { name } } },

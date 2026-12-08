@@ -21,7 +21,8 @@ interface ErrorResponse {
     | 'AUTHORITY_UNAVAILABLE'
     | 'EXAM_DEVICE_CHANGED'
     | 'EXAM_DEADLINE'
-    | 'EXAM_FOLLOW_UP_CHANGED';
+    | 'EXAM_FOLLOW_UP_CHANGED'
+    | 'EXAM_SLOT_PAGE_CHANGED';
 }
 
 @Catch()
@@ -56,7 +57,8 @@ export class HttpExceptionFilter implements ExceptionFilter {
           reply.header('Retry-After', '2');
         } else if (
           statusCode === HttpStatus.CONFLICT &&
-          (resp.code === 'EXAM_DEVICE_CHANGED' || resp.code === 'EXAM_DEADLINE' || resp.code === 'EXAM_FOLLOW_UP_CHANGED')
+          (resp.code === 'EXAM_DEVICE_CHANGED' || resp.code === 'EXAM_DEADLINE' ||
+            resp.code === 'EXAM_FOLLOW_UP_CHANGED' || resp.code === 'EXAM_SLOT_PAGE_CHANGED')
         ) {
           safeCode = resp.code;
         }

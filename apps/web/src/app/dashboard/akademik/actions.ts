@@ -882,6 +882,7 @@ export interface AssessmentResultsData {
     lateSubmittedAt: string | null;
     lateReviewedAt: string | null;
     lateReviewNote: string | null;
+    improvement?: { original: number; threshold: number; official: number | null; projected: number | null; sourceChanged?: true };
   }>;
   essayCorrections: AssessmentEssayCorrection[];
 }
@@ -1082,6 +1083,7 @@ export async function createRemedialSession(data: {
   title: string;
   sourceGradeIds: string[];
   questionSelections: QuestionSelectionData[];
+  opensAt?: string;
   dueAt?: string;
   instructions?: string;
   durationMinutes?: number;

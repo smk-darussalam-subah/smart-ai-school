@@ -94,12 +94,12 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json();
 }
 
-export function ExamWorkspace({ student, canAuthor, canPlan, canReadSchoolPeriod, day, startWithProgram }: {
-  student: boolean; canAuthor: boolean; canPlan: boolean; canReadSchoolPeriod?: boolean; day: string; startWithProgram?: boolean;
+export function ExamWorkspace({ student, canAuthor, canPlan, canReadSchoolPeriod, day, startWithProgram, startWithSchedule }: {
+  student: boolean; canAuthor: boolean; canPlan: boolean; canReadSchoolPeriod?: boolean; day: string; startWithProgram?: boolean; startWithSchedule?: boolean;
 }) {
   const draftFieldId = useId();
   const preparePanelId = useId();
-  const [area, setArea] = useState<'prepare' | 'schedule'>(() => !student && (canPlan || canAuthor || startWithProgram) ? 'prepare' : 'schedule');
+  const [area, setArea] = useState<'prepare' | 'schedule'>(() => !startWithSchedule && !student && (canPlan || canAuthor || startWithProgram) ? 'prepare' : 'schedule');
   const [source, setSource] = useState<PreparationSource>(startWithProgram ? 'programs' : canPlan ? 'studio' : 'requests');
   const [settings, setSettings] = useState(false);
   const [catalogVersion, setCatalogVersion] = useState(0);
@@ -469,9 +469,10 @@ export function ExamWorkspace({ student, canAuthor, canPlan, canReadSchoolPeriod
           {canPlan && <button type="button" aria-pressed={source === 'follow-ups'} className={planningMode}
             onClick={() => setSource('follow-ups')}>Tindak lanjut Guru</button>}
         </nav>
-        {canPlan && !planningDenied && source === 'follow-ups' && <ExamFollowUpInbox onPlan={prepareFollowUp}
+        {canPlan && !planningDenied && source === 'follow-ups' && <ExamFollowUpInbox day={date} onPlan={prepareFollowUp}
+          onReview={(sessionId, trigger) => { detailTrigger.current = trigger; setDetailTarget({ exam: { sessionId } }); }}
           onSchedule={opensAt => {
-            const day = planningDate.format(new Date(opensAt));
+            const day = /^\d{4}-\d{2}-\d{2}$/.test(opensAt) ? opensAt : planningDate.format(new Date(opensAt));
             setView('schedule');
             setFilterState(state => ({ ...state, schedule: defaultExamFilters(day, 'schedule') }));
             openSchedule(day);

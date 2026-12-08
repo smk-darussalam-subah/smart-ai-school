@@ -25,6 +25,7 @@ export interface GradeItem {
   academicYear: string;
   score: string; // Prisma Decimal serialized as string
   type: 'uts' | 'uh' | 'uas' | 'praktik' | 'sikap';
+  examImprovement?: { original: number; raw: number; threshold: number; officialAtFinalization: number };
   notes: string | null;
   student: StudentRef;
   assignment: {

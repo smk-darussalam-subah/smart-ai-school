@@ -32,6 +32,7 @@ import { UpdateGradeDto } from './dto/update-grade.dto';
 import { ListGradesQuery } from './dto/list-grades.dto';
 import { EVENTS, GradeSubmittedPayload } from '../events/events.types';
 import { AcademicPeriodService } from '../academic-period/academic-period.service';
+import { parseMakeupGradeSnapshot } from '../assessment/exam-makeup-grade';
 
 // ── Konstanta ─────────────────────────────────────────────────────────────────
 
@@ -110,7 +111,8 @@ export class GradeService {
     const assignmentFilter: Prisma.TeachingAssignmentWhereInput = {};
     if (query.classId) assignmentFilter.classId = query.classId;
 
-    if (isGuruOnly(user) && !user.roles.includes('WAKA_KURIKULUM')) {
+    const ownsAssignments = isGuruOnly(user) && !user.roles.includes('WAKA_KURIKULUM');
+    if (ownsAssignments) {
       // GURU: hanya nilai dari assignment yang dipegang sendiri
       const myTeacherId = await resolveTeacherId(this.prisma, user.keycloakId);
       assignmentFilter.teacherId = myTeacherId;
@@ -134,13 +136,24 @@ export class GradeService {
         where,
         skip,
         take: query.limit,
-        select: GRADE_SELECT,
+        select: { ...GRADE_SELECT, examMakeupParticipants: ownsAssignments ? {
+          where: { schedule: { session: { status: 'completed' } }, makeupGradeSnapshot: { not: Prisma.DbNull } },
+          orderBy: [{ schedule: { session: { completedAt: 'desc' } } }, { sessionId: 'asc' }],
+          select: { makeupGradeSnapshot: true }, take: 1,
+        } : undefined },
         orderBy: [{ academicYear: 'desc' }, { createdAt: 'desc' }, { id: 'asc' }],
       }),
       this.prisma.grade.count({ where }),
     ]);
 
-    return { data, total, page: query.page, limit: query.limit };
+    return { data: data.map(({ examMakeupParticipants, ...grade }) => {
+      const saved = examMakeupParticipants?.[0];
+      const history = saved ? parseMakeupGradeSnapshot(saved.makeupGradeSnapshot) : null;
+      return history?.applied ? { ...grade, examImprovement: {
+        original: history.originalScore, raw: history.applied.rawScore, threshold: history.kktp,
+        officialAtFinalization: history.applied.finalScore,
+      } } : grade;
+    }), total, page: query.page, limit: query.limit };
   }
 
   // ── create ──────────────────────────────────────────────────────────────────
