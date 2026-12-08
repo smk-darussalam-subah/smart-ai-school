@@ -222,6 +222,7 @@ export class StudentDashboardService {
             academicYear: true,
             semester: true,
             dueAt: true,
+            startedAt: true,
             examSchedule: { select: { opensAt: true, latestEntryAt: true, closesAt: true } },
             durationMinutes: true,
             instructions: true,
@@ -304,6 +305,7 @@ export class StudentDashboardService {
                 ? {
                     sessionStatus: sess.status,
                     dueAt: sess.dueAt?.toISOString() ?? null,
+                    remedialOpensAt: sess.startedAt?.toISOString() ?? null,
                     instructions: sess.instructions,
                     remedialParticipant: participant
                       ? {

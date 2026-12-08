@@ -42,6 +42,17 @@ describe('exam schedule listing and cutoff', () => {
     ] });
   });
 
+  it('filters follow-up sessions while preserving the learner-specific room query', () => {
+    const input = ExamListSchema.parse({ day: '2026-11-27', view: 'schedule', followUp: 'yes', search: 'Lab' });
+    const query = examListPlan(input, now, 'synthetic-identity');
+    expect(query.filters).toContainEqual({ makeupOfSessionId: { not: null } });
+    expect(query.filters).toContainEqual({ OR: [{ room: { contains: 'Lab', mode: 'insensitive' } },
+      { session: { title: { contains: 'Lab', mode: 'insensitive' } } },
+      { participants: { some: { roomSlot: { room: { contains: 'Lab', mode: 'insensitive' } },
+        student: { user: { keycloakId: 'synthetic-identity' } } } } }] });
+    expect(ExamListSchema.safeParse({ day: '2026-11-27', followUp: 'no' }).success).toBe(false);
+  });
+
   it('keeps a bounded server timestamp across pages and rejects reversed intervals', () => {
     const input = ExamListSchema.parse({ day: '2026-11-27', view: 'schedule',
       cursor: '54f06ab3-360b-4d53-8b20-a08cfddd4aa6', asOf: '2026-11-27T01:59:00.000Z' });

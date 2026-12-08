@@ -33,6 +33,7 @@ import AssessmentTimer from '../AssessmentTimer';
 import { getAssessmentDeviceId } from '@/lib/assessment-device';
 import type { SiswaTugas } from './siswa-types';
 import { formatExamTime, getScheduledEntry, readScheduledExamStatus } from '@/lib/scheduled-exam-entry';
+import ExamContinuationProgress from './ExamContinuationProgress';
 import { startAssessmentResponse } from '../../actions';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import {
@@ -65,6 +66,7 @@ interface AttemptState {
   startedAt: string;
   durationMinutes: number | null;
   deadlineAt?: string;
+  lockedAnswerCount?: number;
   serverNow?: string;
   revision: number;
   mutationId: string | null;
@@ -100,6 +102,7 @@ function parseAttempt(data: unknown): AttemptState | null {
     startedAt,
     durationMinutes: typeof data.durationMinutes === 'number' ? data.durationMinutes : null,
     deadlineAt: typeof data.deadlineAt === 'string' ? data.deadlineAt : undefined,
+    lockedAnswerCount: typeof data.lockedAnswerCount === 'number' && data.lockedAnswerCount > 0 ? data.lockedAnswerCount : undefined,
     serverNow: typeof data.serverNow === 'string' ? data.serverNow : undefined,
     revision:
       typeof data.revision === 'number' && Number.isInteger(data.revision) ? data.revision : 0,
@@ -243,7 +246,6 @@ export default function TaskDetailModal({ task, onClose, showToast, onOpenModule
   }, [pauseRefresh]);
   const [attempt, setAttempt] = useState<AttemptState | null>(null);
   const [answers, setAnswers] = useState<Record<string, AnswerValue>>({});
-  const [revision, setRevision] = useState(0);
   const [submittedScore, setSubmittedScore] = useState<number | null>(
     typeof task.score === 'number' ? task.score : null,
   );
@@ -261,6 +263,19 @@ export default function TaskDetailModal({ task, onClose, showToast, onOpenModule
   const [scheduleReadError, setScheduleReadError] = useState(false);
   const [scheduleRetry, setScheduleRetry] = useState(0);
   const entry = getScheduledEntry(task, serverTime, scheduleStatus);
+  const [remedialNow, setRemedialNow] = useState(() => Date.now());
+  const remedialOpens = task.remedialOpensAt ? Date.parse(task.remedialOpensAt) : null;
+  const remedialCloses = task.purpose === 'remedial' && task.dueAt ? Date.parse(task.dueAt) : null;
+  const remedialEarly = remedialOpens !== null && remedialNow < remedialOpens;
+  const remedialClosed = remedialCloses !== null && remedialNow >= remedialCloses;
+  useEffect(() => {
+    const boundary = remedialEarly ? remedialOpens : !remedialClosed ? remedialCloses : null;
+    if (boundary === null) return;
+    const timer = window.setTimeout(() => setRemedialNow(Date.now()),
+      Math.min(2_147_483_647, Math.max(1, boundary - Date.now())));
+    return () => window.clearTimeout(timer);
+  }, [remedialEarly, remedialClosed, remedialOpens, remedialCloses, remedialNow]);
+  const continuation = !scheduleReadError ? scheduleStatus?.continuation : undefined;
   const canResumeExpiredAttempt = examExpired && entry.allowed && entry.resume === true;
   const statusRequestRef = useRef<AbortController | null>(null);
   const resumeButtonRef = useRef<HTMLButtonElement>(null);
@@ -452,7 +467,6 @@ export default function TaskDetailModal({ task, onClose, showToast, onOpenModule
     revisionRef.current = nextRevision;
     mutationIdRef.current = nextMutationId;
     setAnswers(nextAnswers);
-    setRevision(nextRevision);
     const saved = persistDraft(nextAnswers, nextRevision, false);
     scheduleAutosave();
     return saved;
@@ -712,7 +726,7 @@ export default function TaskDetailModal({ task, onClose, showToast, onOpenModule
 
   const startAttempt = () => {
     if (!task.assessmentSessionId ||
-      ((!attempt || examExpiredRef.current) && (!entry.allowed || scheduleReadError || examStatusBusy))) return;
+      ((!attempt || examExpiredRef.current) && (!entry.allowed || remedialEarly || remedialClosed || scheduleReadError || examStatusBusy))) return;
     if (!isStandaloneDisplay() && document.fullscreenEnabled && !document.fullscreenElement) {
       void document.documentElement.requestFullscreen().catch(() => undefined);
     }
@@ -769,7 +783,6 @@ export default function TaskDetailModal({ task, onClose, showToast, onOpenModule
       setConfirmSubmit(false);
       setSaveState(selected.source === 'device' ? 'device' : 'server');
       setAnswers(selectedAnswers);
-      setRevision(selected.revision);
       setPendingSubmit(selected.pendingSubmit);
       setRevisionConflict(false);
       setLateReviewRequired(false);
@@ -1246,8 +1259,16 @@ export default function TaskDetailModal({ task, onClose, showToast, onOpenModule
                     </button>
                   )}
                 </>
+              ) : task.purpose === 'remedial' && (task.remedialOpensAt || task.dueAt) ? (
+                <>
+                  {task.remedialOpensAt && <p>Buka {formatExamTime(task.remedialOpensAt)}</p>}
+                  {task.dueAt && <p>Tutup {formatExamTime(task.dueAt)}</p>}
+                  {remedialEarly && <p role="status" className="font-semibold">Remedial belum dibuka.</p>}
+                  {remedialClosed && <p role="status" className="font-semibold">Waktu remedial telah berakhir.</p>}
+                </>
               ) : 'Baca petunjuk sebelum mulai. Waktu pengerjaan mengikuti ketentuan guru.'}
             </div>
+            {!attempt && continuation && <ExamContinuationProgress {...continuation} />}
             {integrityWarning && <p role="alert" className="break-words rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-sm font-semibold">
               {integrityWarning}
             </p>}
@@ -1260,15 +1281,13 @@ export default function TaskDetailModal({ task, onClose, showToast, onOpenModule
               type="button"
               ref={resumeButtonRef}
               onClick={startAttempt}
-              disabled={busy || !entry.allowed || scheduleReadError || examStatusBusy}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-sm font-extrabold text-white disabled:opacity-60"
+              disabled={busy || !entry.allowed || remedialEarly || remedialClosed || scheduleReadError || examStatusBusy}
+              className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-emerald-700 px-4 py-3 text-sm font-extrabold text-white hover:bg-emerald-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-700 dark:focus-visible:outline-sky-300 disabled:opacity-60"
             >
               {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Clock className="h-4 w-4" />}
-              {entry.resume || task.attemptStarted
+              {continuation ? 'Lanjutkan pengerjaan' : entry.resume || task.attemptStarted
                 ? 'Lanjutkan asesmen'
-                : task.attemptStarted === false
-                  ? 'Mulai asesmen'
-                  : 'Buka asesmen'}
+                : task.attemptStarted === false ? 'Mulai asesmen' : 'Buka asesmen'}
             </button>
           </div>
         ) : (
@@ -1306,11 +1325,14 @@ export default function TaskDetailModal({ task, onClose, showToast, onOpenModule
               </div>
               <div className="text-xs font-bold text-[var(--muted)]">
                 {saveState === 'saving' && 'Menyimpan...'}
-                {saveState === 'server' && `Tersimpan di server · v${revision}`}
-                {saveState === 'device' && `Tersimpan di perangkat · v${revision}`}
-                {saveState === 'queued' && `Menunggu koneksi · v${revision}`}
+                {saveState === 'server' && "Jawaban tersimpan"}
+                {saveState === 'device' && "Tersimpan di perangkat"}
+                {saveState === 'queued' && "Menunggu koneksi"}
                 {saveState === 'failed' && 'Penyimpanan perlu perhatian'}
               </div>
+              {Boolean(attempt.lockedAnswerCount) && <p className="basis-full text-xs text-[var(--muted)]">
+                <strong>{attempt.lockedAnswerCount} jawaban asal terkunci.</strong> Hanya soal tersisa yang dapat diisi.
+              </p>}
               {attempt.durationMinutes && (
                 <AssessmentTimer
                   durationMinutes={attempt.durationMinutes}
@@ -1323,7 +1345,7 @@ export default function TaskDetailModal({ task, onClose, showToast, onOpenModule
               )}
             </div>
 
-            <div className="flex flex-wrap gap-1.5">
+            {totalQuestions > 1 && <div className="flex flex-wrap gap-1.5">
               {attempt.questions.map((question, index) => {
                 const answered = answerProgress(question, answers);
                 const active = index === currentIndex;
@@ -1332,20 +1354,21 @@ export default function TaskDetailModal({ task, onClose, showToast, onOpenModule
                     key={question.id}
                     type="button"
                     onClick={() => goToQuestion(index)}
-                    className={`h-9 w-9 rounded-lg border text-xs font-extrabold ${
+                    className={`h-11 w-11 rounded-lg border text-xs font-extrabold ${
                       active
                         ? 'border-emerald-500 bg-emerald-500 text-white'
                         : answered
                           ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
                           : 'border-[var(--border)] text-[var(--muted)]'
                     }`}
+                    aria-current={active ? 'step' : undefined}
                     aria-label={`Soal ${index + 1}${answered ? ' terjawab' : ' belum terjawab'}`}
                   >
                     {index + 1}
                   </button>
                 );
               })}
-            </div>
+            </div>}
 
             {pendingPhotoIndex >= 0 && !pendingSubmit && !examExpired && (
               <div className="flex flex-wrap items-center gap-x-3 rounded-lg border border-[var(--border)] px-3 text-sm">
@@ -1404,7 +1427,7 @@ export default function TaskDetailModal({ task, onClose, showToast, onOpenModule
               </article>
             )}
 
-            {!reviewing && <div className="grid grid-cols-2 gap-2">
+            {!reviewing && totalQuestions > 1 && <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
                 onClick={() => setCurrentIndex((index) => Math.max(0, index - 1))}

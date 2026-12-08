@@ -186,11 +186,11 @@ export function ExamScheduleDetails({ exam, student, initialAction, onClose, onS
     lock.current = true;
     setBusy(true); setError('');
     const editing = mode === 'edit';
-    const publishing = mode === 'publish';
-    const action = editing ? 'reschedule' : publishing ? 'publish-now' : 'close-admission';
+    const publishing = mode === 'publish' || mode === 'read';
+    const action = editing ? 'reschedule' : mode === 'read' ? 'publish' : publishing ? 'publish-now' : 'close-admission';
     try {
       await assessmentRequest(`exam-schedule/${exam.sessionId}/${action}`, editing ? 'PUT' : 'POST', payload);
-      onSaved(editing ? 'Jadwal ujian diperbarui.' : publishing ? 'Jadwal terbit. Peserta dapat mulai ujian.'
+      onSaved(editing ? 'Jadwal ujian diperbarui.' : publishing ? 'Jadwal terbit. Peserta dapat mulai pada jam buka.'
         : 'Penerimaan jawaban ditutup. Koreksi dan finalisasi nilai tetap tersedia.',
         editing ? String(payload.opensAt).slice(0, 10) : undefined);
       onClose();
@@ -236,7 +236,8 @@ export function ExamScheduleDetails({ exam, student, initialAction, onClose, onS
   return <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
     <DialogContent className={`max-h-[85dvh] w-[calc(100%_-_1.5rem)] max-w-2xl overflow-y-auto ${examSurface}`}
       closeDisabled={busy} onCloseAutoFocus={(event) => { event.preventDefault(); restoreFocus(); }}>
-      <DialogTitle>{mode === 'publish' ? 'Terbitkan sekarang?' : 'Detail jadwal'}</DialogTitle>
+      <DialogTitle>{mode === 'publish' ? 'Terbitkan sekarang?' : detail?.makeupOfSessionId && publication === 'upcoming'
+        ? 'Periksa draf tindak lanjut' : 'Detail jadwal'}</DialogTitle>
       <DialogDescription>{detail?.session.title ?? 'Rincian sesi ujian'}</DialogDescription>
       {loading && <p role="status" className="text-sm">Memuat detail jadwal…</p>}
       {error && <p role="alert" className="text-sm text-rose-700 dark:text-rose-200">{error}</p>}
@@ -244,30 +245,51 @@ export function ExamScheduleDetails({ exam, student, initialAction, onClose, onS
         setError(''); setLoading(true); setRefresh((n) => n + 1);
       }}>Muat ulang detail</button>}
       {detail && <>
-        {mode !== 'publish' && <dl className="grid grid-cols-2 gap-3 text-sm">
-          {([
-            ['Kelas dan mapel', [detail.session.class?.name ?? (detail.session.program ? detail.session.program._count.classes + ' rombel' : ''), detail.package.subject].filter(Boolean).join(' · ')],
-            ['Status', statusLabel(getExamPhase(detail, Date.parse(detail.asOf)), {
-              ...detail, counts: { started: detail.started, done: detail.accepted, working: 0 },
-            }, student)],
-            ['Ruang', detail.room], ['Waktu buka', format(detail.opensAt)],
-            ['Batas masuk', format(detail.latestEntryAt)], ['Waktu tutup terjadwal', format(detail.closesAt)],
-            ['Durasi per peserta', detail.session.durationMinutes + ' menit'], ['Peserta', detail._count.participants],
-            ...(detail.proctors.length ? [['Proktor', detail.proctors.map(({ fullName }) => fullName).join(', ')]]
-              : []),
-            ...(detail.cohortProctor ? [['Proktor angkatan', detail.cohortProctor]] : []),
-            ...(detail.rooms.some(({ supervisor }) => supervisor) ? [['Pengawas Ruang', detail.rooms.map(({ room, supervisor }) => room + ' · ' + supervisor).join(', ')]] : []),
-            ...(detail.session.dueAt && Date.parse(detail.session.dueAt) < Date.parse(detail.closesAt)
-              ? [['Ditutup pada', format(detail.session.dueAt)]] : []),
-          ]).map(([label, value]) => <div key={label} className="min-w-0 border-b border-[var(--staff-line,var(--border,#e2e8f0))] pb-2">
-            <dt className="text-[var(--staff-muted,var(--muted,#475569))]">{label}</dt>
-            <dd className="break-words font-semibold">{value}</dd>
-          </div>)}
-        </dl>}
+        {mode !== 'publish' && <div className="grid gap-3 sm:grid-cols-2">
+          <section className="space-y-2 rounded-lg border border-[var(--staff-line)] p-3">
+            <h3 className="font-bold">Peserta dan paket</h3>
+            <dl className="grid gap-2 text-sm">
+              <div><dt>Kelas dan mapel</dt><dd className="break-words font-semibold">{[detail.session.class?.name ?? (detail.session.program ? detail.session.program._count.classes + ' rombel' : ''), detail.package.subject].filter(Boolean).join(' · ')}</dd></div>
+              <div><dt>Status</dt><dd className="font-semibold">{statusLabel(getExamPhase(detail, Date.parse(detail.asOf)), { ...detail, counts: { started: detail.started, done: detail.accepted, working: 0 } }, student)}</dd></div>
+              {!student && <div><dt>Peserta</dt><dd className="font-semibold">{detail._count.participants}</dd></div>}
+              {!student && detail.makeupOfSessionId && <div><dt>Paket soal</dt><dd className="break-words font-semibold">{detail.package.title} · v{detail.package.version}</dd></div>}
+            </dl>
+          </section>
+          <section className="space-y-2 rounded-lg border border-[var(--staff-line)] p-3">
+            <h3 className="font-bold">Waktu dan ruang</h3>
+            <dl className="grid gap-2 text-sm">
+              {([['Ruang', detail.room], ['Waktu buka', format(detail.opensAt)], ['Batas masuk', format(detail.latestEntryAt)],
+                ['Waktu tutup terjadwal', format(detail.closesAt)], ['Durasi per peserta', detail.session.durationMinutes + ' menit'],
+                ...(detail.session.dueAt && Date.parse(detail.session.dueAt) < Date.parse(detail.closesAt) ? [['Ditutup pada', format(detail.session.dueAt)]] : []),
+              ]).map(([name, value]) => <div key={name}><dt>{name}</dt><dd className="break-words font-semibold">{value}</dd></div>)}
+            </dl>
+          </section>
+          {(detail.proctors.length > 0 || detail.cohortProctor || detail.rooms.some(room => room.supervisor)) &&
+            <section className="space-y-2 rounded-lg border border-[var(--staff-line)] p-3 sm:col-span-2">
+              <h3 className="font-bold">Petugas</h3>
+              <dl className="grid gap-2 text-sm sm:grid-cols-2">
+                {detail.proctors.length > 0 && <div><dt>Proktor</dt><dd className="break-words font-semibold">{detail.proctors.map(row => row.fullName).join(', ')}</dd></div>}
+                {detail.cohortProctor && <div><dt>Proktor angkatan</dt><dd className="break-words font-semibold">{detail.cohortProctor}</dd></div>}
+                {detail.rooms.some(({ supervisor }) => supervisor) && <div><dt>Pengawas Ruang</dt><dd className="break-words font-semibold">{detail.rooms.map(({ room, supervisor }) => room + ' · ' + supervisor).join(', ')}</dd></div>}
+              </dl>
+            </section>}
+        </div>}
         {publication === 'reschedule' && mode !== 'edit' && <p role="status" className="text-sm text-amber-800 dark:text-amber-200">
           Batas masuk terlewati atau sisa waktu kurang dari durasi ujian. Atur jadwal baru.
         </p>}
+        {mode === 'read' && !student && detail.makeupOfSessionId && detail.roster.length > 0 &&
+          <details className="rounded-lg border border-[var(--staff-line)]">
+            <summary className="min-h-11 cursor-pointer px-3 py-3 text-sm font-semibold">Lihat peserta</summary>
+            <ul className="grid gap-2 border-t border-[var(--staff-line)] px-3 py-2 text-sm sm:grid-cols-2">
+              {detail.roster.map(row => <li className="break-words" key={row.id}>{row.fullName}</li>)}
+            </ul>
+          </details>}
+        {mode === 'read' && publication === 'upcoming' && detail.makeupOfSessionId && <p className="rounded-lg bg-[var(--staff-inset)] p-3 text-sm">
+          Penerbitan membuka jadwal bagi peserta. Guru memfinalisasi hasil ujian sebelum nilai resmi diperbarui.
+        </p>}
         {mode === 'read' && <div className="flex flex-wrap gap-2">
+          {publication === 'upcoming' && detail.makeupOfSessionId && <button type="button" className={primary}
+            disabled={busy} onClick={() => void perform({ version: detail.version })}>Terbitkan jadwal</button>}
           {publication === 'ready' && <button type="button" className={primary} onClick={() => { setMode('publish'); setError(''); }}>Terbitkan sekarang</button>}
           {detail.canReschedule && <button type="button" className={examControl} onClick={() => { setMode('edit'); setError(''); }}>
             {publication === 'reschedule' ? 'Atur jadwal baru' : Date.parse(detail.closesAt) <= Date.now() ? 'Jadwalkan ulang' : 'Ubah jadwal'}

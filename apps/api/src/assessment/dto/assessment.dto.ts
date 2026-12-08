@@ -122,6 +122,7 @@ export const CreateRemedialSessionSchema = z
     title: z.string().trim().min(3).max(255),
     sourceGradeIds: z.array(z.string().uuid()).min(1).max(100),
     questionSelections: QuestionSelectionListSchema,
+    opensAt: z.string().datetime({ offset: true }).optional(),
     dueAt: z.string().datetime({ offset: true }).optional(),
     instructions: z.string().trim().max(2_000).optional(),
     durationMinutes: z.number().int().min(1).max(300).optional(),
