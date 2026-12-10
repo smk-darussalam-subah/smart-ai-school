@@ -10,6 +10,7 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  Header,
   Headers,
   HttpCode,
   HttpStatus,
@@ -27,6 +28,7 @@ import {
 import { Throttle } from '@nestjs/throttler';
 import type { FastifyReply } from 'fastify';
 import { Observable } from 'rxjs';
+import { AssessmentCompletionConfirmationSchema } from './assessment-completion-plan';
 import { AuthUser } from '@smk/auth';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
@@ -151,9 +153,19 @@ export class AssessmentController {
 
   @Roles('GURU')
   @RequirePermission('lms.own.manage')
+  @Get(':id/completion-preview')
+  @Header('Cache-Control', 'no-store')
+  completionPreview(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser) {
+    return this.service.completionPreview(id, user);
+  }
+
+  @Roles('GURU')
+  @RequirePermission('lms.own.manage')
   @Patch(':id/complete')
-  completeSession(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser) {
-    return this.service.completeSession(id, user);
+  completeSession(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser, @Body() body: unknown) {
+    const confirmation = AssessmentCompletionConfirmationSchema.safeParse(body ?? {});
+    if (!confirmation.success) throw new BadRequestException('Versi pratinjau nilai belum valid.');
+    return this.service.completeSession(id, user, confirmation.data);
   }
 
   // U2 Wave 1: SISWA memulai pengerjaan — mencatat startedAt, return shuffled questions

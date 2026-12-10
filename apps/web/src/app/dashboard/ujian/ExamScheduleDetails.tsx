@@ -150,8 +150,9 @@ function RescheduleFields({ detail, onPlacement }: {
   </>;
 }
 
-export function ExamScheduleDetails({ exam, student, initialAction, onClose, onSaved, restoreFocus }: {
-  exam: Pick<Exam, 'sessionId'>; student: boolean; initialAction?: 'publish' | 'edit'; onClose: () => void; onSaved: (message: string, day?: string) => void; restoreFocus: () => void;
+export function ExamScheduleDetails({ exam, student, initialAction, onClose, onMonitor, onSaved, restoreFocus }: {
+  exam: Pick<Exam, 'sessionId'>; student: boolean; initialAction?: 'publish' | 'edit'; onClose: () => void;
+  onMonitor?: () => void; onSaved: (message: string, day?: string) => void; restoreFocus: () => void;
 }) {
   const [detail, setDetail] = useState<Detail>();
   const [mode, setMode] = useState<'read' | 'edit' | 'close' | 'publish'>('read');
@@ -288,6 +289,7 @@ export function ExamScheduleDetails({ exam, student, initialAction, onClose, onS
           Penerbitan membuka jadwal bagi peserta. Guru memfinalisasi hasil ujian sebelum nilai resmi diperbarui.
         </p>}
         {mode === 'read' && <div className="flex flex-wrap gap-2">
+          {onMonitor && <button type="button" className={examControl} onClick={onMonitor}>Pantau sesi</button>}
           {publication === 'upcoming' && detail.makeupOfSessionId && <button type="button" className={primary}
             disabled={busy} onClick={() => void perform({ version: detail.version })}>Terbitkan jadwal</button>}
           {publication === 'ready' && <button type="button" className={primary} onClick={() => { setMode('publish'); setError(''); }}>Terbitkan sekarang</button>}

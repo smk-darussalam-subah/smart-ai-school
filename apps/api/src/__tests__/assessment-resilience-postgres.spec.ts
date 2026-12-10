@@ -784,10 +784,16 @@ describePostgres('Assessment resilience PostgreSQL service integration proof', (
       expect(await prisma.grade.count({ where: { sourceAssessmentSessionId: created.id } })).toBe(
         0,
       );
-      expect(
-        (await app.inject({ method: 'PATCH', url: `${base}/${created.id}/complete`, headers }))
-          .statusCode,
-      ).toBe(200);
+      const completeUrl = `${base}/${created.id}/complete`;
+      expect((await app.inject({ method: 'PATCH', url: completeUrl, headers })).statusCode).toBe(409);
+      const preview = await app.inject({ method: 'GET', url: `${base}/${created.id}/completion-preview`, headers });
+      expect(preview.statusCode).toBe(200);
+      const { gradebook } = preview.json<{ gradebook: { version: string } }>();
+      expect(gradebook.version).toMatch(/^[a-f0-9]{64}$/);
+      const completed = await app.inject({
+        method: 'PATCH', url: completeUrl, headers, payload: { version: gradebook.version },
+      });
+      expect(completed.statusCode).toBe(200);
       const gradeUrl = `${base}/${created.id}/responses/${attempt.responseId}/grade-essay`;
       const essayId = createdQuestions[3]!;
       const grade = (score: number, expectedCriteriaScores: { r1: number } | null) =>

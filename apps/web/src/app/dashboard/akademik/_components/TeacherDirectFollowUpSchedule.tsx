@@ -8,7 +8,7 @@ const wibDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Jakarta' });
 const control = 'min-h-11 rounded-lg border border-[var(--staff-line)] px-3 py-2 text-sm font-semibold';
 const field = control + ' w-full min-w-0 bg-[var(--staff-panel)] text-[var(--staff-text)]';
 const primary = control + ' border-emerald-700 bg-emerald-700 text-white hover:bg-emerald-800 disabled:opacity-60';
-type Participant = { studentId: string; version: string; name: string };
+type Participant = { studentId: string; version: string; name: string; requiresTeacherConfirmation?: boolean };
 type Review = { version: string; room: Omit<Slot, 'agenda'> & { distributed: number; latestEntryAt: string };
   hasConflict: boolean; overCapacity: boolean; continuation: { studentId: string; savedCount: number; remainingCount: number }[] };
 const cohort = (grade: number) => ({ 10: 'X', 11: 'XI', 12: 'XII' }[grade] ?? String(grade));
@@ -23,10 +23,12 @@ export default function TeacherDirectFollowUpSchedule({ sessionId, choice, packa
   const [slotId, setSlotId] = useState('');
   const [busy, setBusy] = useState<'review' | 'publish'>();
   const [reviewed, setReviewed] = useState<{ key: string; review: Review; requestId: string }>();
-  const [staleEvidenceKey, setStaleEvidenceKey] = useState<string>();
+  const [staleVersions, setStaleVersions] = useState<ReadonlyMap<string, string>>();
   const [message, setMessage] = useState('');
   const [denied, setDenied] = useState(false);
   const [uncertain, setUncertain] = useState(false);
+  const [confirmedUnstartedKey, setConfirmedUnstartedKey] = useState<string>();
+  const [confirmationNote, setConfirmationNote] = useState({ key: '', text: '' });
   const flight = useRef(false);
   const mounted = useRef(true);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -34,12 +36,19 @@ export default function TeacherDirectFollowUpSchedule({ sessionId, choice, packa
   const slotPage = useFollowUpSlots(endpoint, day, undefined, !denied);
   const { slots } = slotPage;
   const slot = slots.find(row => row.id === slotId);
+  const needsEvidenceReload = participants.some(({ studentId, version }) => staleVersions?.get(studentId) === version);
+  const toConfirm = choice === 'absence' ? participants.filter(person => person.requiresTeacherConfirmation) : [];
+  const confirmationKey = JSON.stringify(toConfirm.map(({ studentId, version }) => [studentId, version]));
+  const confirmedUnstarted = toConfirm.length > 0 && confirmedUnstartedKey === confirmationKey;
+  const note = confirmationNote.key === confirmationKey ? confirmationNote.text : '';
   const plan = { choice, slotId, participants: participants.map(({ studentId, version }) => ({ studentId, version })),
-    ...(choice === 'absence' ? { packageId } : { confirmed }) };
+    ...(choice === 'absence' ? { packageId, ...(confirmedUnstarted && {
+      teacherConfirmedUnstarted: true, ...(note.trim() && { note: note.trim() }),
+    }) } : { confirmed }) };
   const key = JSON.stringify(plan);
   const current = reviewed?.key === key ? reviewed : undefined;
   const canReview = Boolean(slot && participants.length && participants.length <= 50
-    && (choice === 'absence' ? packageId : confirmed));
+    && (choice === 'absence' ? packageId && (!toConfirm.length || confirmedUnstarted) : confirmed));
   const review = current?.review;
   const blocked = review?.hasConflict || review?.overCapacity;
 
@@ -55,7 +64,7 @@ export default function TeacherDirectFollowUpSchedule({ sessionId, choice, packa
   }, [slotPage.reloadChanged]);
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (flight.current || !canReview || denied || slotPage.denied || blocked || staleEvidenceKey === key) return;
+    if (flight.current || !canReview || denied || slotPage.denied || blocked || needsEvidenceReload) return;
     const publish = current !== undefined;
     let keepIntent = false;
     flight.current = true;
@@ -78,7 +87,10 @@ export default function TeacherDirectFollowUpSchedule({ sessionId, choice, packa
         if (response.status < 500) {
           setUncertain(false);
           setReviewed(undefined);
-          if (response.status === 409 && choice === 'continuation') setStaleEvidenceKey(key);
+          if (response.status === 409 && (choice === 'continuation' || confirmedUnstarted)) {
+            setStaleVersions(new Map(participants.map(({ studentId, version }) => [studentId, version])));
+            keepIntent = true;
+          }
           setMessage(typeof body?.message === 'string' ? body.message : 'Rencana berubah. Periksa kembali peserta dan slot.');
           return;
         }
@@ -114,7 +126,28 @@ export default function TeacherDirectFollowUpSchedule({ sessionId, choice, packa
       <h4 ref={heading} tabIndex={-1} className="font-bold">{review ? 'Periksa jadwal akhir' : 'Pilih slot ujian'}</h4>
       <p className="text-sm text-[var(--staff-muted)]">Gunakan slot yang sudah disiapkan sekolah. Siswa dapat mulai pada jam buka setelah jadwal diterbitkan.</p>
     </div>
-    <fieldset disabled={Boolean(busy) || uncertain || staleEvidenceKey === key} className="grid gap-3 sm:grid-cols-2">
+    {toConfirm.length > 0 && <fieldset disabled={Boolean(busy) || uncertain}
+      className="rounded-lg border border-[var(--staff-line)] px-3 pb-2 text-sm">
+      <legend className="px-1 font-semibold">Konfirmasi riwayat ujian</legend>
+      <p>{toConfirm.length === 1 ? toConfirm[0]?.name : toConfirm.length + ' peserta'} belum mulai, belum mengirim, dan belum memiliki nilai resmi.</p>
+      {toConfirm.length > 1 && <details>
+        <summary className="flex min-h-11 cursor-pointer items-center">Lihat nama peserta</summary>
+        <ul className="space-y-1 pb-2">{toConfirm.map(person => <li key={person.studentId}>{person.name}</li>)}</ul>
+      </details>}
+      <label className="flex min-h-11 cursor-pointer items-center gap-2 font-semibold">
+        <input type="checkbox" checked={confirmedUnstarted} onChange={event => {
+          setConfirmedUnstartedKey(event.target.checked ? confirmationKey : undefined);
+          setReviewed(undefined);
+        }} />
+        Saya sudah memeriksa riwayat ujian peserta.
+      </label>
+      <details>
+        <summary className="min-h-11 cursor-pointer py-3">Tambahkan catatan</summary>
+        <textarea aria-label="Catatan konfirmasi Guru" className={field} maxLength={500} value={note}
+          onChange={event => setConfirmationNote({ key: confirmationKey, text: event.target.value })} />
+      </details>
+    </fieldset>}
+    <fieldset disabled={Boolean(busy) || uncertain || needsEvidenceReload} className="grid gap-3 sm:grid-cols-2">
       <label className="grid gap-1 text-sm font-semibold">Tanggal slot (WIB)
         <input type="date" className={field} value={day} onChange={event => {
           slotPage.reset(); setDay(event.target.value); setSlotId(''); setReviewed(undefined); setMessage('');
@@ -165,10 +198,10 @@ export default function TeacherDirectFollowUpSchedule({ sessionId, choice, packa
     </p>}
     {message && <p role="alert" className="text-sm">{message}</p>}
     <div className="flex flex-wrap gap-2">
-      {staleEvidenceKey === key && <button type="button" className={control} onClick={onReload}>
-        Muat ulang bukti gangguan
+      {needsEvidenceReload && <button type="button" className={control} onClick={onReload}>
+        {choice === 'continuation' ? 'Muat ulang bukti gangguan' : 'Muat ulang riwayat ujian'}
       </button>}
-      <button type="submit" className={primary} disabled={!canReview || Boolean(busy) || Boolean(blocked) || staleEvidenceKey === key}>
+      <button type="submit" className={primary} disabled={!canReview || Boolean(busy) || Boolean(blocked) || needsEvidenceReload}>
         {busy === 'publish' ? 'Menerbitkan…' : busy === 'review' ? 'Memeriksa…'
           : uncertain && current ? 'Periksa status penerbitan' : current ? 'Terbitkan jadwal' : 'Periksa jadwal'}
       </button>

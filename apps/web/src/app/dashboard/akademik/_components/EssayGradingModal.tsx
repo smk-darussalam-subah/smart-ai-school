@@ -10,11 +10,12 @@ import { useDialogReturnFocus } from '@/lib/use-dialog-return-focus';
 // GURU views essay responses for a completed session, enters per-criteria
 // scores, sees real-time weighted total, saves via gradeEssayResponse().
 
-import { useRef, useState, useTransition } from 'react';
+import { useEffect, useRef, useState, useTransition } from 'react';
 import { ClipboardPenLine, Loader2, Check, AlertTriangle, GraduationCap } from 'lucide-react';
 import clsx from 'clsx';
 import { gradeEssayResponse, type EssayRubricCriteria } from '../actions';
 import AssessmentDiscardDialog, { useAssessmentExitWarning } from './AssessmentDiscardDialog';
+import { AssessmentOutcomeContent } from './AssessmentOutcomeDialog';
 
 interface EssayQuestion {
   questionId: string;
@@ -55,8 +56,14 @@ export default function EssayGradingModal({
   const [saved, setSaved] = useState<Set<string>>(new Set());
   const [dirty, setDirty] = useState<Set<string>>(new Set());
   const [discardOpen, setDiscardOpen] = useState(false);
+  const [savedFor, setSavedFor] = useState<string>();
+  const savedHeading = useRef<HTMLHeadingElement>(null);
+  const editorHeading = useRef<HTMLHeadingElement>(null);
   const saveFlight = useRef(false);
   useAssessmentExitWarning(dirty.size > 0 || saving);
+  useEffect(() => {
+    if (savedFor) savedHeading.current?.focus();
+  }, [savedFor]);
 
   const essayQuestions = questions.filter((q) => q.rubric && q.rubric.length > 0);
   const current =
@@ -69,8 +76,13 @@ export default function EssayGradingModal({
     const response = responses[index];
     if (response) setSelectedResponseId(response.responseId);
   };
+  const closeReceipt = () => {
+    setSavedFor(undefined);
+    requestAnimationFrame(() => editorHeading.current?.focus());
+  };
   const requestClose = () => {
     if (saving || saveFlight.current || discardOpen) return;
+    if (savedFor) { closeReceipt(); return; }
     if (dirty.size > 0) setDiscardOpen(true);
     else onClose();
   };
@@ -170,8 +182,13 @@ export default function EssayGradingModal({
           criteriaScores,
           expectedCriteriaScores: confirmedScores.current[key] ?? null,
         });
-        if (!res.success) {
-          setErr(res.error ?? 'Gagal menyimpan nilai. Isian tetap tersedia.');
+        const response = res.success ? res.data : null;
+        if (response?.id !== responseId || response.sessionId !== sessionId ||
+          !Array.isArray(response.itemScores) ||
+          !response.itemScores.some((item: unknown) => item && typeof item === 'object' &&
+            'questionId' in item && item.questionId === questionId &&
+            'status' in item && item.status === 'manual_scored')) {
+          setErr(res.error ?? 'Simpan belum dapat dikonfirmasi. Periksa nilai sebelum mencoba lagi.');
           return;
         }
         confirmedScores.current[key] = criteriaScores;
@@ -182,6 +199,7 @@ export default function EssayGradingModal({
           return next;
         });
         onSaved?.(responseId, questionId);
+        setSavedFor(current?.studentName ?? 'Jawaban esai');
       } catch {
         setErr('Koneksi terputus. Isian tetap tersedia; periksa status sebelum mencoba lagi.');
       } finally {
@@ -203,7 +221,8 @@ export default function EssayGradingModal({
       >
         <DialogContent
           {...returnFocus}
-          className="z-[70] block max-h-[85dvh] w-[calc(100%-2rem)] max-w-2xl overflow-y-auto rounded-2xl bg-white p-5 shadow-xl"
+          className={clsx('z-[70] block max-h-[85dvh] w-[calc(100%-2rem)] overflow-y-auto rounded-2xl bg-[var(--staff-panel,#fff)] p-5 shadow-xl',
+            savedFor ? 'max-w-md' : 'max-w-2xl')}
           closeDisabled={saving || discardOpen}
           onEscapeKeyDown={(event) => {
             if (saving) event.preventDefault();
@@ -212,9 +231,13 @@ export default function EssayGradingModal({
             if (saving) event.preventDefault();
           }}
         >
+          {savedFor ? <AssessmentOutcomeContent
+            result={{ title: 'Koreksi tersimpan', description: 'Skor jawaban esai ini telah disimpan.' }}
+            context={savedFor} titleRef={savedHeading}
+            primary={{ label: 'Kembali ke koreksi', onClick: closeReceipt }} onClose={closeReceipt} /> : <>
           {/* Header */}
           <div className="flex items-center justify-between pr-10">
-            <DialogTitle className="flex items-center gap-2 text-[15px] font-bold text-[#0f2e25]">
+            <DialogTitle ref={editorHeading} tabIndex={-1} className="flex items-center gap-2 text-[15px] font-bold text-[#0f2e25]">
               <ClipboardPenLine className="h-[18px] w-[18px] text-emerald-600" />
               Penilaian Esai — Siswa {currentIdx + 1}/{responses.length}
             </DialogTitle>
@@ -398,6 +421,7 @@ export default function EssayGradingModal({
               Berikutnya →
             </button>
           </div>
+          </>}
         </DialogContent>
       </Dialog>
       {discardDialog}

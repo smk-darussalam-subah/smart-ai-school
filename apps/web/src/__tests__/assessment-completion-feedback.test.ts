@@ -1,6 +1,6 @@
 import {
   assessmentCompletionLabel,
-  assessmentCompletionMessage,
+  assessmentCompletionOutcome,
 } from '../app/dashboard/akademik/_components/assessment-completion-feedback';
 
 describe('assessment completion feedback follows the authoritative grade outcome', () => {
@@ -8,48 +8,42 @@ describe('assessment completion feedback follows the authoritative grade outcome
   const summary = { gradedCount: 0, pendingManualCount: 0, skippedCount: 0, gradeTarget: 'uh' };
 
   it('does not claim a sync for unanswered or pending-only sessions', () => {
-    expect(assessmentCompletionMessage({ ...base, gradingSummary: summary })).toBe(
-      'Sesi selesai. Belum ada nilai final untuk disimpan.',
-    );
-    expect(
-      assessmentCompletionMessage({
-        ...base,
-        gradingSummary: { ...summary, pendingManualCount: 1 },
-      }),
-    ).toBe('Sesi selesai. 1 jawaban menunggu koreksi.');
+    expect(assessmentCompletionOutcome({ ...base, gradingSummary: summary })).toMatchObject({
+      description: 'Belum ada nilai resmi dari sesi ini di Gradebook.', column: undefined,
+    });
+    expect(assessmentCompletionOutcome({
+      ...base, gradingSummary: { ...summary, pendingManualCount: 1 },
+    })).toMatchObject({ detail: '1 jawaban menunggu koreksi.', pending: 1, column: undefined });
   });
-  it('states saved and pending separately; a legitimate zero still counts as a saved Grade', () => {
-    expect(
-      assessmentCompletionMessage({
-        ...base,
-        gradingSummary: { ...summary, gradedCount: 3, pendingManualCount: 2 },
-      }),
-    ).toBe('Sesi selesai. 3 nilai tersimpan di Gradebook. 2 jawaban menunggu koreksi.');
-    expect(
-      assessmentCompletionMessage({ ...base, gradingSummary: { ...summary, gradedCount: 1 } }),
-    ).toBe('Sesi selesai. 1 nilai tersimpan di Gradebook.');
+  it('reports participants with an official grade separately from pending corrections', () => {
+    expect(assessmentCompletionOutcome({
+      ...base, gradingSummary: { ...summary, gradedCount: 3, pendingManualCount: 2 },
+    })).toMatchObject({ description: '3 peserta memiliki nilai UH di Gradebook.',
+      detail: '2 jawaban menunggu koreksi.', column: 'uh' });
   });
   it('does not promise a Grade for diagnostic, untargeted or remedial completion', () => {
     for (const session of [
       { type: 'diagnostik', gradeTarget: null },
-      { ...base, gradingSummary: { ...summary, gradeTarget: null } },
+      { ...base, gradeTarget: null, gradingSummary: { ...summary, gradeTarget: null } },
     ]) {
-      expect(assessmentCompletionMessage(session)).toBe(
-        'Sesi selesai. Asesmen ini tidak masuk Gradebook.',
-      );
+      expect(assessmentCompletionOutcome(session)).toMatchObject({
+        description: 'Hasil asesmen tersedia di luar Gradebook.', column: undefined,
+      });
     }
-    expect(assessmentCompletionMessage({ ...base, purpose: 'remedial' })).toContain(
-      'Tinjau hasil peserta',
-    );
+    expect(assessmentCompletionOutcome({ ...base, purpose: 'remedial' })).toMatchObject({
+      title: 'Sesi remedial ditutup', description: 'Tinjau hasil peserta untuk menetapkan nilai remedial.',
+    });
   });
   it('uses honest fallback copy when an older API omits the summary', () => {
-    expect(assessmentCompletionMessage(base)).toBe(
-      'Sesi selesai. Periksa Gradebook untuk melihat nilai terbaru.',
-    );
-    expect(assessmentCompletionMessage(undefined)).not.toContain('disinkronkan');
+    expect(assessmentCompletionOutcome(base)).toMatchObject({
+      description: 'Sesi telah ditutup. Lihat hasil peserta untuk mengetahui status nilai.', column: undefined,
+    });
+    expect(assessmentCompletionOutcome({ ...base, gradingSummary: {
+      ...summary, gradeTarget: 'uts', gradedCount: 1,
+    } }).column).toBeUndefined();
   });
   it('keeps completion action labels consistent with the session target', () => {
-    expect(assessmentCompletionLabel(base)).toBe('Selesaikan dan sinkron Gradebook');
+    expect(assessmentCompletionLabel(base)).toBe('Tutup sesi dan simpan nilai');
     for (const session of [
       { type: 'diagnostik' },
       { type: 'formatif', gradeTarget: null },

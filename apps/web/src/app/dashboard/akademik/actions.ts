@@ -895,6 +895,38 @@ export async function fetchAssessmentResults(
   return { success: true, data: r.data as AssessmentResultsData };
 }
 
+type RemedialDecisionStatus =
+  | { sessionStatus: string; decision: 'pending'; studentName: string | null }
+  | { sessionStatus: string; decision: 'accepted' | 'rejected' };
+
+/** Use the existing results authorization and project only the fields needed for review. */
+export async function fetchRemedialDecisionStatus(
+  sessionId: string,
+  responseId: string,
+): Promise<
+  | { success: true; data: RemedialDecisionStatus | null }
+  | { success: false; httpStatus?: number }
+> {
+  const result = await apiCall(`/assessment/sessions/${encodeURIComponent(sessionId)}/results`, 'GET');
+  if (!result.success) return { success: false, httpStatus: result.httpStatus };
+  const results = result.data as AssessmentResultsData;
+  const response = results.session.id === sessionId
+    ? results.responses.find(({ id }) => id === responseId)
+    : undefined;
+  const decision = response?.lateSubmissionStatus;
+  const sessionStatus = results.session.status;
+  if (decision === 'pending') {
+    return {
+      success: true,
+      data: { sessionStatus, decision, studentName: response?.name?.trim() || null },
+    };
+  }
+  return {
+    success: true,
+    data: decision === 'accepted' || decision === 'rejected' ? { sessionStatus, decision } : null,
+  };
+}
+
 /** P2 (S-01): Fetch a single assessment session with its questions (for preview mode). */
 export async function fetchAssessmentSession(
   sessionId: string,
@@ -951,6 +983,7 @@ export interface AssessmentSessionData {
   type: string;
   status: string;
   purpose?: 'regular' | 'remedial';
+  closedForWork?: boolean;
   questions: AssessmentQuestion[];
   gradeTarget?: string | null;
   gradingSummary?: {
@@ -990,6 +1023,13 @@ export interface RemedialCandidateData {
 export interface RemedialParticipantData {
   id: string;
   status: 'assigned' | 'in_progress' | 'submitted' | 'passed' | 'needs_retry' | 'cancelled';
+  responseId?: string | null;
+  lateSubmissionStatus?: 'pending' | 'accepted' | 'rejected' | null;
+  lateSubmittedAt?: string | null;
+  workDeadlineAt?: string | null;
+  workTimeExpired?: boolean;
+  needsEssay?: boolean;
+  canFinalize?: boolean;
   sourceScore: string | number;
   rawScore: number | null;
   effectiveScore: string | number | null;
@@ -1046,6 +1086,7 @@ export async function fetchRemedialSessions(params: {
   success: boolean;
   data?: { data: AssessmentSessionData[]; total: number; page: number; limit: number };
   error?: string;
+  httpStatus?: number;
 }> {
   const searchParams = new URLSearchParams();
   searchParams.set('page', String(params.page ?? 1));
@@ -1057,7 +1098,7 @@ export async function fetchRemedialSessions(params: {
   if (params.semester) searchParams.set('semester', String(params.semester));
   if (params.scope) searchParams.set('scope', params.scope);
   const r = await apiCall(`/assessment/remedials?${searchParams.toString()}`, 'GET');
-  if (!r.success) return { success: false, error: r.error };
+  if (!r.success) return { success: false, error: r.error, httpStatus: r.httpStatus };
   return {
     success: true,
     data: r.data as { data: AssessmentSessionData[]; total: number; page: number; limit: number },
@@ -1141,12 +1182,30 @@ export async function startAssessmentSession(
   return { success: true, data: r.data as AssessmentSessionData };
 }
 
-/** P2 (S-03): GURU completes a session (active → completed). */
+type CompletionImpact = 'new' | 'unchanged' | 'updated' | 'manual' | 'conflict';
+export type CompletionGradebookPreview = {
+  version: string;
+  counts: Record<CompletionImpact, number>;
+  notSubmitted: number;
+  rows: { studentId: string; name: string; kind: CompletionImpact; current: number | null; proposed: number | null; reason?: string }[];
+};
+export type AssessmentCompletionPreview = { blocker: string | null; gradebook: CompletionGradebookPreview | null };
+
+export async function fetchAssessmentCompletionPreview(sessionId: string): Promise<{
+  success: boolean; data?: AssessmentCompletionPreview; error?: string; httpStatus?: number;
+}> {
+  const result = await apiCall(`/assessment/sessions/${sessionId}/completion-preview`, 'GET');
+  if (!result.success) return { success: false, error: result.error, httpStatus: result.httpStatus };
+  return { success: true, data: result.data as AssessmentCompletionPreview };
+}
+
+/** Complete the session under the same source and roster version the teacher reviewed. */
 export async function completeAssessmentSession(
   sessionId: string,
-): Promise<{ success: boolean; data?: AssessmentSessionData; error?: string }> {
-  const r = await apiCall(`/assessment/sessions/${sessionId}/complete`, 'PATCH');
-  if (!r.success) return { success: false, error: r.error };
+  version?: string,
+): Promise<{ success: boolean; data?: AssessmentSessionData; error?: string; httpStatus?: number }> {
+  const r = await apiCall(`/assessment/sessions/${sessionId}/complete`, 'PATCH', version ? { version } : undefined);
+  if (!r.success) return { success: false, error: r.error, httpStatus: r.httpStatus };
   // Merge fresh authoritative grades into the current workspace without a browser reload.
   revalidatePath('/dashboard/akademik');
   return { success: true, data: r.data as AssessmentSessionData };

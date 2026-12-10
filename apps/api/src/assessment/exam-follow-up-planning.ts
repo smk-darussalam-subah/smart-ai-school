@@ -23,7 +23,8 @@ const directSelection = {
   participants: z.array(z.object({ studentId: uuid, version }).strict()).min(1).max(50),
 };
 export const DirectFollowUpSchema = z.discriminatedUnion('choice', [
-  z.object({ ...directSelection, choice: z.literal('absence'), packageId: uuid }).strict(),
+  z.object({ ...directSelection, choice: z.literal('absence'), packageId: uuid,
+    teacherConfirmedUnstarted: z.literal(true).optional(), note: z.string().trim().max(500).optional() }).strict(),
   z.object({ ...directSelection, choice: z.literal('continuation'), confirmed: z.literal(true) }).strict(),
 ]).refine(({ participants }) => new Set(participants.map(row => row.studentId)).size === participants.length,
   'Setiap peserta hanya dapat dipilih satu kali.');

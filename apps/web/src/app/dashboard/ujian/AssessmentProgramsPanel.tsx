@@ -6,6 +6,9 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/compone
 import { PublishNowFields } from './ExamScheduleDetails';
 import { draftPublicationNotice, examDate, examSurface, getDraftPublicationState, useExamServerClock } from './ExamScheduleList';
 import { AssessmentProfiles, ProgramProfileEditor } from './AssessmentProfiles';
+import AssessmentCompletionDialog from '../akademik/_components/AssessmentCompletionDialog';
+import AssessmentOutcomeDialog, { type AssessmentOutcome } from '../akademik/_components/AssessmentOutcomeDialog';
+import { assessmentCompletionOutcome } from '../akademik/_components/assessment-completion-feedback';
 import { AssessmentRequestError, assessmentRequest, programButton, programField, programPanel as box, programPrimary } from './assessment-program-client';
 
 type Kind = { id: string; name: string; version: number; category: string; allowsGrade: boolean };
@@ -292,17 +295,21 @@ function ScheduleForm({ sessionId, title, item, pkg, busy, run, onSaved, onCance
   </form>;
 }
 
-export function AssessmentProgramsPanel({ student, canAuthor, onPublished, part, startOpen, catalogVersion = 0, onSeeSchedule, canManageCatalog }: {
+export function AssessmentProgramsPanel({ student, canAuthor, onPublished, part, startOpen, catalogVersion = 0, onSeeSchedule, onReturnToSchedule, canManageCatalog }: {
   student: boolean; canAuthor: boolean; onPublished: (opensAt?: string) => void;
   part?: 'requests' | 'programs'; startOpen?: boolean; catalogVersion?: number;
   canManageCatalog?: boolean;
   onSeeSchedule?: (sessionId: string, opensAt: string, trigger: HTMLButtonElement) => void;
+  onReturnToSchedule?: () => void;
 }) {
   const router = useRouter();
   const [show, setShow] = useState(Boolean(part || startOpen));
   const [hydrated, setHydrated] = useState(false);
   const [options, setOptions] = useState<Options>();
   const [programs, setPrograms] = useState<Program[]>([]);
+  const [completion, setCompletion] = useState<Program>();
+  const [outcome, setOutcome] = useState<{ program: Program; result: AssessmentOutcome }>();
+  const [openResultId, setOpenResultId] = useState<string>();
   const [requests, setRequests] = useState<Request[]>([]);
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [editing, setEditing] = useState('');
@@ -339,6 +346,20 @@ export function AssessmentProgramsPanel({ student, canAuthor, onPublished, part,
     void operation().catch((failure: unknown) => setError(failure instanceof Error ? failure.message : 'Permintaan belum berhasil.'))
       .finally(() => { work.current = false; setBusy(false); });
   }, []);
+  const markCompleted = (program: Program, result?: AssessmentOutcome) => {
+    setPrograms(previous => previous.map(row => row.id === program.id
+      ? { ...row, session: { ...row.session, status: 'completed' } } : row));
+    if (result) setOutcome({ program, result });
+    else focusProgram(program.id);
+  };
+  const focusProgram = (id: string) => requestAnimationFrame(() =>
+    document.getElementById(`assessment-program-${id}`)?.focus());
+  const closeOutcome = () => {
+    if (outcome) focusProgram(outcome.program.id);
+    setOutcome(undefined);
+  };
+  const canSeeOutcome = outcome?.program.owned &&
+    (outcome.program.kind.category !== 'profile' || outcome.program.canProfile);
   useEffect(() => {
     setHydrated(true);
     if (student) return;
@@ -426,19 +447,44 @@ export function AssessmentProgramsPanel({ student, canAuthor, onPublished, part,
         setNotice('Draf tersimpan. Lengkapi rincian yang sudah diketahui untuk mengajukan jadwal.');
       }} /></details>}
       {part !== 'requests' && programs.length > 0 && <ul className="space-y-2" aria-label="Draf dan program asesmen">
-        {programs.map((row) => <li className={box} key={row.id}>
+        {programs.map((row) => <li className={box} key={row.id} id={`assessment-program-${row.id}`} tabIndex={-1}>
           <p className="font-semibold">{row.session.title}</p>
           <p className="text-sm">{row.kind.name} · {row.classes.length} rombel · {row.session.gradeTarget ? row.session.gradeTarget.toUpperCase() : 'Hasil terpisah'}</p>
           {row.session.status === 'draft' && !row.session.examSchedule &&
             row.owned && !requests.some(item => item.sessionId === row.sessionId) &&
             <button type="button" className={programButton} onClick={(event) => openSchedule(row.sessionId, event.currentTarget)}>Atur jadwal {row.session.title}</button>}
-          {row.owned && row.session.status === 'active' && row.session.examSchedule && <button type="button" className={programButton} disabled={busy} onClick={() => run(async () => {
-              await assessmentRequest('assessment-programs/' + row.id + '/complete', 'POST');
-              await reload(); setNotice('Asesmen selesai.');
-            })}>Selesaikan {row.session.title}</button>}
-          {row.owned && row.session.status === 'completed' && (row.kind.category !== 'profile' || row.canProfile) && <ProgramProfileEditor id={row.id} profile={row.canProfile} separate={!row.session.gradeTarget} />}
+          {row.owned && row.session.status === 'active' && row.session.examSchedule && <button type="button" className={programButton} disabled={busy}
+            onClick={() => {
+              if (row.session.gradeTarget) setCompletion(row);
+              else run(async () => {
+                const result = await assessmentRequest<{ id: string; status: string }>('assessment-programs/' + row.id + '/complete', 'POST');
+                if (result.id !== row.id || result.status !== 'completed')
+                  throw new Error('Status penyelesaian belum dapat dikonfirmasi. Muat ulang daftar program.');
+                markCompleted(row, { title: 'Asesmen selesai', description: 'Hasil asesmen tersedia di luar Gradebook.' });
+                await reload();
+              });
+            }}>{row.session.gradeTarget ? 'Tinjau finalisasi' : 'Selesaikan'} {row.session.title}</button>}
+          {row.owned && row.session.status === 'completed' && (row.kind.category !== 'profile' || row.canProfile) &&
+            <ProgramProfileEditor id={row.id} profile={row.canProfile} separate={!row.session.gradeTarget} openResults={openResultId === row.id} />}
         </li>)}
       </ul>}
+      {completion && <AssessmentCompletionDialog key={completion.sessionId} sessionId={completion.sessionId}
+        session={{ title: completion.session.title, type: 'sumatif', purpose: 'regular', gradeTarget: completion.session.gradeTarget }}
+        onClose={() => setCompletion(undefined)}
+        onCompleted={(completed, confirmed) => {
+          setCompletion(undefined);
+          markCompleted(completion, confirmed ? assessmentCompletionOutcome(completed) : undefined);
+          run(reload);
+        }} />}
+      {outcome && <AssessmentOutcomeDialog result={outcome.result}
+        context={`${outcome.program.session.title} · ${outcome.program.classes.length} rombel`}
+        primary={canSeeOutcome ? { label: 'Lihat hasil ujian', onClick: () => {
+          setOpenResultId(outcome.program.id);
+          closeOutcome();
+        } } : onReturnToSchedule ? { label: 'Kembali ke Jadwal dan arsip', onClick: () => {
+          setOutcome(undefined); onReturnToSchedule();
+        } } : undefined}
+        onClose={closeOutcome} />}
       {part !== 'programs' && drafts.length > 0 && <label className="grid gap-1 text-sm">Ajukan jadwal draf Studio<select className={programField} value={drafts.some(({ id }) => id === editing) ? editing : ''} onChange={(e) => openSchedule(e.target.value, e.currentTarget)}>
         <option value="">Pilih draf</option>{drafts.map((row) => <option value={row.id} key={row.id}>{row.title} · {row.class?.name}</option>)}
       </select></label>}
