@@ -16,11 +16,12 @@ const filters: Record<Filter,string> = {
   remedial: 'Remedial', absence: 'Susulan', improvement: 'Perbaikan', incident: 'Gangguan', review: 'Perlu ditinjau',
 };
 type Choice = 'absence' | 'remedial' | 'improvement' | 'continuation';
-const choiceLabel: Record<Choice, string> = { absence: 'Susulan ketidakhadiran', remedial: 'Remedial pembelajaran', improvement: 'Perbaikan resmi UTS/UAS', continuation: 'Lanjutan karena gangguan' };
+const choiceLabel: Record<Choice, string> = { absence: 'Susulan penuh', remedial: 'Remedial pembelajaran', improvement: 'Perbaikan resmi UTS/UAS', continuation: 'Lanjutan karena gangguan' };
 type Row = { studentId: string; name: string; responseId?: string | null; kind: Kind; score: number | null; gradeId: string | null;
   threshold: number | null; attendance: string | null; answeredCount: number | null; submitted: boolean; choices: Choice[]; version: string;
   lastSavedAt?: string | null; remainingCount?: number | null; savedCount?: number | null;
   attendanceRecordedAt?: string | null; incidentCount?: number; officialElsewhere?: boolean;
+  requiresTeacherConfirmation?: boolean;
   decision: { choice: Choice; createdAt: string; evidenceVersion: string; packageId?: string | null } | null;
   schedule: { publishedAt: string | null } | null; hasRemedial: boolean; returnReason: string | null };
 function needsReview(row: Row) {
@@ -29,7 +30,11 @@ function needsReview(row: Row) {
 function isDirectChoice(choice: Choice | '') {
   return choice === 'absence' || choice === 'continuation';
 }
+function allowsChoice(row: Row, choice: Choice) {
+  return row.choices.includes(choice) || (choice === 'absence' && row.requiresTeacherConfirmation && !row.schedule);
+}
 function inFilter(row: Row, filter: Filter) {
+  if (filter === 'absence') return row.kind === 'absence' || Boolean(row.requiresTeacherConfirmation) || row.decision?.choice === 'absence';
   if (filter === 'review') return needsReview(row) || ['verify', 'late', 'essay', 'review'].includes(row.kind);
   if (filter === 'improvement') return row.decision?.choice === 'improvement' || (!row.decision && row.choices.includes('improvement'));
   if (filter === 'remedial') return row.kind === 'remedial' && row.decision?.choice !== 'improvement';
@@ -90,7 +95,7 @@ export default function TeacherFollowUpPanel(props: Props) {
     !row.schedule && !row.hasRemedial) : undefined;
   const shown = useMemo(() => rows?.filter(r => (!focus || inFilter(r, focus)) &&
     r.name.toLocaleLowerCase('id').includes(search.trim().toLocaleLowerCase('id'))) ?? [], [rows, focus, search]);
-  const eligible = batch ? (rows ?? []).filter(row => !row.decision && row.choices.includes(batch.choice)) : [];
+  const eligible = batch ? (rows ?? []).filter(row => !row.decision && allowsChoice(row, batch.choice)) : [];
   const group = eligible.filter(row => batch?.ids.includes(row.studentId));
   const visibleEligible = shown.filter(row => eligible.includes(row));
   function finishDirect(published = true) {
@@ -228,9 +233,9 @@ export default function TeacherFollowUpPanel(props: Props) {
       </div>}
       <label className="grid gap-1 text-sm font-semibold">Cari siswa<input className={field} type="search" value={search} disabled={locked} onChange={e=>setSearch(e.target.value)} /></label>
       <div className="flex flex-wrap items-center justify-between gap-2"><p role="status">{shown.length} siswa sesuai pilihan</p>
-        {shown.some(row=>!row.decision && row.choices.some(choice=>choice==='absence' || choice==='improvement')) &&
+        {shown.some(row=>!row.decision && (allowsChoice(row, 'absence') || row.choices.includes('improvement'))) &&
           <button type="button" aria-expanded={Boolean(batch)} className={button} disabled={locked}
-            onClick={()=>{setSelected(null);setBatch(batch ? null : {choice:shown.some(row=>!row.decision && row.choices.includes('absence'))
+            onClick={()=>{setSelected(null);setBatch(batch ? null : {choice:shown.some(row=>!row.decision && allowsChoice(row, 'absence'))
               ? 'absence' : 'improvement',ids:[],packageId:''});}}>
             {batch ? 'Batal pilih kelompok' : 'Siapkan kelompok'}
           </button>}
@@ -264,11 +269,12 @@ export default function TeacherFollowUpPanel(props: Props) {
       </section>}
       <ul className="divide-y divide-[var(--staff-line,#cbd5e1)]">{shown.map(row => {
         const active = selected?.sessionId === sessionId && selected.studentId === row.studentId ? selected : null;
+        const canConfirm = row.requiresTeacherConfirmation && !row.schedule;
         const canOpenRemedial = row.gradeId && (row.decision?.choice === 'remedial' || row.hasRemedial);
         const pendingDirect = row.decision && isDirectChoice(row.decision.choice) && !row.schedule &&
-          !needsReview(row) && row.choices.includes(row.decision.choice);
+          !needsReview(row) && allowsChoice(row, row.decision.choice);
         const inspectKind = row.kind === 'late' || row.kind === 'essay' ? row.kind : needsReview(row) ? 'changed'
-          : row.kind === 'review' || row.kind === 'incident' || row.kind === 'verify' ? row.kind : null;
+          : row.kind === 'review' || row.kind === 'incident' || (row.kind === 'verify' && !row.requiresTeacherConfirmation) ? row.kind : null;
         return <li key={row.studentId} className="space-y-3 py-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
@@ -278,8 +284,12 @@ export default function TeacherFollowUpPanel(props: Props) {
                   onChange={event=>setBatch({...batch,ids:event.target.checked ? [...batch.ids,row.studentId]
                     : batch.ids.filter(id=>id!==row.studentId)})}/><strong>{row.name}</strong>
               </label>}
-              {(!batch || !eligible.includes(row)) && <strong>{row.name}</strong>}<p>{cases[row.kind]}</p>
-              {row.kind === 'absence' && !row.schedule && <p className="text-sm font-semibold">Tanpa nilai</p>}
+              {(!batch || !eligible.includes(row)) && <strong>{row.name}</strong>}
+              <p>{row.requiresTeacherConfirmation ? 'Belum mengerjakan ujian asal' : cases[row.kind]}</p>
+              {(row.kind === 'absence' || canConfirm) && !row.schedule && <p className="text-sm font-semibold">Tanpa nilai</p>}
+              {row.kind === 'verify' && !row.requiresTeacherConfirmation && !row.officialElsewhere && <p className="text-sm">
+                Periksa riwayat pengerjaan dan kiriman di monitor sebelum menentukan tindak lanjut.
+              </p>}
               <small className="text-[var(--staff-muted)]">Presensi {row.attendance ?? 'belum dicatat'} · {row.submitted ? 'Terkirim' : 'Belum terkirim'}
                 {row.answeredCount !== null && ' · ' + row.answeredCount + ' jawaban'}
                 {row.score !== null && ' · Nilai ' + row.score + (row.threshold !== null ? ' / KKTP ' + row.threshold : '')}</small>
@@ -294,11 +304,11 @@ export default function TeacherFollowUpPanel(props: Props) {
                 : isDirectChoice(row.decision.choice) ? 'Perlu dijadwalkan' : 'Menunggu Panitia'}</p>}
             </div>
             <div className="flex flex-wrap gap-2">
-              {!batch && (pendingDirect || (!row.decision && row.choices.length > 0)) && <button type="button" aria-expanded={Boolean(active)} className={button}
+              {!batch && (pendingDirect || (!row.decision && (row.choices.length > 0 || canConfirm))) && <button type="button" aria-expanded={Boolean(active)} className={button}
                 disabled={saving} onClick={() => setSelected(active ? null : { sessionId, studentId: row.studentId,
-                  choice: row.decision?.choice ?? (row.choices.length === 1 ? row.choices[0] ?? '' : ''), note: '',
+                  choice: row.decision?.choice ?? (canConfirm ? 'absence' : row.choices.length === 1 ? row.choices[0] ?? '' : ''), note: '',
                   packageId: row.decision?.packageId ?? '', confirmedVersion: null })}>
-                {row.kind === 'absence' ? 'Jadwalkan susulan' : row.kind === 'incident' ? 'Tinjau bukti' : 'Siapkan tindak lanjut'}
+                {canConfirm ? 'Konfirmasi dan jadwalkan susulan' : row.kind === 'absence' ? 'Jadwalkan susulan' : row.kind === 'incident' ? 'Tinjau bukti' : 'Siapkan tindak lanjut'}
               </button>}
               {canOpenRemedial && <button type="button" className={button} disabled={locked} onClick={() => props.onRemedial({ name: row.name, gradeId: row.gradeId!, sessionId, studentId: row.studentId })}>
                 Buka remedial

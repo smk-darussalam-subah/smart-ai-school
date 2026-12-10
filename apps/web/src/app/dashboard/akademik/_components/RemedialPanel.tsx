@@ -1,24 +1,30 @@
 'use client';
 import QuestionContent from '@/components/learning/QuestionContent';
 
-import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from 'react';
-import { AlertTriangle, CheckCircle2, RotateCcw, Search, XCircle } from 'lucide-react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useTransition } from 'react';
+import { AlertTriangle, CheckCircle2, ClipboardPenLine, RotateCcw, Search, XCircle } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import {
   activateRemedialSession,
   cancelRemedialSession,
   createRemedialSession,
+  fetchAssessmentResults,
   fetchQuestions,
   fetchRemedialCandidates,
+  fetchRemedialDecisionStatus,
   fetchRemedialSessions,
   finalizeRemedialParticipant,
+  reviewLateAssessmentSubmission,
   retryRemedialParticipant,
   type AssessmentSessionData,
+  type AssessmentEssayCorrection,
   type QuestionSelectionData,
   type RemedialCandidateData,
 } from '../actions';
+import EssayGradingModal from './EssayGradingModal';
 
 interface Props {
   initialSearch?: string;
@@ -38,6 +44,21 @@ interface QuestionOption {
   difficulty: string;
 }
 
+type LateReview = {
+  scope: string;
+  sessionId: string;
+  responseId: string;
+  status: 'ready' | 'unknown' | 'confirmed' | 'denied';
+  decision: 'accept' | 'reject' | '';
+  verifiedName?: string;
+  note: string;
+  message: string;
+};
+type SessionReadStatus = 'loading' | 'verified' | 'unverified' | 'denied';
+
+const accessDenied = (status?: number) => status === 401 || status === 403;
+const canReviewSession = (status?: string) => status === 'active' || status === 'completed';
+
 const STATUS_LABEL: Record<string, string> = {
   draft: 'Draft',
   active: 'Aktif',
@@ -46,13 +67,30 @@ const STATUS_LABEL: Record<string, string> = {
 };
 
 const PARTICIPANT_LABEL: Record<string, string> = {
-  assigned: 'Ditugaskan',
-  in_progress: 'Dikerjakan',
+  assigned: 'Belum mulai',
+  in_progress: 'Sedang mengerjakan',
   submitted: 'Terkirim',
   passed: 'Lulus',
   needs_retry: 'Perlu retry',
   cancelled: 'Batal',
 };
+
+function participantLabel(
+  participant: NonNullable<AssessmentSessionData['remedialParticipants']>[number],
+  sessionClosed: boolean,
+) {
+  if (participant.lateSubmissionStatus === 'pending') return 'Kiriman terlambat menunggu tinjauan';
+  if (participant.lateSubmissionStatus === 'rejected') return 'Kiriman terlambat ditolak';
+  if (participant.needsEssay) return 'Menunggu koreksi esai';
+  if (participant.status === 'in_progress' && participant.workTimeExpired) return 'Waktu pengerjaan habis';
+  if (sessionClosed && participant.status === 'assigned') return 'Tidak mengerjakan';
+  if (sessionClosed && participant.status === 'in_progress') return 'Mulai, belum ada kiriman';
+  return PARTICIPANT_LABEL[participant.status] ?? participant.status;
+}
+
+const remedialDateTime = new Intl.DateTimeFormat('id-ID', {
+  dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Jakarta',
+});
 
 function toWibIso(localValue: string): string | undefined {
   if (!localValue) return undefined;
@@ -69,10 +107,18 @@ export default function RemedialPanel({
   semester,
 }: Props) {
   const ready = subject !== 'all' && classId !== 'all';
+  const scope = JSON.stringify([academicYear, semester, classId, subject]);
   const [candidateSearch, setCandidateSearch] = useState(initialSearch ?? '');
   const [candidates, setCandidates] = useState<RemedialCandidateData[]>([]);
   const [candidateTotal, setCandidateTotal] = useState(0);
-  const [sessions, setSessions] = useState<AssessmentSessionData[]>([]);
+  const [sessionList, setSessionList] = useState<{
+    scope: string; status: SessionReadStatus; data: AssessmentSessionData[];
+  }>({ scope, status: 'loading', data: [] });
+  const [deniedSessions, setDeniedSessions] = useState<Set<string>>(() => new Set());
+  const sessions = sessionList.scope === scope
+    ? sessionList.data.filter(({ id }) => !deniedSessions.has(id)) : [];
+  const sessionStatus = sessionList.scope === scope ? sessionList.status : 'loading';
+  const sessionRequest = useRef(0);
   const [questions, setQuestions] = useState<QuestionOption[]>([]);
   const [selectedGradeIds, setSelectedGradeIds] = useState<string[]>([]);
   const [selectedQuestionIds, setSelectedQuestionIds] = useState<string[]>([]);
@@ -89,6 +135,26 @@ export default function RemedialPanel({
   const [message, setMessage] = useState('');
   const [loading, setLoading] = useState(false);
   const [pending, startTransition] = useTransition();
+  const [essay, setEssay] = useState<{ sessionId: string; items: AssessmentEssayCorrection[] } | null>(null);
+  const [reviews, setReviews] = useState<Record<string, LateReview>>({});
+  const [reviewId, setReviewId] = useState<string | null>(null);
+  const activeReview = reviewId ? reviews[reviewId] : null;
+  const currentReview = activeReview?.scope === scope ? activeReview : null;
+  const heldReviews = Object.values(reviews).filter((review) => review.scope === scope && review.status !== 'ready');
+  const reviewSession = sessions.find(({ id }) => id === currentReview?.sessionId);
+  const reviewParticipant = reviewSession?.remedialParticipants?.find(({ responseId }) =>
+    responseId === currentReview?.responseId);
+  const reviewName = sessionStatus === 'denied' ? undefined
+    : currentReview?.verifiedName ?? reviewParticipant?.student.user.fullName.trim();
+  const reviewNeedsCheck = currentReview?.status !== 'ready' || !reviewName || sessionStatus !== 'verified' ||
+    (reviewSession != null && (!canReviewSession(reviewSession.status) || reviewParticipant?.lateSubmissionStatus !== 'pending'));
+  const reviewDecisionId = useId();
+  const reviewFlight = useRef(false);
+  const reviewOpener = useRef<HTMLButtonElement | null>(null);
+  const checkStatusButton = useRef<HTMLButtonElement | null>(null);
+  const saveDecisionButton = useRef<HTMLButtonElement | null>(null);
+  const reviewFocus = useRef<'check' | 'save' | null>(null);
+  const sessionsHeading = useRef<HTMLHeadingElement | null>(null);
   const requestSeq = useRef(0);
   const targetGrade = useRef(initialGradeId);
   const [suggestion, setSuggestion] = useState<{ rows: Array<QuestionOption & {
@@ -130,10 +196,54 @@ export default function RemedialPanel({
     [selectedQuestionIds],
   );
 
+  const denySessionRead = useCallback(() => {
+    ++sessionRequest.current;
+    ++requestSeq.current;
+    setSessionList({ scope, status: 'denied', data: [] });
+    setCandidates([]);
+    setCandidateTotal(0);
+    setCandidateSearch('');
+    setSelectedGradeIds([]);
+    setSuggestion(null);
+    setEssay(null);
+    setLoading(false);
+    setReviews((previous) => Object.fromEntries(Object.entries(previous).map(([id, review]) => [
+      id, review.scope === scope
+        ? { ...review, status: review.status === 'ready' ? 'unknown' : review.status,
+            decision: '', verifiedName: undefined, note: '', message: 'Akses baca ditolak. Cek status setelah akses dipulihkan.' }
+        : review,
+    ])));
+  }, [scope]);
+
+  const loadSessions = useCallback(async () => {
+    const requestId = ++sessionRequest.current;
+    setSessionList((last) => last.scope === scope && last.status === 'denied'
+      ? last : { scope, status: 'loading', data: last.scope === scope ? last.data : [] });
+    try {
+      const result = await fetchRemedialSessions({
+        scope: 'own', classId, subject, academicYear, semester, limit: 50,
+      });
+      if (requestId !== sessionRequest.current) return null;
+      if (accessDenied(result.httpStatus)) {
+        denySessionRead();
+        return 'denied';
+      } else if (result.success && Array.isArray(result.data?.data)) {
+        setSessionList({ scope, status: 'verified', data: result.data.data });
+        return true;
+      }
+    } catch {
+      // Keep the last verified list visible while its actions are paused.
+    }
+    if (requestId === sessionRequest.current) {
+      setSessionList((last) => last.scope === scope && last.status === 'denied'
+        ? last : { scope, status: 'unverified', data: last.scope === scope ? last.data : [] });
+    }
+    return false;
+  }, [academicYear, classId, denySessionRead, scope, semester, subject]);
+
   const refresh = useCallback(async () => {
     if (!ready) {
       setCandidates([]);
-      setSessions([]);
       setQuestions([]);
       return;
     }
@@ -142,7 +252,7 @@ export default function RemedialPanel({
     setLoading(true);
     setError('');
     try {
-      const [candidateRes, sessionRes, questionRes] = await Promise.all([
+      const [candidateRes, questionRes] = await Promise.all([
         fetchRemedialCandidates({
           classId,
           subject,
@@ -151,19 +261,11 @@ export default function RemedialPanel({
           search: candidateSearch,
           limit: 50,
         }),
-        fetchRemedialSessions({
-          scope: 'own',
-          classId,
-          subject,
-          academicYear,
-          semester,
-          limit: 50,
-        }),
         fetchQuestions(subject, { limit: 50 }),
+        loadSessions(),
       ]);
       if (requestSeq.current !== requestId) return;
       if (!candidateRes.success) setError(candidateRes.error ?? 'Gagal memuat kandidat remedial.');
-      if (!sessionRes.success) setError(sessionRes.error ?? 'Gagal memuat sesi remedial.');
       if (!questionRes.success) setError(questionRes.error ?? 'Gagal memuat Bank Soal.');
       setCandidates(candidateRes.data?.data ?? []);
       setCandidateTotal(candidateRes.data?.total ?? 0);
@@ -172,7 +274,6 @@ export default function RemedialPanel({
         targetGrade.current = undefined;
         if (candidateRes.data?.data.some(candidate => candidate.gradeId === target)) setSelectedGradeIds([target]);
       }
-      setSessions(sessionRes.data?.data ?? []);
       const questionData =
         (questionRes.data as { data?: QuestionOption[] } | undefined)?.data ?? [];
       setQuestions(questionData);
@@ -181,7 +282,7 @@ export default function RemedialPanel({
     } finally {
       if (requestSeq.current === requestId) setLoading(false);
     }
-  }, [academicYear, candidateSearch, classId, ready, semester, subject]);
+  }, [academicYear, candidateSearch, classId, loadSessions, ready, semester, subject]);
 
   useEffect(() => {
     const timer = setTimeout(
@@ -199,6 +300,13 @@ export default function RemedialPanel({
     setTitle(subject !== 'all' ? `Remedial ${subject} ${className}` : '');
     setMessage('');
   }, [className, classId, subject]);
+
+  useEffect(() => {
+    if (pending || !currentReview || !reviewFocus.current) return;
+    const target = reviewFocus.current === 'check' ? checkStatusButton.current : saveDecisionButton.current;
+    target?.focus();
+    reviewFocus.current = null;
+  }, [currentReview, pending]);
 
   const toggle = (value: string, current: string[], setter: (next: string[]) => void) => {
     setter(
@@ -219,6 +327,154 @@ export default function RemedialPanel({
       await refresh();
     });
   };
+
+  function openEssay(sessionId: string, responseId: string) {
+    setError('');
+    startTransition(async () => {
+      try {
+        const result = await fetchAssessmentResults(sessionId);
+        if (!result.success || result.data?.session.id !== sessionId) {
+          setError(result.error ?? 'Koreksi esai belum dapat dibuka.');
+          return;
+        }
+        const items = result.data.essayCorrections.filter((item) =>
+          item.responseId === responseId && item.status === 'manual_pending');
+        if (!items.length) {
+          await refresh();
+          setMessage('Status koreksi sudah berubah. Periksa kembali baris peserta.');
+          return;
+        }
+        if (items.some((item) => !item.rubric.length)) {
+          setError('Ada soal esai tanpa rubrik pada sesi ini. Minta bantuan sebelum memfinalisasi.');
+        }
+        const supported = items.filter((item) => item.rubric.length > 0);
+        if (supported.length) setEssay({ sessionId, items: supported });
+      } catch {
+        setError('Koreksi esai belum dapat dimuat. Coba lagi.');
+      }
+    });
+  }
+
+  function updateReview(id: string, changes: Partial<Pick<LateReview, 'status' | 'decision' | 'verifiedName' | 'note' | 'message'>>) {
+    setReviews((previous) => previous[id] ? { ...previous, [id]: { ...previous[id], ...changes } } : previous);
+  }
+
+  function removeReview(id: string) {
+    setReviews((previous) => {
+      const next = { ...previous };
+      delete next[id];
+      return next;
+    });
+    setReviewId(null);
+  }
+
+  async function checkLateReview(target: LateReview) {
+    const { responseId } = target;
+    const result = await fetchRemedialDecisionStatus(target.sessionId, responseId).catch(() => null);
+    if (result && !result.success && accessDenied(result.httpStatus)) {
+      setDeniedSessions((previous) => new Set(previous).add(target.sessionId));
+      denySessionRead();
+      reviewFocus.current = 'check';
+      return;
+    }
+    const status = result?.success ? result.data : null;
+    const unavailable = (result?.success && !status) || (result && !result.success && result.httpStatus === 404);
+    if (result?.success && status) {
+      setDeniedSessions((previous) => {
+        if (!previous.has(target.sessionId)) return previous;
+        const next = new Set(previous);
+        next.delete(target.sessionId);
+        return next;
+      });
+    }
+    const listStatus = status || unavailable ? await loadSessions() : null;
+    if (listStatus === 'denied') {
+      reviewFocus.current = 'check';
+      return;
+    }
+    const saved = status?.decision;
+    if (saved === 'accepted' || saved === 'rejected') {
+      setMessage(saved === 'accepted'
+        ? 'Kiriman terlambat tercatat diterima untuk dinilai.'
+        : 'Kiriman terlambat tercatat ditolak.');
+      reviewOpener.current = null;
+      removeReview(responseId);
+      return;
+    }
+    const pendingName = status?.decision === 'pending' ? status.studentName?.trim() : undefined;
+    if ((target.status === 'unknown' || target.status === 'ready') && pendingName &&
+      canReviewSession(status?.sessionStatus) && listStatus === true) {
+      updateReview(responseId, {
+        status: 'ready', verifiedName: pendingName,
+        message: 'Kiriman masih menunggu tinjauan. Periksa pilihan sebelum menyimpan.',
+      });
+      reviewFocus.current = 'save';
+      return;
+    }
+    updateReview(responseId, {
+      status: target.status === 'ready' ? 'unknown' : target.status,
+      verifiedName: undefined,
+      message: unavailable
+        ? 'Kiriman ini tidak tersedia. Pemeriksaan tetap terbuka untuk peserta lain.'
+        : !status ? 'Status belum dapat dibaca. Cek status lagi sebelum menyimpan.'
+        : target.status === 'denied' ? 'Izin simpan ditolak. Muat ulang halaman setelah izin dipulihkan.'
+        : saved === 'pending' && !pendingName ? 'Nama siswa belum terverifikasi. Cek status sebelum menyimpan.'
+        : 'Keputusan belum terkonfirmasi. Cek status lagi.',
+    });
+    reviewFocus.current = 'check';
+  }
+
+  function verifyLateReview() {
+    if (!currentReview || !reviewNeedsCheck || reviewFlight.current) return;
+    reviewFlight.current = true;
+    startTransition(async () => {
+      try {
+        await checkLateReview(currentReview);
+      } finally {
+        reviewFlight.current = false;
+      }
+    });
+  }
+
+  function closeLateReview() {
+    if (reviewFlight.current || !currentReview) return;
+    if (currentReview.status === 'ready' && !reviewNeedsCheck) removeReview(currentReview.responseId);
+    else {
+      if (currentReview.status === 'ready') updateReview(currentReview.responseId, { status: 'unknown', verifiedName: undefined });
+      reviewOpener.current = null;
+      setReviewId(null);
+    }
+  }
+
+  function submitLateReview() {
+    const note = currentReview?.note.trim() ?? '';
+    if (!currentReview || reviewNeedsCheck || !currentReview.decision || note.length < 3 || reviewFlight.current) return;
+    const { sessionId, responseId, decision } = currentReview;
+    reviewFlight.current = true;
+    ++sessionRequest.current;
+    setSessionList((last) => ({ ...last, status: 'unverified' }));
+    updateReview(responseId, { status: 'unknown', verifiedName: undefined, message: '' });
+    setMessage('');
+    startTransition(async () => {
+      try {
+        const result = await reviewLateAssessmentSubmission(sessionId, responseId, { decision, note });
+        if (!result.success) {
+          updateReview(responseId, accessDenied(result.httpStatus)
+            ? { status: 'denied', message: 'Izin simpan ditolak. Cek status untuk melihat keputusan yang tercatat.' }
+            : { message: 'Hasil penyimpanan belum dapat dipastikan. Cek status terlebih dahulu.' });
+          reviewFocus.current = 'check';
+          return;
+        }
+        updateReview(responseId, { status: 'confirmed' });
+        await checkLateReview({ ...currentReview, status: 'confirmed' });
+      } catch {
+        updateReview(responseId, { message: 'Hasil penyimpanan belum dapat dipastikan. Cek status terlebih dahulu.' });
+        reviewFocus.current = 'check';
+      } finally {
+        reviewFlight.current = false;
+      }
+    });
+  }
 
   const create = (activateNow: boolean) => {
     run(async () => {
@@ -288,7 +544,7 @@ export default function RemedialPanel({
         </p>
       )}
 
-      <section className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+      {sessionStatus !== 'denied' && <section className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
         <div className="min-w-0 space-y-3 rounded-xl border border-[var(--staff-line)] bg-[var(--staff-panel)] p-4">
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
             <div>
@@ -495,12 +751,38 @@ export default function RemedialPanel({
               </>}
           </div>
         </div>
-      </section>
+      </section>}
 
       <section className="space-y-2">
-        <h4 className="font-bold">Daftar remedial</h4>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h4 ref={sessionsHeading} tabIndex={-1} className="font-bold">Daftar remedial</h4>
+          <Button type="button" variant="outline" className="min-h-11" disabled={sessionStatus === 'loading' || pending}
+            onClick={() => void loadSessions()}>Muat ulang sesi</Button>
+        </div>
+        {sessionStatus === 'loading' && <p role="status" className="text-sm">Memuat sesi remedial…</p>}
+        {sessionStatus === 'unverified' && <p role="status" className="text-sm">
+          Status sesi belum terverifikasi. Muat ulang sesi untuk memeriksa data terbaru.
+        </p>}
+        {sessionStatus === 'denied' && <p role="status" className="text-sm">
+          Akses baca daftar remedial ditolak. Muat ulang sesi setelah akses dipulihkan.
+        </p>}
+        {heldReviews.filter(({ responseId }) => responseId !== reviewId).map(({ sessionId, responseId }, index) => {
+          const participant = sessions.find(({ id }) => id === sessionId)?.remedialParticipants
+            ?.find((row) => row.responseId === responseId);
+          return <div key={responseId} className="flex flex-wrap items-center gap-2">
+            {participant && <span className="text-sm">{participant.student.user.fullName}</span>}
+            <Button type="button" variant="outline" className="min-h-11" disabled={pending}
+              onClick={(event) => {
+                reviewOpener.current = event.currentTarget;
+                reviewFocus.current = 'check';
+                setReviewId(responseId);
+              }}>
+              Lanjutkan cek status keputusan{heldReviews.length > 1 ? ` ${index + 1}` : ''}
+            </Button>
+          </div>;
+        })}
         {sessions.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-[#dfe9e4] p-5 text-center text-sm text-muted-foreground">
+          sessionStatus === 'verified' && <div className="rounded-xl border border-dashed border-[#dfe9e4] p-5 text-center text-sm text-muted-foreground">
             Belum ada sesi remedial.
           </div>
         ) : (
@@ -542,15 +824,39 @@ export default function RemedialPanel({
                       <div className="font-semibold text-[#6b8079]">
                         sumber {Number(participant.sourceScore)} | hasil{' '}
                         {participant.rawScore ?? '-'} | KKTP {Number(participant.kktpValue)} |{' '}
-                        {PARTICIPANT_LABEL[participant.status] ?? participant.status}
+                        {participantLabel(participant, session.closedForWork === true)}
                       </div>
+                      {participant.status === 'in_progress' && participant.workDeadlineAt && (
+                        <div>Tenggat peserta {remedialDateTime.format(new Date(participant.workDeadlineAt))} WIB</div>
+                      )}
                     </div>
                     <div className="flex flex-wrap gap-1.5">
-                      {participant.status === 'submitted' && (
+                      {participant.lateSubmissionStatus === 'pending' && participant.responseId &&
+                        canReviewSession(session.status) && !reviews[participant.responseId] && (
+                        <Button variant="outline" className="min-h-11"
+                          disabled={pending || sessionStatus !== 'verified' || currentReview !== null} onClick={(event) => {
+                          reviewOpener.current = event.currentTarget;
+                          const responseId = participant.responseId!;
+                          setReviews((previous) => ({ ...previous, [responseId]: {
+                            scope, sessionId: session.id, responseId, status: 'ready', decision: '', note: '', message: '',
+                          } }));
+                          setReviewId(responseId);
+                        }}>
+                          Tinjau kiriman
+                        </Button>
+                      )}
+                      {participant.status === 'submitted' && participant.needsEssay && participant.responseId && (
+                        <Button variant="outline" className="min-h-11" disabled={pending || sessionStatus !== 'verified'}
+                          onClick={() => openEssay(session.id, participant.responseId!)}>
+                          <ClipboardPenLine aria-hidden className="mr-1.5 h-4 w-4" />
+                          Koreksi esai
+                        </Button>
+                      )}
+                      {participant.status === 'submitted' && participant.canFinalize && (
                         <Button
                           size="sm"
                           variant="outline"
-                          disabled={pending}
+                          disabled={pending || sessionStatus !== 'verified'}
                           onClick={() =>
                             run(
                               () => finalizeRemedialParticipant(session.id, participant.id),
@@ -566,7 +872,7 @@ export default function RemedialPanel({
                         <Button
                           size="sm"
                           variant="outline"
-                          disabled={pending}
+                          disabled={pending || sessionStatus !== 'verified'}
                           onClick={() =>
                             run(
                               () =>
@@ -595,7 +901,7 @@ export default function RemedialPanel({
                 {session.status === 'draft' && (
                   <Button
                     size="sm"
-                    disabled={pending}
+                    disabled={pending || sessionStatus !== 'verified'}
                     onClick={() =>
                       run(() => activateRemedialSession(session.id), 'Sesi remedial diaktifkan.')
                     }
@@ -607,7 +913,7 @@ export default function RemedialPanel({
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={pending}
+                    disabled={pending || sessionStatus !== 'verified'}
                     onClick={() =>
                       run(
                         () => cancelRemedialSession(session.id, 'Dibatalkan dari panel remedial'),
@@ -624,6 +930,84 @@ export default function RemedialPanel({
           ))
         )}
       </section>
+
+      {currentReview && (
+        <Dialog open onOpenChange={(open) => {
+          if (!open) closeLateReview();
+        }}>
+          <DialogContent className="max-h-[85dvh] w-[calc(100%-2rem)] max-w-md overflow-y-auto"
+            closeDisabled={pending}
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              const opener = reviewOpener.current;
+              (opener?.isConnected ? opener : sessionsHeading.current)?.focus();
+            }}
+            onInteractOutside={(event) => event.preventDefault()}>
+            <DialogTitle>Tinjau kiriman terlambat</DialogTitle>
+            <DialogDescription className="break-words">
+              {reviewName && <>
+                <strong>{reviewName}</strong>
+                {reviewParticipant?.lateSubmittedAt && ' · ' + remedialDateTime.format(new Date(reviewParticipant.lateSubmittedAt)) + ' WIB'}.
+                {' '}
+              </>}
+              Konfirmasikan secara lisan, lalu catat alasan keputusan.
+            </DialogDescription>
+            <form className="space-y-3" onSubmit={(event) => {
+              event.preventDefault();
+              submitLateReview();
+            }}>
+              <div>
+                <label htmlFor={reviewDecisionId} className="block text-sm font-semibold">Keputusan</label>
+                <select id={reviewDecisionId} className="mt-1 min-h-11 w-full rounded-md border bg-background px-2"
+                  disabled={pending || reviewNeedsCheck} required value={currentReview.decision}
+                  onChange={(event) => {
+                    const value = event.currentTarget.value;
+                    updateReview(currentReview.responseId, { decision: value === 'accept' || value === 'reject' ? value : '' });
+                  }}>
+                  <option value="">Pilih keputusan</option>
+                  <option value="accept">Terima untuk dinilai</option>
+                  <option value="reject">Tolak kiriman</option>
+                </select>
+              </div>
+              <label className="block text-sm font-semibold">
+                Catatan keputusan
+                <textarea className="mt-1 block w-full rounded-md border bg-background p-2"
+                  value={currentReview.note} onChange={(event) => updateReview(currentReview.responseId, { note: event.target.value })}
+                  rows={3} maxLength={500} disabled={pending || reviewNeedsCheck} required />
+              </label>
+              {currentReview.message && <p role="status" className="text-sm">{currentReview.message}</p>}
+              <div className="flex flex-wrap justify-end gap-2">
+                <Button type="button" variant="outline" className="min-h-11" disabled={pending}
+                  onClick={closeLateReview}>{reviewNeedsCheck ? 'Tutup' : 'Batal'}</Button>
+                {reviewNeedsCheck && <Button ref={checkStatusButton} type="button" className="min-h-11"
+                  disabled={pending} onClick={verifyLateReview}>Cek status</Button>}
+                <Button ref={saveDecisionButton} type="submit" className="min-h-11"
+                  variant={reviewNeedsCheck ? 'outline' : 'default'}
+                  disabled={pending || reviewNeedsCheck || !currentReview.decision || currentReview.note.trim().length < 3}>
+                  Simpan keputusan
+                </Button>
+              </div>
+            </form>
+          </DialogContent>
+        </Dialog>
+      )}
+      {essay && (
+        <EssayGradingModal
+          sessionId={essay.sessionId}
+          questions={essay.items.map(({ questionId, body, rubric }) => ({ questionId, body, rubric }))}
+          responses={[{
+            responseId: essay.items[0]!.responseId,
+            studentName: essay.items[0]!.studentName,
+            nis: essay.items[0]!.nis,
+            answers: Object.fromEntries(essay.items.map(({ questionId, answer }) => [questionId, answer])),
+            documents: Object.fromEntries(essay.items.flatMap(({ questionId, answerDocument }) =>
+              answerDocument ? [[questionId, answerDocument]] : [])),
+            photoIds: Object.fromEntries(essay.items.flatMap(({ questionId, answerPhotoIds }) =>
+              answerPhotoIds ? [[questionId, answerPhotoIds]] : [])),
+          }]}
+          onClose={() => { setEssay(null); void refresh(); }}
+        />
+      )}
 
       {selectedQuestionIds.length === 0 && (
         <div className="flex gap-2 rounded-lg bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-700">

@@ -237,6 +237,8 @@ Dashboard Node.js jalan. ⚠️ Dashboard PostgreSQL/Redis butuh `postgres-expor
 
 → Lihat `.tasks/current.md` (hanya pointer; status resmi tetap di file ini)
 
+- DIIS-P12 · Pantau Ujian dan pratinjau Gradebook · diuji lokal, menunggu review independen. [Bukti dan batas verifikasi](done/DIIS-P12-DONE.md)
+
 ---
 
 ## ✅ BLOCKING — Audit Fix dari Laporan System Analyst (26 Mei 2026) — SEMUA CLOSED

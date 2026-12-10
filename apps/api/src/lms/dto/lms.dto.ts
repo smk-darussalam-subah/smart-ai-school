@@ -7,7 +7,10 @@ export const CreateLmsModuleSchema = z.object({
   title: z.string().trim().min(3).max(255),
   tp: z.string().trim().max(50).nullish(),
   jpAllocation: z.coerce.number().int().min(1).max(40).nullish(),
-  kktp: z.coerce.number().int().min(0).max(100).default(75),
+  kktp: z.preprocess(
+    (value) => typeof value === 'string' && value.trim() !== '' ? Number(value) : value,
+    z.number().int().min(0).max(100).optional(),
+  ),
   content: z.string().trim().max(200_000).nullish(),
   classId: z.string().uuid().nullish(),
   rppId: z.string().uuid().nullish(),

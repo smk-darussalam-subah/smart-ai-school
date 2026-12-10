@@ -30,6 +30,7 @@ import {
   type GradeReadSnapshot,
 } from '@/lib/grade-consumers';
 import type { SummaryReadState, TeacherThreshold } from '@/lib/teacher-summary';
+import type { AssessmentGradeColumn } from './assessment-completion-feedback';
 
 type Mode = 'rekap' | 'per-tp' | 'rubrik';
 const COLS = [
@@ -82,6 +83,7 @@ interface Props {
   dataState?: SummaryReadState;
   /** Unfiltered server read identity; filtering or unrelated UI renders are not new reads. */
   sourceSnapshot?: readonly GradeItem[];
+  focusColumn?: AssessmentGradeColumn;
 }
 export default function GradebookPenilaian(props: Props) {
   return (
@@ -102,6 +104,7 @@ function PeriodGradebook({
   thresholdState = 'unavailable',
   dataState = 'unavailable',
   sourceSnapshot,
+  focusColumn,
 }: Props) {
   const [mode, setMode] = useState<Mode>('rekap');
   const [remedialOnly, setRemedialOnly] = useState(false);
@@ -122,6 +125,16 @@ function PeriodGradebook({
   const pending = useRef(new Set<string>()),
     mounted = useRef(true);
   const cancelled = useRef<string | null>(null);
+  const columnHeading = useRef<HTMLTableCellElement>(null);
+  useEffect(() => {
+    if (!focusColumn || dataState !== 'ready' || !columnHeading.current) return;
+    const heading = columnHeading.current;
+    const frame = requestAnimationFrame(() => {
+      heading.scrollIntoView({ block: 'nearest', inline: 'center' });
+      heading.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [focusColumn, dataState]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -432,7 +445,10 @@ function PeriodGradebook({
             <tr className="text-[11px] font-bold text-[#355a4e]">
               <th className="sticky left-0 z-10 bg-white px-3 py-2 text-left">&nbsp;</th>
               {COLS.map((c) => (
-                <th key={c.key} className="border-b border-[#e6efea] px-2 py-2">
+                <th key={c.key} ref={c.key === focusColumn ? columnHeading : undefined}
+                  tabIndex={c.key === focusColumn ? -1 : undefined}
+                  className={clsx('border-b border-[#e6efea] px-2 py-2',
+                    c.key === focusColumn && 'scroll-mt-24 bg-blue-50 text-blue-800 focus:outline focus:outline-2 focus:-outline-offset-2 focus:outline-[var(--staff-focus,#0965ab)]')}>
                   {c.label}
                 </th>
               ))}

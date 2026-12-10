@@ -36,6 +36,7 @@ import JadwalTimetable from './JadwalTimetable';
 import RekapPembelajaran from './RekapPembelajaran';
 import LearningRecap from './LearningRecap';
 import GradebookPenilaian from './GradebookPenilaian';
+import type { AssessmentGradeColumn } from './assessment-completion-feedback';
 import QuestionBankEditor, { type QuestionSourceOption } from './QuestionBankEditor';
 import CapaianRapor from './CapaianRapor';
 import PembelajaranGuru from './PembelajaranGuru';
@@ -247,6 +248,7 @@ export default function AkademikWorkspace({
     inspection?: import('./TeacherFollowUpPanel').FollowUpInspection;
   } | null>(null);
   const [followSession, setFollowSession] = useState('');
+  const [gradeFocus, setGradeFocus] = useState<{ classId: string; subject: string; column: AssessmentGradeColumn }>();
   const [remedialTarget, setRemedialTarget] = useState<{ name: string; gradeId: string; classId: string; subject: string; sessionId: string; studentId: string } | null>(null);
   const [penilaianPanel, setPenilaianPanel] = useState<
     'nilai' | 'sesi' | 'bank' | 'koreksi' | 'follow' | 'remedial'
@@ -816,6 +818,7 @@ export default function AkademikWorkspace({
                 dataState={summaryAvailability?.grades}
                 thresholds={summaryThresholds}
                 thresholdState={summaryAvailability?.kktp}
+                focusColumn={gradeFocus?.classId === selClass && gradeFocus.subject === subject ? gradeFocus.column : undefined}
                 onInputNilai={() => setInputNilai(true)}
               />
             )}
@@ -1255,13 +1258,16 @@ export default function AkademikWorkspace({
           semester={semester}
           initialMode={penilaian.mode}
           inspection={penilaian.inspection}
-          onGradebook={() => {
+          onGradebook={summaryAvailability?.grades === 'ready' && assignments.some(assignment =>
+            assignment.class.id === penilaian.session.classId && assignment.subject === penilaian.session.subject
+          ) ? column => {
             setSelClass(penilaian.session.classId);
             setSubject(penilaian.session.subject);
+            setGradeFocus(column && { classId: penilaian.session.classId, subject: penilaian.session.subject, column });
             setPenilaianPanel('nilai');
             setPenilaian(null);
             setRecapRefresh(version => version + 1);
-          }}
+          } : undefined}
           initialTab={penilaian.tab}
           onClose={() => {
             setPenilaian(null);

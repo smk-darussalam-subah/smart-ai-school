@@ -173,7 +173,12 @@ export async function teacherFollowUps(db: Prisma.TransactionClient, sessionId: 
       submitted: Boolean(response?.submittedAt), started: Boolean(response?.startedAt), late: response?.lateSubmissionStatus ?? null,
       hasIncident: person.incidents.length > 0, grade: score, threshold: threshold.value, pendingEssay });
     const officialElsewhere = !grade && !schedule && otherGradeIds.has(person.studentId);
-    const kind = officialElsewhere && (caseKind === 'absence' || caseKind === 'incident') ? 'review' : caseKind;
+    const noWork = !response || (!response.startedAt && !response.submittedAt && !response.lastSavedAt &&
+      !response.lateSubmissionStatus && response.answeredCount === 0 && response.answers !== null &&
+      typeof response.answers === 'object' && Object.keys(response.answers).length === 0);
+    const kind = officialElsewhere && (caseKind === 'absence' || caseKind === 'incident' ||
+      (caseKind === 'verify' && noWork)) ? 'review' : caseKind;
+    const requiresTeacherConfirmation = kind === 'verify' && noWork;
     if (!kind && !person.followUp) return [];
     const hasRemedial = Boolean(grade?.remedialParticipants.length);
     const choices: ExamFollowUpChoice[] = [];
@@ -198,6 +203,7 @@ export async function teacherFollowUps(db: Prisma.TransactionClient, sessionId: 
       remainingCount: continuation ? snapshotQuestions.length - continuation.lockedIds.length : null,
       savedCount: continuation?.lockedIds.length ?? null, threshold: threshold.value,
       attendance: person.attendanceStatus, attendanceRecordedAt: person.attendanceRecordedAt, officialElsewhere,
+      requiresTeacherConfirmation,
       incidentCount: person.incidents.length,
       answeredCount: response?.answeredCount ?? null, submitted: Boolean(response?.submittedAt), choices, version,
       decision: person.followUp, schedule, hasRemedial, returnReason: person.followUp ? null : review?.reason ?? null }];

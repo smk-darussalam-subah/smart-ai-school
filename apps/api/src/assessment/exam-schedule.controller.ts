@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, Param, ParseUUIDPipe, Post, Put, Query } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Header, Param, ParseUUIDPipe, Post, Put, Query } from '@nestjs/common';
 import { z } from 'zod';
 import { ApproveFollowUpsSchema, FollowUpQueueGroupSchema, TeacherFollowUpGroupFilterSchema, ReviewExamFollowUpSchema, SaveExamFollowUpSchema,
   type ApproveFollowUps, type ReviewExamFollowUp, type SaveExamFollowUp } from './exam-follow-up';
@@ -48,6 +48,15 @@ export class ExamScheduleController {
     if (source !== undefined && source !== 'studio' && source !== 'program')
       throw new BadRequestException('Sumber pengajuan tidak valid.');
     return this.exams.listRequests(user, source);
+  }
+
+  @Get('monitoring')
+  @Header('Cache-Control', 'no-store')
+  @Roles('SUPER_ADMIN', 'KEPALA_SEKOLAH', 'WAKA_KURIKULUM', 'GURU', 'TATA_USAHA')
+  monitoring(@CurrentUser() user: AuthUser, @Query('after') after?: unknown) {
+    const cursor = z.string().uuid().optional().safeParse(after);
+    if (!cursor.success) throw new BadRequestException('Halaman monitor belum valid.');
+    return this.exams.monitoring(user, cursor.data);
   }
 
   @Get('requests/:id/packages')
