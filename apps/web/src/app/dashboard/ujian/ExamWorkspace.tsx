@@ -1,5 +1,7 @@
 'use client';
 
+import { ExamMonitoringPanel } from './ExamMonitoringPanel';
+
 import { ClipboardCheck } from 'lucide-react';
 import dynamic from 'next/dynamic';
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
@@ -99,7 +101,8 @@ export function ExamWorkspace({ student, canAuthor, canPlan, canReadSchoolPeriod
 }) {
   const draftFieldId = useId();
   const preparePanelId = useId();
-  const [area, setArea] = useState<'prepare' | 'schedule'>(() => !startWithSchedule && !student && (canPlan || canAuthor || startWithProgram) ? 'prepare' : 'schedule');
+  const [staffArea, setArea] = useState<'prepare' | 'schedule' | 'monitor'>(() => !startWithSchedule && (canPlan || canAuthor || startWithProgram) ? 'prepare' : 'schedule');
+  const area = student ? 'schedule' : staffArea;
   const [source, setSource] = useState<PreparationSource>(startWithProgram ? 'programs' : canPlan ? 'studio' : 'requests');
   const [settings, setSettings] = useState(false);
   const [catalogVersion, setCatalogVersion] = useState(0);
@@ -412,6 +415,16 @@ export function ExamWorkspace({ student, canAuthor, canPlan, canReadSchoolPeriod
     requestAnimationFrame(() => examHeading.current?.focus());
   }
 
+  function openMonitor(id: string, trigger: HTMLButtonElement) {
+    monitorTrigger.current = trigger;
+    setSelected(id);
+    setParticipantSearch('');
+    setParticipantPage(1);
+    setParticipantStatus('');
+    setParticipantRoom('');
+    setNeedsAttention(false);
+  }
+
   function chooseDraft(draft?: PlanningDraft) {
     setPlanningDraft(draft);
     setSessionId(draft?.id ?? '');
@@ -449,6 +462,7 @@ export function ExamWorkspace({ student, canAuthor, canPlan, canReadSchoolPeriod
       {!student && <nav aria-label="Ruang kerja ujian" className="flex flex-wrap gap-2 border-b border-[var(--staff-line)] pb-3">
         <button type="button" className={planningMode} aria-pressed={area === 'prepare'} onClick={() => setArea('prepare')}>Persiapan</button>
         <button type="button" className={planningMode} aria-pressed={area === 'schedule'} onClick={() => setArea('schedule')}>Jadwal dan arsip</button>
+        <button type="button" className={planningMode} aria-pressed={area === 'monitor'} onClick={() => setArea('monitor')}>Pantau Ujian</button>
       </nav>}
       {!student && <section hidden={area !== 'prepare'} className={panel} aria-labelledby="exam-source-heading">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -609,6 +623,7 @@ export function ExamWorkspace({ student, canAuthor, canPlan, canReadSchoolPeriod
       {area === 'prepare' && !student && (source === 'requests' || source === 'programs') &&
         <AssessmentProgramsPanel key={source} student={false} canAuthor={canAuthor} part={source} catalogVersion={catalogVersion} canManageCatalog={canPlan}
           onPublished={opensAt => openSchedule(opensAt ? planningDate.format(new Date(opensAt)) : date)}
+          onReturnToSchedule={() => { setView('schedule'); openSchedule(date); }}
           onSeeSchedule={(id, opensAt, trigger) => {
             detailTrigger.current = trigger;
             openSchedule(planningDate.format(new Date(opensAt)));
@@ -624,20 +639,25 @@ export function ExamWorkspace({ student, canAuthor, canPlan, canReadSchoolPeriod
         onFilters={updateFilters} onReset={() => setFilterState((state) => ({ ...state, [view]: defaultExamFilters(day, view) }))}
         onReload={(cursor) => void reload(cursor, result?.asOf)}
         onDetail={(exam, event, action) => { detailTrigger.current = event.currentTarget; setDetailTarget({ exam, action }); }}
-        onMonitor={(exam, event) => {
-          monitorTrigger.current = event.currentTarget; setSelected(exam.sessionId);
-          setParticipantSearch(''); setParticipantPage(1); setParticipantStatus(''); setParticipantRoom(''); setNeedsAttention(false);
-        }}
+        onMonitor={(exam, event) => openMonitor(exam.sessionId, event.currentTarget)}
         onPublish={setConfirm}
         onCancel={(exam) => { setCancelReason(''); setFailure(''); setCancel(exam); }} />}
       {area === 'schedule' && view === 'schedule' && student && <AssessmentProgramsPanel student canAuthor={false} onPublished={() => { void reload(); }} />}
+      {area === 'monitor' && <ExamMonitoringPanel onMonitor={openMonitor} />}
       {area === 'schedule' && view === 'schedule' && canReadSchoolPeriod && <ExamSchoolPeriodPanel day={date} />}
       {!student && ((area === 'schedule' && view === 'schedule') || (area === 'prepare' && canPlan && panelOpen && !batch && source === 'studio')) &&
         <div id="operasional-ujian"><ExamOperationsPanel day={area === 'prepare' && starts ? starts.slice(0, 10) : date}
           canPlan={canPlan} onPlacement={setAgendaPlacement} /></div>}
       {detailTarget && <ExamScheduleDetails exam={detailTarget.exam} initialAction={detailTarget.action} student={student} onClose={() => setDetailTarget(undefined)}
+        onMonitor={!student && area === 'schedule' && view === 'schedule' && !detailTarget.action ? () => {
+          const trigger = detailTrigger.current;
+          if (!trigger?.isConnected) return;
+          setDetailTarget(undefined);
+          openMonitor(detailTarget.exam.sessionId, trigger);
+        } : undefined}
         restoreFocus={() => {
           const trigger = detailTrigger.current;
+          if (trigger && monitorTrigger.current === trigger) return;
           (trigger?.isConnected ? trigger : examHeading.current)?.focus();
         }}
         onSaved={(message, nextDate) => {

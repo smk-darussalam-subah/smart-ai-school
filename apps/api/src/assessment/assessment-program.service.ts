@@ -265,12 +265,12 @@ export class AssessmentProgramService {
     });
   }
 
-  async complete(id: string, user: AuthUser) {
+  async complete(id: string, user: AuthUser, confirmation: { version?: string } = {}) {
     const actor = await requireProgramStaff(this.db, user);
     const initial = await this.db.assessmentProgram.findFirst({ where: { id, ownerId: actor.id },
       select: { sessionId: true, session: { select: { gradeTarget: true } } } });
     if (!initial) throw new NotFoundException('Pengerjaan tidak tersedia untuk wewenang ini.');
-    if (initial.session.gradeTarget) return this.assessments.completeSession(initial.sessionId, user);
+    if (initial.session.gradeTarget) return this.assessments.completeSession(initial.sessionId, user, confirmation);
     return this.db.$transaction(async (tx) => {
       await lockProgramSession(tx, initial.sessionId);
       const program = await tx.assessmentProgram.findUniqueOrThrow({ where: { id }, select: programSelect });

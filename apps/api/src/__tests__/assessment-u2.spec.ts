@@ -25,6 +25,7 @@ import { secureMatchingSnapshot } from '../assessment/assessment-runtime';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationService } from '../notification/notification.service';
 import { AcademicPeriodService } from '../academic-period/academic-period.service';
+import { PermissionsService } from '../permissions/permissions.service';
 
 const SISWA: AuthUser = {
   keycloakId: 'kc-siswa',
@@ -120,6 +121,7 @@ async function buildService(
   emit = jest.fn(),
   emitAsync = jest.fn().mockResolvedValue([]),
   notificationService?: { enqueueCommittedPendingLogs: jest.Mock },
+  permissions?: { hasFreshPermission: jest.Mock; getAuthoritativePrimaryRole: jest.Mock },
 ) {
   const prismaWithTransaction = prisma as Record<string, unknown> & {
     $transaction?: (callback: (tx: Record<string, unknown>) => unknown) => unknown;
@@ -170,6 +172,7 @@ async function buildService(
       ...(notificationService
         ? [{ provide: NotificationService, useValue: notificationService }]
         : []),
+      ...(permissions ? [{ provide: PermissionsService, useValue: permissions }] : []),
     ],
   }).compile();
   return moduleRef.get(AssessmentService);
@@ -1087,6 +1090,25 @@ describe('AssessmentService remedial runtime contract', () => {
     expect(gradeUpdateMany).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['assigned', 'Peserta remedial belum mengirim jawaban'],
+    ['in_progress', 'Peserta remedial belum mengirim jawaban'],
+    ['passed', 'Hasil remedial peserta sudah difinalisasi'],
+    ['needs_retry', 'Hasil remedial peserta sudah difinalisasi'],
+  ])('returns the correct finalization conflict for status %s', async (status, message) => {
+    const prisma = baseRemedialPrisma();
+    const participant = await prisma.remedialParticipant.findFirst();
+    prisma.remedialParticipant.findFirst.mockResolvedValue({ ...participant, status });
+    const service = await buildService(prisma);
+
+    await expect(
+      service.finalizeRemedialParticipant(SESSION_ID, { participantId: PARTICIPANT_ID }, GURU),
+    ).rejects.toMatchObject({ status: 409, message });
+    expect(prisma.assessmentResponse.findUnique).not.toHaveBeenCalled();
+    expect(prisma.remedialParticipant.updateMany).not.toHaveBeenCalled();
+    expect(prisma.grade.updateMany).not.toHaveBeenCalled();
+  });
+
   it('rejects finalization when the source Grade changed after assignment', async () => {
     const prisma = baseRemedialPrisma({
       remedialParticipant: {
@@ -1957,6 +1979,51 @@ describe('AssessmentService grading and analysis', () => {
     );
   });
 
+  it('accepts a pending remedial submission for the assigned teacher and blocks a repeated decision', async () => {
+    const questions = [mcQuestion];
+    const response = {
+      id: 'response-1', sessionId: 'remedial', studentId: 'student-1',
+      lateSubmissionStatus: 'pending', lateAnswers: { [MC_ID]: { type: 'multiple_choice', optionId: 'a' } },
+      score: null,
+    };
+    const update = jest.fn(async ({ data }) => {
+      Object.assign(response, data);
+      return { count: 1 };
+    });
+    const markSubmitted = jest.fn().mockResolvedValue({ count: 1 });
+    const gradeWrite = jest.fn();
+    const allowed = jest.fn().mockResolvedValue(false);
+    const service = await buildService({
+      $queryRaw: jest.fn().mockResolvedValue([{ id: response.id }]),
+      teacher: { findFirst: jest.fn().mockResolvedValue({ id: 'teacher-1' }) },
+      assessmentSession: { findUnique: jest.fn().mockResolvedValue({
+        id: 'remedial', teacherId: 'teacher-1', purpose: 'remedial', status: 'completed',
+        academicYear: '2026/2027', semester: 1, questions,
+        teachingAssignment: { id: 'assignment-1', teacherId: 'teacher-1', classId: 'class-1',
+          subject: 'Pemrograman Web', academicYear: '2026/2027' },
+      }) },
+      assessmentResponse: { findUnique: jest.fn().mockResolvedValue(response),
+        updateMany: update, findUniqueOrThrow: jest.fn().mockResolvedValue(response) },
+      remedialParticipant: { findFirst: jest.fn().mockResolvedValue({ id: 'participant-1' }), updateMany: markSubmitted },
+      grade: { updateMany: gradeWrite, upsert: gradeWrite },
+    }, undefined, undefined, undefined, {
+      getAuthoritativePrimaryRole: jest.fn().mockResolvedValue('GURU'), hasFreshPermission: allowed,
+    });
+    const decision = { decision: 'accept', note: 'Dikonfirmasi setelah pemeriksaan.' } as const;
+    await expect(service.reviewLateSubmission('remedial', response.id, decision, GURU)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(update).not.toHaveBeenCalled();
+    allowed.mockResolvedValue(true);
+    await expect(service.reviewLateSubmission('remedial', response.id, decision, GURU))
+      .resolves.toMatchObject({ lateSubmissionStatus: 'accepted', score: 100 });
+    expect(markSubmitted).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ sessionId: 'remedial', studentId: 'student-1' }),
+      data: expect.objectContaining({ status: 'submitted', rawScore: 100 }),
+    }));
+    await expect(service.reviewLateSubmission('remedial', response.id, decision, GURU)).rejects.toBeInstanceOf(ConflictException);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(gradeWrite).not.toHaveBeenCalled();
+  });
+
   it('reconciles Grade and outbox when a late acceptance follows session completion', async () => {
     const gradeUpsert = jest
       .fn()
@@ -2291,6 +2358,189 @@ describe('AssessmentService grading and analysis', () => {
       .find((sql) => sql.strings.join(' ').includes('assessment_responses'));
     expect(lockSql?.strings.join(' ')).toContain('FROM "academic"."assessment_responses"');
     expect(lockSql?.strings.join(' ')).toContain('FOR UPDATE');
+  });
+
+  it('recalculates the score with new weights and retains the persisted non-default KKTP', async () => {
+    const answers = { [MC_ID]: { type: 'multiple_choice', optionId: 'a' }, [TF_ID]: { type: 'true_false', value: false } };
+    const session = {
+      id: 'weights', status: 'active', teacherId: 'teacher-1', purpose: 'regular',
+      gradeTarget: 'uas', classId: 'class-1', academicYear: '2026/2027', semester: 1,
+      examSchedule: { publishedAt: new Date('2026-01-01'), cancelledAt: null, closesAt: new Date('2026-01-02'),
+        makeupOfSessionId: 'ujian-asal' },
+      module: { subject: 'Pemrograman Web', kktp: 82 }, teachingAssignment: { subject: 'Pemrograman Web' },
+      questions: [mcQuestion, trueFalseQuestion], correctionWeightRevision: 1,
+    };
+    const response = { id: 'response', answers, score: 50, itemScores: [] };
+    const update = jest.fn(async ({ data }) => {
+      session.questions = data.questions;
+      session.correctionWeightRevision++;
+      return session;
+    });
+    const service = await buildService({
+      teacher: { findFirst: jest.fn().mockResolvedValue({ id: 'teacher-1' }) },
+      assessmentSession: {
+        findFirst: jest.fn().mockResolvedValue(session), findUnique: jest.fn().mockResolvedValue(session), update,
+      },
+      assessmentResponse: {
+        count: jest.fn().mockResolvedValue(0), findMany: jest.fn().mockResolvedValue([response]),
+      },
+      examParticipant: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        findMany: jest.fn().mockResolvedValue([
+          { makeupGradeSnapshot: { originalScore: 70, originalGradeVersion: '2026-01-01T00:00:00Z', kktp: 75, provenance: 'config' } },
+          { makeupGradeSnapshot: { originalScore: 65, originalGradeVersion: '2026-01-01T00:00:00Z', kktp: 75, provenance: 'module' } },
+          { makeupGradeSnapshot: null },
+        ]),
+      },
+      grade: { findFirst: jest.fn().mockResolvedValue(null) },
+      auditLog: { create: jest.fn() },
+      $executeRaw: jest.fn(async (query: Prisma.Sql) => {
+        if (query.strings.join(' ').includes('jsonb_to_recordset')) {
+          const result = JSON.parse(String(query.values[0])) as Array<{ score: number }>;
+          response.score = result[0]!.score;
+          return 1;
+        }
+        return 0;
+      }),
+    }, undefined, undefined, undefined, {
+      getAuthoritativePrimaryRole: jest.fn().mockResolvedValue('GURU'),
+      hasFreshPermission: jest.fn().mockResolvedValue(true),
+    });
+    const first = await service.getCorrectionWeights('weights', GURU);
+    expect(first.kktp).toEqual({ value: 82, provenance: 'module' });
+    expect(first.makeupKktp).toEqual({ thresholds: [75], missingCount: 1 });
+    await service.updateCorrectionWeights('weights', {
+      version: first.version, config: { mode: 'auto', maximum: 100, locked: { [MC_ID]: 80 } },
+      reason: 'Porsi soal objektif diperbarui',
+    }, GURU);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update.mock.calls[0]![0].data).not.toHaveProperty('kktp');
+    expect(await service.getCorrectionWeights('weights', GURU)).toMatchObject({
+      kktp: first.kktp, makeupKktp: first.makeupKktp,
+    });
+    expect((await service.getSessionAnalysis('weights', GURU)).summary).toMatchObject({
+      avgScore: 80, kktpValue: 82, tuntasCount: 0, belumTuntasCount: 1,
+    });
+  });
+
+  it('lists the actual remedial response, distinguishing pending essays from valid zero and absent responses', async () => {
+    const students = ['essay', 'zero', 'absent', 'late', 'rejected'];
+    const submittedAt = new Date();
+    const findResponses = jest.fn().mockResolvedValue([
+      { id: 'essay-response', sessionId: 'remedial', studentId: 'essay', score: null,
+        submittedAt, lateSubmissionStatus: null, itemScores: [{ status: 'manual_pending' }] },
+      { id: 'zero-response', sessionId: 'remedial', studentId: 'zero', score: 0,
+        submittedAt, lateSubmissionStatus: 'accepted', itemScores: [{ status: 'manual_scored' }] },
+      { id: 'late-response', sessionId: 'remedial', studentId: 'late', score: null,
+        submittedAt, lateSubmittedAt: submittedAt, lateSubmissionStatus: 'pending' },
+      { id: 'rejected-response', sessionId: 'remedial', studentId: 'rejected', score: null,
+        submittedAt, lateSubmissionStatus: 'rejected' },
+    ]);
+    const service = await buildService({
+      teacher: { findFirst: jest.fn().mockResolvedValue({ id: 'teacher-1' }) },
+      assessmentSession: {
+        count: jest.fn().mockResolvedValue(1),
+        findMany: jest.fn().mockResolvedValue([{
+          id: 'remedial', questions: [essayQuestion], status: 'active', dueAt: new Date('2026-01-01'),
+          remedialParticipants: students.map((id) => ({
+            id, student: { id }, status: id === 'absent' ? 'assigned'
+              : id === 'late' || id === 'rejected' ? 'in_progress' : 'submitted', rawScore: null,
+          })),
+        }]),
+      },
+      assessmentResponse: { findMany: findResponses },
+    });
+    const result = await service.listRemedials(ListAssessmentSessionSchema.parse({ scope: 'own' }), GURU);
+    expect(result.data[0]).toMatchObject({ closedForWork: true, remedialParticipants: [
+      { responseId: 'essay-response', needsEssay: true, canFinalize: false },
+      { responseId: 'zero-response', needsEssay: false, canFinalize: true, rawScore: 0 },
+      { responseId: null, needsEssay: false, canFinalize: false, rawScore: null },
+      { responseId: 'late-response', lateSubmissionStatus: 'pending', lateSubmittedAt: submittedAt, canFinalize: false },
+      { responseId: 'rejected-response', lateSubmissionStatus: 'rejected', canFinalize: false },
+    ] });
+    expect(findResponses.mock.calls[0][0].where.OR).toEqual([
+      { sessionId: 'remedial', studentId: { in: students } },
+    ]);
+  });
+
+  it('uses the same personal deadline at the panel boundary and at remedial resume', async () => {
+    const now = new Date('2026-12-09T03:00:00Z');
+    const startedAt = new Date('2026-12-09T02:45:00Z');
+    const response = { id: 'attempt', sessionId: 'remedial', studentId: 'student-1', startedAt, submittedAt: null };
+    const session = { id: 'remedial', classId: 'class-1', purpose: 'remedial', status: 'active',
+      questions: [mcQuestion], durationMinutes: 15, dueAt: new Date('2026-12-09T03:20:00Z'),
+      remedialParticipants: [{ student: { id: 'student-1' }, status: 'in_progress' }],
+    };
+    const service = await buildService(studentPrisma({
+      teacher: { findFirst: jest.fn().mockResolvedValue({ id: 'teacher-1' }) },
+      assessmentSession: { count: jest.fn().mockResolvedValue(1), findMany: jest.fn().mockResolvedValue([session]),
+        findUnique: jest.fn().mockResolvedValue(session) },
+      assessmentResponse: { findUnique: jest.fn().mockResolvedValue(response), findMany: jest.fn().mockResolvedValue([response]) },
+      remedialParticipant: { findFirst: jest.fn().mockResolvedValue({ id: 'participant' }) },
+    }));
+    const query = ListAssessmentSessionSchema.parse({ scope: 'own' });
+    jest.useFakeTimers({ now: now.getTime() - 1 });
+    try {
+      expect((await service.listRemedials(query, GURU)).data[0]).toMatchObject({
+        closedForWork: false, remedialParticipants: [{ workTimeExpired: false, workDeadlineAt: now }],
+      });
+      jest.setSystemTime(now);
+      expect((await service.listRemedials(query, GURU)).data[0]).toMatchObject({
+        closedForWork: false, remedialParticipants: [{ workTimeExpired: true, workDeadlineAt: now }],
+      });
+      await expect(service.startResponse('remedial', SISWA)).rejects.toThrow('Waktu remedial telah berakhir.');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('regrades the remedial response with an explicit zero and rejects an already finalized participant', async () => {
+    const participant = jest.fn().mockResolvedValue({ id: 'participant' });
+    const response: { id: string; sessionId: string; studentId: string; submittedAt: Date;
+      answers: Record<string, unknown>; score: number | null; itemScores: unknown } = {
+      id: 'response-remedial', sessionId: 'remedial', studentId: 'student', submittedAt: new Date(), answers: {}, score: null, itemScores: [],
+    };
+    const update = jest.fn().mockImplementation(({ data }) => Promise.resolve(Object.assign(response, data)));
+    const allowed = jest.fn().mockResolvedValue(true);
+    const service = await buildService({
+      $queryRaw: jest.fn().mockResolvedValue([{ id: 'response-remedial' }]),
+      teacher: { findFirst: jest.fn().mockResolvedValue({ id: 'teacher-1' }) },
+      assessmentSession: { findUnique: jest.fn().mockResolvedValue({
+        status: 'active', teacherId: 'teacher-1', purpose: 'remedial', classId: 'class-1',
+        academicYear: '2026/2027', semester: 1, questions: [essayQuestion],
+        teachingAssignment: { id: 'assignment-1', classId: 'class-1', teacherId: 'teacher-1',
+          subject: 'Pemrograman Web', academicYear: '2026/2027' },
+      }) },
+      assessmentResponse: { findUnique: jest.fn().mockResolvedValue(response), update },
+      remedialParticipant: { findFirst: participant },
+    }, undefined, undefined, undefined, {
+      getAuthoritativePrimaryRole: jest.fn().mockResolvedValue('GURU'),
+      hasFreshPermission: allowed,
+    });
+    const score = { questionId: ESSAY_ID, criteriaScores: { c1: 0, c2: 0 }, expectedCriteriaScores: null };
+    await expect(service.gradeEssayResponse('remedial', 'response-remedial', {
+      ...score, criteriaScores: { c1: 0 },
+    }, GURU)).rejects.toBeInstanceOf(BadRequestException);
+    await expect(service.gradeEssayResponse('remedial', 'response-remedial', score, GURU)).resolves.toMatchObject({
+      score: 0, itemScores: [{ status: 'manual_scored', scorePct: 0, rubricScores: { c1: 0, c2: 0 } }],
+    });
+    expect(update.mock.calls[0][0].where).toEqual({ id: 'response-remedial' });
+    expect(update.mock.calls[0][0].data).not.toHaveProperty('answers');
+    await expect(service.gradeEssayResponse('remedial', 'response-remedial', score, GURU)).resolves.toMatchObject({
+      id: 'response-remedial', score: 0,
+    });
+    await expect(service.gradeEssayResponse('remedial', 'response-remedial', {
+      ...score, criteriaScores: { c1: 1, c2: 0 },
+    }, GURU)).rejects.toThrow('Nilai esai sudah berubah');
+    participant.mockResolvedValue(null);
+    await expect(service.gradeEssayResponse('remedial', 'response-remedial', score, GURU)).rejects.toThrow(
+      'Pengerjaan remedial tidak lagi menunggu koreksi',
+    );
+    allowed.mockResolvedValue(false);
+    await expect(service.gradeEssayResponse('remedial', 'response-remedial', score, GURU)).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    expect(update).toHaveBeenCalledTimes(1);
   });
 
   it.each(['pending', 'rejected'] as const)(

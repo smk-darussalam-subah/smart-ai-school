@@ -33,10 +33,12 @@ import SessionAnalysisPanel from './SessionAnalysisPanel';
 import AssessmentQuestionPreview from './AssessmentQuestionPreview';
 import AssessmentDiscardDialog, { useAssessmentExitWarning } from './AssessmentDiscardDialog';
 import AssessmentCompletionDialog from './AssessmentCompletionDialog';
+import AssessmentOutcomeDialog from './AssessmentOutcomeDialog';
 import { parsePreviewQuestion } from './assessment-question-preview';
 import {
   assessmentCompletionLabel,
-  assessmentCompletionMessage,
+  assessmentCompletionOutcome,
+  type AssessmentGradeColumn,
 } from './assessment-completion-feedback';
 import {
   createAssessmentSession,
@@ -67,7 +69,7 @@ interface Props {
   initialTab?: AssessmentStudioTab;
   inspection?: import('./TeacherFollowUpPanel').FollowUpInspection;
   onClose: () => void;
-  onGradebook?: () => void;
+  onGradebook?: (column?: AssessmentGradeColumn) => void;
 }
 
 type AssessmentStudioTab = 'diag' | 'form' | 'uts' | 'uas' | 'fb';
@@ -155,6 +157,8 @@ export default function PenilaianSesiModal({
   const essayGradingOpen = gradingResults !== null;
   const [discardOpen, setDiscardOpen] = useState(false);
   const [completionOpen, setCompletionOpen] = useState(false);
+  const [completionResult, setCompletionResult] = useState<{ session: AssessmentSessionData; canCorrectEssay: boolean }>();
+  const suspendedStudio = useRef(false);
   const [lateReviewTarget, setLateReviewTarget] = useState<{
     responseId: string;
     studentName: string;
@@ -334,6 +338,7 @@ export default function PenilaianSesiModal({
         setResultsData(res.data);
         if (openGrading) {
           if (res.data.essayCorrections.some((item) => item.status === 'manual_pending' && (!responseFocus || item.responseId === responseFocus))) {
+            suspendedStudio.current = true;
             setGradingResults(res.data);
           } else {
             toast.info('Tidak ada jawaban esai yang perlu dikoreksi.');
@@ -497,10 +502,24 @@ export default function PenilaianSesiModal({
   const total = liveData?.classStudentCount ?? 0;
   const progressPct = total > 0 ? Math.round((selesai / total) * 100) : 0;
   const incidentTotal = (liveData?.roster ?? []).reduce((sum, row) => sum + row.incidentCount, 0);
+  const outcome = completionResult && assessmentCompletionOutcome(completionResult.session);
+  const gradeColumn = outcome?.column;
+  const showGradebook = gradeColumn && onGradebook
+    ? { label: 'Lihat Gradebook', onClick: () => onGradebook(gradeColumn) }
+    : undefined;
+  const returnToAnalysis = () => {
+    setCompletionResult(undefined);
+    requestAnimationFrame(() => analysisTab.current?.focus());
+  };
+  const canContinueCorrection = completionResult?.canCorrectEssay && Boolean(outcome?.pending);
+  const outcomeAction = canContinueCorrection
+    ? { label: 'Lanjutkan koreksi', onClick: () => { returnToAnalysis(); loadResults(true); } }
+    : showGradebook ?? { label: completionResult?.session.purpose === 'remedial' ? 'Tinjau hasil remedial' : 'Lihat hasil ujian', onClick: returnToAnalysis };
 
   return (
+    <>
     <Dialog
-      open
+      open={!completionResult && !essayGradingOpen}
       onOpenChange={(open) => {
         if (
           !open &&
@@ -519,6 +538,16 @@ export default function PenilaianSesiModal({
       <DialogContent
         className="block max-h-[92dvh] w-[calc(100%-1.5rem)] max-w-3xl overflow-y-auto rounded-xl bg-white p-5 shadow-xl"
         {...returnFocus}
+        onOpenAutoFocus={(event) => {
+          if (suspendedStudio.current) {
+            suspendedStudio.current = false;
+            event.preventDefault();
+          } else returnFocus.onOpenAutoFocus();
+        }}
+        onCloseAutoFocus={(event) => {
+          if (suspendedStudio.current) event.preventDefault();
+          else returnFocus.onCloseAutoFocus(event);
+        }}
         closeDisabled={
           saving ||
           !!lateReviewTarget ||
@@ -1160,12 +1189,13 @@ export default function PenilaianSesiModal({
                 </button>
               </div>
             )}
-            {workingSessionId && sessionData?.examSchedule?.makeupOfSessionId && sessionData.gradeTarget && !responseFocus &&
+            {workingSessionId && sessionData && sessionData.purpose !== 'remedial' && sessionData.type !== 'diagnostik' &&
+              (sessionData.gradeTarget === 'uh' || sessionData.gradeTarget === 'uts' || sessionData.gradeTarget === 'uas') && !responseFocus &&
               (sessionData.status === 'active' || (sessionData.status === 'completed' && onGradebook)) &&
-              <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--staff-line)] p-3 text-sm" aria-label="Hasil resmi tindak lanjut">
-                <p className="max-w-lg">{sessionData.status === 'active' ? 'Periksa kiriman dan hasil koreksi sebelum menetapkan nilai resmi.' : 'Baca nilai resmi dan riwayat hasil pada Gradebook.'}</p>
+              <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--staff-line)] p-3 text-sm" aria-label="Hasil resmi Gradebook">
+                <p className="max-w-lg">{sessionData.status === 'active' ? 'Periksa dampak pada Gradebook sebelum menetapkan nilai resmi.' : 'Baca nilai resmi dan riwayat hasil pada Gradebook.'}</p>
                 <button type="button" disabled={saving || loading} className="min-h-11 rounded-lg bg-emerald-700 px-4 font-semibold text-white disabled:opacity-60"
-                  onClick={sessionData.status === 'active' ? activateOrComplete : onGradebook}>
+                  onClick={sessionData.status === 'active' ? activateOrComplete : () => onGradebook?.()}>
                   {sessionData.status === 'active' ? 'Tinjau finalisasi' : 'Lihat di Gradebook'}
                 </button>
               </section>}
@@ -1181,6 +1211,7 @@ export default function PenilaianSesiModal({
           </div>
         )}
       </DialogContent>
+    </Dialog>
 
       {bankOpen && (
         <QuestionBankEditor
@@ -1229,16 +1260,20 @@ export default function PenilaianSesiModal({
           sessionId={workingSessionId}
           session={sessionData}
           onClose={() => setCompletionOpen(false)}
-          onCompleted={(completed) => {
+          onCompleted={(completed, confirmed, canCorrectEssay) => {
             setSessionData(completed);
             setCompletionOpen(false);
             setMode('analysis');
             setAnalysisVersion((version) => version + 1);
-            toast.success(assessmentCompletionMessage(completed));
-            requestAnimationFrame(() => analysisTab.current?.focus());
+            if (confirmed) {
+              suspendedStudio.current = true;
+              setCompletionResult({ session: completed, canCorrectEssay: Boolean(canCorrectEssay) });
+            } else requestAnimationFrame(() => analysisTab.current?.focus());
           }}
         />
       )}
+      {outcome && <AssessmentOutcomeDialog result={outcome} context={completionResult?.session.title}
+        primary={outcomeAction} secondary={canContinueCorrection ? showGradebook : undefined} onClose={returnToAnalysis} />}
       {discardOpen && (
         <AssessmentDiscardDialog
           description={
@@ -1315,7 +1350,7 @@ export default function PenilaianSesiModal({
           </DialogContent>
         </Dialog>
       )}
-    </Dialog>
+    </>
   );
 }
 

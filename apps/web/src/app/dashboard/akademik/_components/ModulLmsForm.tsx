@@ -77,7 +77,8 @@ export default function ModulLmsForm({
   const [title, setTitle] = useState(editing?.title ?? '');
   const [tp, setTp] = useState(editing?.tp ?? '');
   const [jp, setJp] = useState(editing?.jpAllocation != null ? String(editing.jpAllocation) : '');
-  const [kktp, setKktp] = useState(editing?.kktp != null ? String(editing.kktp) : '75');
+  const initialKktp = editing?.kktp != null ? String(editing.kktp) : '';
+  const [kktp, setKktp] = useState(initialKktp);
   const [content, setContent] = useState(editing?.content ?? '');
   const [err, setErr] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
@@ -148,10 +149,11 @@ export default function ModulLmsForm({
     if (!academicYear) return setErr('Tahun ajaran aktif belum tersedia — hubungi admin.');
 
     const jpNum = jp.trim() ? Number(jp) : null;
-    const kktpNum = kktp.trim() ? Number(kktp) : 75;
+    const kktpNum = kktp.trim() && kktp !== initialKktp ? Number(kktp) : undefined;
     if (jpNum != null && (!Number.isInteger(jpNum) || jpNum < 1 || jpNum > 40))
       return setErr('Alokasi JP harus berupa angka bulat 1–40.');
-    if (Number.isNaN(kktpNum) || kktpNum < 0 || kktpNum > 100) return setErr('KKTP harus 0-100.');
+    if (kktpNum !== undefined && (!Number.isInteger(kktpNum) || kktpNum < 0 || kktpNum > 100))
+      return setErr('KKTP harus berupa angka bulat 0–100.');
 
     startTransition(async () => {
       const payload = {
@@ -159,7 +161,7 @@ export default function ModulLmsForm({
         title,
         tp: tp.trim() || null,
         jpAllocation: jpNum,
-        kktp: kktpNum,
+        ...(kktpNum !== undefined && { kktp: kktpNum }),
         content: safeContent,
         classId: classId || null,
       };
@@ -382,7 +384,7 @@ export default function ModulLmsForm({
                     onChange={(e) => setKktp(e.target.value)}
                     className={FIELD}
                     inputMode="numeric"
-                    placeholder="75"
+                    placeholder={editing ? 'Pertahankan KKTP tersimpan' : 'Ikuti KKTP mapel'}
                   />
                 </label>
               </div>
