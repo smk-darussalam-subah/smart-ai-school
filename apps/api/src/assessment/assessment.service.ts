@@ -107,6 +107,20 @@ type RemedialAssignmentContext = {
   academicYear: string;
 };
 
+const remedialReadAssignmentSelect = {
+  id: true,
+  teacherId: true,
+  classId: true,
+  subject: true,
+  academicYear: true,
+} satisfies Prisma.TeachingAssignmentSelect;
+
+const assessmentMonitorAccessSelect = {
+  teacherId: true,
+  purpose: true,
+  teachingAssignment: { select: remedialReadAssignmentSelect },
+} satisfies Prisma.AssessmentSessionSelect;
+
 type NotificationHandoffStatus = 'none' | 'queued' | 'pending_recovery';
 
 type NotificationHandoffResult = {
@@ -3343,20 +3357,32 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
       throw new ForbiddenException('Respons Bakat dan Minat hanya tersedia bagi pengelola instrumen.');
   }
 
+  private async assertSessionResultScope(
+    session: Prisma.AssessmentSessionGetPayload<{ select: typeof assessmentMonitorAccessSelect }>,
+    user: AuthUser,
+  ): Promise<void> {
+    if (this.isReviewer(user)) return;
+    if (session.teacherId !== (await this.resolveTeacherId(user.keycloakId))) {
+      throw new ForbiddenException('Bukan sesi Anda');
+    }
+    if (session.purpose === 'remedial') {
+      if (!session.teachingAssignment) throw new ConflictException('Penugasan remedial tidak ditemukan');
+      await this.assertRemedialManageAssignment(session.teachingAssignment, user);
+    }
+  }
+
   /** GURU pemilik / KS / SA: lihat semua respons untuk sesi (realtime monitor). */
   async getResults(sessionId: string, user: AuthUser) {
     const session = await this.prisma.assessmentSession.findUnique({
       where: { id: sessionId },
       select: {
         id: true,
-        teacherId: true,
+        ...assessmentMonitorAccessSelect,
         classId: true,
         title: true,
         type: true,
         status: true,
-        purpose: true,
         questions: true,
-        teachingAssignment: { select: { id: true, teacherId: true, classId: true, subject: true, academicYear: true } },
         examSchedule: { select: { makeupOfSessionId: true } },
         program: { select: { ownerId: true, ...profileProgramSelect } },
       },
@@ -3364,14 +3390,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
     if (!session) throw new NotFoundException('Sesi asesmen tidak ditemukan');
     await this.assertProfileResultAccess(session.program, user);
 
-    if (!this.isReviewer(user)) {
-      const teacherId = await this.resolveTeacherId(user.keycloakId);
-      if (session.teacherId !== teacherId) throw new ForbiddenException('Bukan sesi Anda');
-      if (session.purpose === 'remedial') {
-        if (!session.teachingAssignment) throw new ConflictException('Penugasan remedial tidak ditemukan');
-        await this.assertRemedialManageAssignment(session.teachingAssignment, user);
-      }
-    }
+    await this.assertSessionResultScope(session, user);
 
     const [responses, classStudentCount, improvements] = await Promise.all([
       this.prisma.assessmentResponse.findMany({
@@ -3705,7 +3724,6 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
 
   /** U2 Wave 3: Analisis Hasil — item analysis + score distribution + ketuntasan. */
   async getSessionAnalysis(sessionId: string, user: AuthUser) {
-    // Verify ownership
     const session = await this.prisma.assessmentSession.findUnique({
       where: { id: sessionId },
       select: {
@@ -3713,24 +3731,19 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
         title: true,
         type: true,
         status: true,
-        teacherId: true,
-        purpose: true,
+        ...assessmentMonitorAccessSelect,
         questions: true,
         classId: true,
         academicYear: true,
         semester: true,
         module: { select: { subject: true, kktp: true } },
-        teachingAssignment: { select: { subject: true } },
         program: { select: { ownerId: true, ...profileProgramSelect } },
       },
     });
     if (!session) throw new NotFoundException('Sesi asesmen tidak ditemukan');
     await this.assertProfileResultAccess(session.program, user);
 
-    if (!this.isReviewer(user)) {
-      const teacherId = await this.resolveTeacherId(user.keycloakId);
-      if (session.teacherId !== teacherId) throw new ForbiddenException('Bukan sesi Anda');
-    }
+    await this.assertSessionResultScope(session, user);
 
     // Fetch all submitted responses
     const responses = await this.prisma.assessmentResponse.findMany({
@@ -3911,25 +3924,9 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
    * Same data shape as getResults but formatted for SSE event stream.
    */
   streamResults(sessionId: string, user: AuthUser): Observable<MessageEvent> {
-    // Verify access once at connection time
-    const verifyAndStream = async () => {
-      const session = await this.prisma.assessmentSession.findUnique({
-        where: { id: sessionId },
-        select: { id: true, teacherId: true, classId: true, title: true, type: true, status: true },
-      });
-      if (!session) throw new NotFoundException('Sesi asesmen tidak ditemukan');
-
-      if (!this.isReviewer(user)) {
-        const teacherId = await this.resolveTeacherId(user.keycloakId);
-        if (session.teacherId !== teacherId) throw new ForbiddenException('Bukan sesi Anda');
-      }
-
-      return session;
-    };
-
-    // Pre-verify, then poll every 3s. Stop after 6 hours; the client may reconnect sooner.
-    let verified = false;
     return new Observable<MessageEvent>((subscriber) => {
+      let verified = false;
+      let polling = false;
       let pollCount = 0;
       const maxPolls = 7_200;
 
@@ -3946,17 +3943,18 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
       const poll = async () => {
         if (subscriber.closed) return;
         await assertSessionActive();
-        if (!verified) {
-          await verifyAndStream();
-          verified = true;
-        }
-
         const session = await this.prisma.assessmentSession.findUnique({
           where: { id: sessionId },
-          select: { id: true, classId: true, purpose: true, title: true, type: true, status: true,
-            examSchedule: { select: { makeupOfSessionId: true } } },
+          select: { id: true, classId: true, title: true, type: true, status: true,
+            ...assessmentMonitorAccessSelect, examSchedule: { select: { makeupOfSessionId: true } } },
         });
-        if (!session) return;
+        if (!session) throw new NotFoundException('Sesi asesmen tidak ditemukan');
+        const recheckRemedial = session.purpose === 'remedial' && !this.isReviewer(user);
+        if (!verified || recheckRemedial) {
+          await this.assertSessionResultScope(session, user);
+          verified = true;
+        }
+        if (subscriber.closed) return;
 
         const [responses, participantCount] = await Promise.all([
           this.prisma.assessmentResponse.findMany({
@@ -4074,14 +4072,29 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
           notStartedNames: [] as string[], // would need class roster join
         };
 
+        if (subscriber.closed) return;
+        if (recheckRemedial) {
+          const current = await this.prisma.assessmentSession.findUnique({
+            where: { id: sessionId },
+            select: assessmentMonitorAccessSelect,
+          });
+          if (!current || current.purpose !== 'remedial') {
+            throw new ConflictException('Cakupan sesi remedial berubah');
+          }
+          await this.assertSessionResultScope(current, user);
+        }
         await assertSessionActive();
         if (!subscriber.closed) subscriber.next({ data } as MessageEvent);
       };
 
-      // Initial poll
-      poll().catch((err) => {
-        subscriber.error(err);
-      });
+      const runPoll = () => {
+        if (polling || subscriber.closed) return;
+        polling = true;
+        void poll()
+          .catch((error: unknown) => subscriber.error(error))
+          .finally(() => { polling = false; });
+      };
+      runPoll();
 
       // Poll every 3 seconds
       const timer = setInterval(() => {
@@ -4091,7 +4104,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
           subscriber.complete();
           return;
         }
-        poll().catch((error: unknown) => subscriber.error(error));
+        runPoll();
       }, 3000);
 
       // Cleanup on unsubscribe
