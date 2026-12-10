@@ -14,6 +14,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { AuthUser } from '@smk/auth';
 import { PrismaService } from '../prisma/prisma.service';
+import { resolveKktpThreshold, SYSTEM_DEFAULT_KKTP } from '../academic/kktp-resolver';
 import { resolveOwnTeachingRead } from '../common/helpers/own-teaching-read';
 import {
   CreateLmsModuleDto,
@@ -329,6 +330,7 @@ export class LmsService {
         academicYear: context.academicYear,
         semester: context.semester,
       });
+      const kktp = dto.kktp ?? (await resolveKktpThreshold(tx, context)).value ?? SYSTEM_DEFAULT_KKTP;
       return tx.lmsModule.create({
         data: {
           teacherId,
@@ -338,7 +340,7 @@ export class LmsService {
           title: dto.title,
           tp: dto.tp ?? null,
           jpAllocation: dto.jpAllocation ?? null,
-          kktp: dto.kktp,
+          kktp,
           content: dto.content ?? null,
           orderIndex: dto.orderIndex,
           status: dto.publish ? 'published' : 'draft',

@@ -11,6 +11,8 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { AuthUser } from '@smk/auth';
 import { LmsController } from '../lms/lms.controller';
+import { CreateLmsModuleSchema, UpdateLmsModuleSchema } from '../lms/dto/lms.dto';
+import { LmsEventListener } from '../lms/lms.event-listener';
 import { LmsService } from '../lms/lms.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { AcademicPeriodService } from '../academic-period/academic-period.service';
@@ -56,6 +58,7 @@ describe('LmsService', () => {
   const progressFindUnique = jest.fn();
   const studentCount = jest.fn();
   const rppFindUnique = jest.fn();
+  const kktpFindUnique = jest.fn();
 
   beforeEach(async () => {
     [
@@ -76,6 +79,7 @@ describe('LmsService', () => {
       progressFindUnique,
       studentCount,
       rppFindUnique,
+      kktpFindUnique,
     ].forEach((m) => m.mockReset());
     teacherFindFirst.mockResolvedValue({ id: 'teacher-1' });
     // W3-6: default — GURU has matching assignment for any create call in legacy tests.
@@ -111,6 +115,7 @@ describe('LmsService', () => {
       teachingAssignment: { findFirst: teachingAssignmentFindFirst },
       student: { findFirst: studentFindFirst, count: studentCount },
       rpp: { findUnique: rppFindUnique },
+      kktpConfig: { findUnique: kktpFindUnique },
       lmsModule: {
         findFirst,
         findUnique,
@@ -153,6 +158,44 @@ describe('LmsService', () => {
   it('create publish=true → status published', async () => {
     await service.create({ ...baseCreate, publish: true }, GURU);
     expect(create.mock.calls[0][0].data.status).toBe('published');
+  });
+
+  it.each([82, null])('inherits the configured KKTP, falling back only when absent (%p)', async (configured) => {
+    kktpFindUnique.mockResolvedValue(configured === null ? null : { kktp: configured });
+    const dto = CreateLmsModuleSchema.parse({ ...baseCreate, classId: undefined, kktp: undefined });
+    await service.create({ ...dto, classId: baseCreate.classId }, GURU);
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ kktp: configured ?? 75 }),
+    }));
+  });
+
+  it('preserves KKTP when omitted from a patch and accepts explicit zero', async () => {
+    for (const empty of [null, '', ' ']) {
+      expect(UpdateLmsModuleSchema.safeParse({ kktp: empty }).success).toBe(false);
+    }
+    await service.update('lms-1', UpdateLmsModuleSchema.parse({ title: 'Materi disunting' }), GURU);
+    expect(updateMany.mock.calls[0][0].data).not.toHaveProperty('kktp');
+    await service.update('lms-1', UpdateLmsModuleSchema.parse({ kktp: 0 }), GURU);
+    expect(updateMany.mock.calls[1][0].data).toEqual({ kktp: 0 });
+  });
+
+  it('uses the configured threshold for draft modules automatically created from an approved RPP', async () => {
+    const createDraft = jest.fn();
+    const listener = new LmsEventListener({
+      lmsModule: { findFirst: jest.fn().mockResolvedValue(null), create: createDraft.mockResolvedValue({ id: 'module' }) },
+      rpp: { findUnique: jest.fn().mockResolvedValue({
+        id: 'rpp', teacherId: 'teacher', classId: 'class', subject: 'Pemrograman Web',
+        title: 'Struktur HTML', academicYear: '2025/2026', semester: 1, body: {},
+      }) },
+      kktpConfig: { findUnique: jest.fn().mockResolvedValue({ kktp: 83 }) },
+    } as unknown as PrismaService);
+    await listener.handleRppReviewed({
+      rppId: 'rpp', teacherId: 'teacher', title: 'Struktur HTML',
+      decision: 'approved', note: null, reviewedAtIso: '2026-07-05T10:00:00Z',
+    });
+    expect(createDraft).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ kktp: 83 }),
+    }));
   });
 
   it('create publish=false → status draft', async () => {

@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Post, Put, Query } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, Param, ParseUUIDPipe, Post, Put, Query } from '@nestjs/common';
 import type { AuthUser } from '@smk/auth';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Roles } from '../auth/decorators/roles.decorator';
@@ -9,6 +9,7 @@ import { ProgramDraftSchema, ProgramKindChangeSchema, ProgramKindListSchema, Pro
   ProgramKindSchema, ProgramProfileSchema, ProgramProctorSearchSchema, ShareProgramPackageSchema,
   type ProgramDraft, type ProgramKind, type ProgramKindChange, type ProgramKindList, type ProgramProfile } from './assessment-program-contract';
 import { AssessmentProgramService } from './assessment-program.service';
+import { AssessmentCompletionConfirmationSchema } from './assessment-completion-plan';
 
 @Controller('assessment-programs')
 export class AssessmentProgramController {
@@ -86,8 +87,10 @@ export class AssessmentProgramController {
 
   @Post(':id/complete')
   @Roles(...programStaffRoles)
-  complete(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser) {
-    return this.programs.complete(id, user);
+  complete(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser, @Body() body: unknown) {
+    const confirmation = AssessmentCompletionConfirmationSchema.safeParse(body ?? {});
+    if (!confirmation.success) throw new BadRequestException('Versi pratinjau nilai belum valid.');
+    return this.programs.complete(id, user, confirmation.data);
   }
 
   @Get(':id/participants')

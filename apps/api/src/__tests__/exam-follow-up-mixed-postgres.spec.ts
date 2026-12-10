@@ -404,7 +404,7 @@ postgres('Tindak lanjut ujian lintas mapel pada PostgreSQL', () => {
     const directSlot = await slot('Lab Susulan', 95, 110);
     await db.examParticipant.createMany({data:[
       {sessionId:directOrigin.session.id,studentId:makeUp.id,attendanceStatus:'sakit'},
-      {sessionId:directOrigin.session.id,studentId:secondMakeUp.id,attendanceStatus:'alpha'},
+      {sessionId:directOrigin.session.id,studentId:secondMakeUp.id},
     ]});
     const alternate = await db.examPackage.create({data:{
       teacherId:directOrigin.pkg.teacherId, subject:directOrigin.pkg.subject, title:'Paket setara', version:1,
@@ -412,9 +412,19 @@ postgres('Tindak lanjut ujian lintas mapel pada PostgreSQL', () => {
     }});
     const directRows = (await req(guruB,'GET',directOrigin.session.id+'/teacher-follow-ups'))
       .json<Array<{studentId:string;version:string;choices:string[]}>>();
-    expect(directRows.every(row => row.choices.includes('absence'))).toBe(true);
-    const plan = { choice:'absence', packageId:alternate.id, slotId:directSlot.id,
+    expect(directRows).toEqual(expect.arrayContaining([
+      expect.objectContaining({studentId:makeUp.id,choices:['absence'],requiresTeacherConfirmation:false}),
+      expect.objectContaining({studentId:secondMakeUp.id,attendance:null,choices:[],requiresTeacherConfirmation:true}),
+    ]));
+    const plan = { choice:'absence', packageId:alternate.id, slotId:directSlot.id, teacherConfirmedUnstarted:true,
       participants:directRows.map(({studentId,version})=>({studentId,version})) };
+    const withoutConfirmation = { choice:plan.choice, packageId:plan.packageId, slotId:plan.slotId, participants:plan.participants };
+    expect((await req(guruB,'POST',directUrl+'/preview',withoutConfirmation)).statusCode).toBe(409);
+    expect((await req(guruA,'POST',directUrl+'/preview',plan)).statusCode).toBe(404);
+    const noAttendance = plan.participants.find(row=>row.studentId===secondMakeUp.id)!;
+    expect((await req(guruB,'PUT',directOrigin.session.id+'/teacher-follow-ups/'+secondMakeUp.id,{
+      choice:'absence',version:noAttendance.version,packageId:alternate.id,
+    })).statusCode).toBe(409);
     const slotsPath = directUrl+'/slots?day='+wibDay(directSlot.opensAt);
     expect((await req(guruB,'GET',slotsPath)).json()).toEqual(expect.arrayContaining([expect.objectContaining({id:directSlot.id})]));
     expect((await req(guruA,'GET',slotsPath)).statusCode).toBe(404);
@@ -510,7 +520,7 @@ postgres('Tindak lanjut ujian lintas mapel pada PostgreSQL', () => {
     expect((await req(guruB,'POST',directUrl+'/preview',plan)).statusCode).toBe(409);
     const restored = await db.examParticipant.update({
       where:{sessionId_studentId:{sessionId:directOrigin.session.id,studentId:firstParticipant!.studentId}},
-      data:{attendanceStatus:firstParticipant!.studentId===makeUp.id?'sakit':'alpha',attendanceRevision:{increment:1}},
+      data:{attendanceStatus:firstParticipant!.studentId===makeUp.id?'sakit':null,attendanceRevision:{increment:1}},
     });
     expect(restored.attendanceRevision).toBe(2);
     const refreshed = (await req(guruB,'GET',directOrigin.session.id+'/teacher-follow-ups'))
@@ -520,7 +530,8 @@ postgres('Tindak lanjut ujian lintas mapel pada PostgreSQL', () => {
     if (preview.statusCode !== 201) throw Error(preview.body);
     expect(preview.json()).toMatchObject({hasConflict:false,overCapacity:false,room:{id:directSlot.id,distributed:2}});
     expect(await db.examFollowUp.count({where:{sessionId:directOrigin.session.id}})).toBe(0);
-    const intent = {plan,version:preview.json().version,requestId:randomUUID()};
+    expect((await req(guruB,'POST',directUrl+'/preview',{...plan,note:'x'.repeat(501)})).statusCode).toBe(400);
+    const intent = {plan:{...plan,note:'Riwayat pengerjaan telah diperiksa.'},version:preview.json().version,requestId:randomUUID()};
     expect((await req(guruB,'POST',directUrl,{...intent,version:'0'.repeat(64)})).statusCode).toBe(409);
     const gradeBeforePublish = await db.grade.create({data:{studentId:secondMakeUp.id,assignmentId:directOrigin.assignment.id,
       submittedBy:guruB.id,academicYear:studyYear,semester:1,type:'uas',score:86}});
@@ -528,6 +539,12 @@ postgres('Tindak lanjut ujian lintas mapel pada PostgreSQL', () => {
     expect(await db.examSchedule.count({where:{makeupOfSessionId:directOrigin.session.id}})).toBe(0);
     expect(await db.examFollowUp.count({where:{sessionId:directOrigin.session.id}})).toBe(0);
     await db.grade.delete({where:{id:gradeBeforePublish.id}});
+    const sourceAttempt = await db.assessmentResponse.create({data:{sessionId:directOrigin.session.id,
+      studentId:secondMakeUp.id,startedAt:time(-90)}});
+    expect((await req(guruB,'POST',directUrl,intent)).statusCode).toBe(409);
+    expect(await db.examSchedule.count({where:{makeupOfSessionId:directOrigin.session.id}})).toBe(0);
+    expect(await db.examFollowUp.count({where:{sessionId:directOrigin.session.id}})).toBe(0);
+    await db.assessmentResponse.delete({where:{id:sourceAttempt.id}});
     const writesDirect = await Promise.all([
       req(guruB,'POST',directUrl,intent),req(guruB,'POST',directUrl,intent),
     ]);
@@ -538,8 +555,16 @@ postgres('Tindak lanjut ujian lintas mapel pada PostgreSQL', () => {
     expect(await db.examSchedule.count({where:{makeupOfSessionId:directOrigin.session.id,publishedAt:null}})).toBe(0);
     expect(await db.examParticipant.count({where:{sessionId:directChild}})).toBe(2);
     expect(await db.examParticipantPrintIdentity.count({where:{sessionId:directChild}})).toBe(2);
-    expect(await db.auditLog.count({where:{resourceId:intent.requestId,action:'exam.follow_up.publish_direct'}})).toBe(1);
-    const scheduleVisible = (await req(makeUpUser,'GET','?day='+wibDay(directSlot.opensAt))).json();
+    const directAudits = await db.auditLog.findMany({where:{resourceId:intent.requestId,action:'exam.follow_up.publish_direct'}});
+    expect(directAudits).toHaveLength(1);
+    expect(directAudits[0]!.metadata).toMatchObject({teacherConfirmedUnstartedStudentIds:[secondMakeUp.id]});
+    expect(await db.examFollowUp.findUniqueOrThrow({where:{sessionId_studentId:{
+      sessionId:directOrigin.session.id,studentId:secondMakeUp.id,
+    }}})).toMatchObject({note:'Riwayat pengerjaan telah diperiksa.'});
+    expect(await db.examParticipant.findUniqueOrThrow({where:{sessionId_studentId:{
+      sessionId:directOrigin.session.id,studentId:secondMakeUp.id,
+    }}})).toMatchObject({attendanceStatus:null});
+    const scheduleVisible = (await req(secondMakeUpUser,'GET','?day='+wibDay(directSlot.opensAt))).json();
     expect(scheduleVisible.rows).toEqual(expect.arrayContaining([expect.objectContaining({sessionId:directChild,followUpKind:'absence'})]));
     const adaptive = await seed(guruA,'QA Lanjutan langsung',roomClass.id);
     const lockedId = adaptive.questions[0]!.id;
@@ -567,7 +592,7 @@ postgres('Tindak lanjut ujian lintas mapel pada PostgreSQL', () => {
       .toMatchObject({continuationSnapshot:expect.objectContaining({lockedIds:[lockedId]})});
 
     await db.examSchedule.update({where:{sessionId:directChild},data:{opensAt:time(-1),latestEntryAt:time(6),closesAt:time(8)}});
-    const directLearner = actors.get(makeUpUser.keycloakId)!;
+    const directLearner = actors.get(secondMakeUpUser.keycloakId)!;
     const directDevice = randomUUID();
     const directAttempt = await grading.startResponse(directChild,directLearner,directDevice);
     expect(directAttempt.questions).toHaveLength(2);
@@ -581,9 +606,9 @@ postgres('Tindak lanjut ujian lintas mapel pada PostgreSQL', () => {
     const directTeacher = actors.get(guruB.keycloakId)!;
     await grading.completeSession(directChild,directTeacher);
     await expect(grading.completeSession(directChild,directTeacher)).rejects.toMatchObject({status:409});
-    expect(await db.assessmentResponse.count({where:{sessionId:directChild,studentId:makeUp.id}})).toBe(1);
+    expect(await db.assessmentResponse.count({where:{sessionId:directChild,studentId:secondMakeUp.id}})).toBe(1);
     const officialDirect = await db.grade.findMany({where:{assignmentId:directOrigin.assignment.id},select:{score:true,studentId:true,type:true}});
-    expect(officialDirect.map(({score,...row})=>({...row,score:Number(score)}))).toEqual([{score:100,studentId:makeUp.id,type:'uas'}]);
+    expect(officialDirect.map(({score,...row})=>({...row,score:Number(score)}))).toEqual([{score:100,studentId:secondMakeUp.id,type:'uas'}]);
     const directGrades = await gradebook.findAll({
       page:1,limit:30,semester:1,academicYear:studyYear,assignmentId:directOrigin.assignment.id,
     },directTeacher);

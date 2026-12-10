@@ -1,4 +1,6 @@
 import { Test } from '@nestjs/testing';
+import type { ExecutionContext } from '@nestjs/common';
+import type { AuthUser } from '@smk/auth';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { logger } from '@smk/logger';
@@ -26,6 +28,16 @@ describe('assessment stream through actual HTTP framework boundary', () => {
     broken = false,
     revoked = false;
   let remedialCount = 1;
+  let activeAssignment = true;
+  let revokeOnNextRead = false;
+  const teacher: AuthUser = {
+    keycloakId: 'teacher', roles: ['GURU'], email: 'synthetic@example.invalid',
+    username: 'synthetic', fullName: 'Synthetic Teacher',
+  };
+  const assignment = {
+    id: 'synthetic-assignment', teacherId: 'owner', classId: 'synthetic-class',
+    subject: 'Matematika', academicYear: '2026/2027',
+  };
   const responseScopes: unknown[] = [];
   const countRemedials = jest.fn(async () => remedialCount);
   const used = new Set<string>();
@@ -37,6 +49,9 @@ describe('assessment stream through actual HTTP framework boundary', () => {
     type: 'diagnostik',
     status: 'active',
     purpose: 'regular',
+    teachingAssignment: assignment as typeof assignment | null,
+    academicYear: assignment.academicYear,
+    module: { subject: assignment.subject, kktp: 75 },
     questions: [],
   };
   const info = jest.spyOn(logger, 'info').mockImplementation(() => logger);
@@ -69,12 +84,15 @@ describe('assessment stream through actual HTTP framework boundary', () => {
       }),
     },
     assessmentSession: { findUnique: async () => session, findMany: async () => [] },
+    academicYear: { findMany: async () => [{ code: assignment.academicYear }] },
+    teachingAssignment: { findFirst: async () => activeAssignment ? { id: assignment.id } : null },
     assessmentEventOutbox: { findMany: async () => [] },
     assessmentResponse: {
       findMany: async (args: { where: unknown }) => {
         responseScopes.push(args.where);
         reads++;
         if (broken) throw Error('Synthetic persistence unavailable');
+        if (revokeOnNextRead) activeAssignment = false;
         return (
           session.purpose === 'remedial' ? [score, 0].slice(0, remedialCount) : [score, 0]
         ).map((value, i) => ({
@@ -112,6 +130,10 @@ describe('assessment stream through actual HTTP framework boundary', () => {
     app = module.createNestApplication<NestFastifyApplication>(new FastifyAdapter(), {
       logger: false,
     });
+    app.useGlobalGuards({ canActivate(context: ExecutionContext) {
+      context.switchToHttp().getRequest<{ user: AuthUser }>().user = teacher;
+      return true;
+    } });
     app.useGlobalInterceptors(new LoggingInterceptor());
     await app.listen(0, '127.0.0.1');
     origin = await app.getUrl();
@@ -126,6 +148,9 @@ describe('assessment stream through actual HTTP framework boundary', () => {
     session.status = 'active';
     session.purpose = 'regular';
     remedialCount = 1;
+    activeAssignment = true;
+    revokeOnNextRead = false;
+    session.teachingAssignment = assignment;
     responseScopes.length = 0;
     countRemedials.mockClear();
     info.mockClear();
@@ -136,8 +161,8 @@ describe('assessment stream through actual HTTP framework boundary', () => {
     info.mockRestore();
     error.mockRestore();
   });
-  const streamUrl = (token: string) =>
-    origin + '/assessment/sessions/' + sid + '/stream?token=' + token;
+  const sessionUrl = (route: string) => origin + '/assessment/sessions/' + sid + '/' + route;
+  const streamUrl = (token: string) => sessionUrl('stream?token=' + token);
   async function frames(token: string, number: number) {
     const c = new AbortController(),
       timer = setTimeout(() => c.abort(), 10000);
@@ -145,25 +170,25 @@ describe('assessment stream through actual HTTP framework boundary', () => {
     const reader = response.body!.getReader();
     let text = '';
     const decoder = new TextDecoder();
-    const next = async () => {
-      while (text.split('\n').filter((l) => l.startsWith('data:')).length < number) {
+    const messageFrames = () => text.split(/\r?\n\r?\n/).slice(0, -1)
+      .map((frame) => frame.split(/\r?\n/))
+      .filter((lines) => !lines.some((line) => line.startsWith('event:')))
+      .flatMap((lines) => lines.filter((line) => line.startsWith('data:')));
+    const next = async (limit = number) => {
+      while (messageFrames().length < limit) {
         const part = await reader.read();
         if (part.done) break;
-        text += decoder.decode(part.value);
+        text += decoder.decode(part.value, { stream: true });
       }
-      return text
-        .split('\n')
-        .filter((l) => l.startsWith('data:'))
-        .map(
-          (l) =>
-            JSON.parse(l.slice(5)) as {
-              rata: number | null;
-              finalCount: number;
-              pendingManualCount: number;
-              sessionStatus: string;
-              roster: Array<{ nilai: number | null }>;
-            },
-        );
+      return messageFrames().map(
+        (line) => JSON.parse(line.slice(5)) as {
+          rata: number | null;
+          finalCount: number;
+          pendingManualCount: number;
+          sessionStatus: string;
+          roster: Array<{ nilai: number | null }>;
+        },
+      );
     };
     return {
       response,
@@ -258,12 +283,13 @@ describe('assessment stream through actual HTTP framework boundary', () => {
           selesai: count,
           belum: 0,
         });
-        const results = await service.getResults(sid, {
-          keycloakId: 'teacher',
-          roles: ['GURU'],
-        } as Parameters<AssessmentService['getResults']>[1]);
-        expect(results.classStudentCount).toBe(count);
-        expect(results.submitted).toBe(count);
+        const [results, analysis] = await Promise.all([
+          fetch(sessionUrl('results')), fetch(sessionUrl('analysis')),
+        ]);
+        expect(results.status).toBe(200);
+        expect(await results.json()).toMatchObject({ classStudentCount: count, submitted: count });
+        expect(analysis.status).toBe(200);
+        expect(await analysis.json()).toMatchObject({ summary: { totalStudents: count } });
         expect(countRemedials).toHaveBeenCalledWith({
           where: { sessionId: sid, status: { not: 'cancelled' } },
         });
@@ -281,6 +307,45 @@ describe('assessment stream through actual HTTP framework boundary', () => {
         c.stop();
       }
     },
+  );
+  it.each(['missing', 'inactive'] as const)(
+    'denies remedial results, analysis and monitor before reading responses when the assignment is %s',
+    async (state) => {
+      session.purpose = 'remedial';
+      if (state === 'missing') session.teachingAssignment = null;
+      else activeAssignment = false;
+      for (const route of ['results', 'analysis']) {
+        const response = await fetch(sessionUrl(route));
+        expect(response.status).toBe(409);
+        expect(await response.json()).not.toHaveProperty('responses');
+      }
+      const stream = await frames(good, 1);
+      try {
+        expect(await stream.next()).toEqual([]);
+        expect(reads).toBe(0);
+      } finally {
+        stream.stop();
+      }
+    },
+  );
+  it.each([false, true])(
+    'closes remedial SSE before sending more results on revocation (during read: %s)',
+    async (duringRead) => {
+      session.purpose = 'remedial';
+      const stream = await frames(good, 1);
+      try {
+        const first = await stream.next();
+        expect(first).toHaveLength(1);
+        const before = reads;
+        if (duringRead) revokeOnNextRead = true;
+        else activeAssignment = false;
+        expect(await stream.next(2)).toEqual(first);
+        expect(reads).toBe(before + (duringRead ? 1 : 0));
+      } finally {
+        stream.stop();
+      }
+    },
+    12000,
   );
   it.each([
     ['invalid', 'invalid', 401],

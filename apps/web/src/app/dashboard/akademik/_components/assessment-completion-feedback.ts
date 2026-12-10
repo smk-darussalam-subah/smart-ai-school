@@ -4,32 +4,36 @@ type Completion = Pick<
   AssessmentSessionData,
   'purpose' | 'type' | 'gradeTarget' | 'gradingSummary'
 >;
+export type AssessmentGradeColumn = 'uh' | 'uts' | 'uas';
 
 export function assessmentCompletionLabel(session: Completion | null): string {
   return session?.purpose === 'remedial' ||
     session?.type === 'diagnostik' ||
     session?.gradeTarget === null
     ? 'Selesaikan sesi'
-    : 'Selesaikan dan sinkron Gradebook';
+    : 'Tutup sesi dan simpan nilai';
 }
 
-/** A finished session is not proof that every answer has a final Grade. */
-export function assessmentCompletionMessage(session: Completion | undefined): string {
-  if (session?.purpose === 'remedial')
-    return 'Sesi remedial selesai. Tinjau hasil peserta untuk menetapkan nilai.';
-  const summary = session?.gradingSummary;
-  if (
-    session?.type === 'diagnostik' ||
-    session?.gradeTarget === null ||
-    summary?.gradeTarget === null
-  ) {
-    return 'Sesi selesai. Asesmen ini tidak masuk Gradebook.';
-  }
-  if (!summary) return 'Sesi selesai. Periksa Gradebook untuk melihat nilai terbaru.';
-  const saved =
-    summary.gradedCount > 0 ? `${summary.gradedCount} nilai tersimpan di Gradebook.` : '';
-  const pending =
-    summary.pendingManualCount > 0 ? `${summary.pendingManualCount} jawaban menunggu koreksi.` : '';
-  if (!saved && !pending) return 'Sesi selesai. Belum ada nilai final untuk disimpan.';
-  return ['Sesi selesai.', saved, pending].filter(Boolean).join(' ');
+/** Use the acknowledged summary, including unchanged grades and pending manual scores. */
+export function assessmentCompletionOutcome(session: Completion) {
+  if (session.purpose === 'remedial') return {
+    title: 'Sesi remedial ditutup',
+    description: 'Tinjau hasil peserta untuk menetapkan nilai remedial.',
+  };
+  const summary = session.gradingSummary;
+  const target = summary?.gradeTarget;
+  const separate = session.type === 'diagnostik' || session.gradeTarget === null;
+  const column: AssessmentGradeColumn | undefined = !separate && summary && summary.gradedCount > 0 &&
+    (target === 'uh' || target === 'uts' || target === 'uas') && target === session.gradeTarget ? target : undefined;
+  const pending = summary?.pendingManualCount ?? 0;
+  return {
+    title: session.type === 'sumatif' ? 'Sesi ujian ditutup' : 'Asesmen selesai',
+    description: column && summary ? `${summary.gradedCount} peserta memiliki nilai ${column.toUpperCase()} di Gradebook.`
+      : separate ? 'Hasil asesmen tersedia di luar Gradebook.'
+        : summary?.gradedCount === 0 ? 'Belum ada nilai resmi dari sesi ini di Gradebook.'
+          : 'Sesi telah ditutup. Lihat hasil peserta untuk mengetahui status nilai.',
+    detail: pending > 0 ? `${pending} jawaban menunggu koreksi.` : undefined,
+    pending,
+    column,
+  };
 }

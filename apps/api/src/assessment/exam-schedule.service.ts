@@ -4,6 +4,7 @@ import { continuationRead, continuationSnapshot } from './exam-continuation';
 import { followUpPlanVersion, followUpWindowConflict, reservedFollowUpWindows,
   type DirectFollowUp, type MixedFollowUp, type PublishDirectFollowUp, type SaveMixedFollowUp } from './exam-follow-up-planning';
 import { examListPlan } from './exam-list-query';
+import { readExamMonitoring } from './exam-monitoring';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { AuthUser } from '@smk/auth';
@@ -28,7 +29,14 @@ import {
 const managerRoles = ['SUPER_ADMIN', 'WAKA_KURIKULUM'];
 type MakeupCandidate = { fullName: string; gradeId?: string; snapshot?: ExamMakeupGradeSnapshot };
 type FollowUpSource = Awaited<ReturnType<typeof followUpSource>>;
-type DirectFollowUpOrigin = { sessionId: string; source: FollowUpSource; choice: DirectFollowUp['choice']; packageId: string };
+type DirectFollowUpOrigin = { sessionId: string; source: FollowUpSource; choice: DirectFollowUp['choice']; packageId: string;
+  teacherConfirmedUnstarted: boolean };
+type FollowUpRow = Awaited<ReturnType<typeof teacherFollowUps>>[number];
+
+function canScheduleFollowUp(row: FollowUpRow, choice: FollowUpRow['choices'][number], direct?: DirectFollowUpOrigin) {
+  return row.choices.includes(choice) ||
+    (choice === 'absence' && row.requiresTeacherConfirmation && direct?.teacherConfirmedUnstarted === true);
+}
 const programSelect = {
   ownerId: true, packageId: true, kind: { select: { category: true, allowsGrade: true } },
   classes: { select: { classId: true, assignmentId: true,
@@ -458,7 +466,7 @@ export class ExamScheduleService {
       const choice = direct?.choice ?? decision?.choice;
       const packageId = direct?.packageId ?? decision?.packageId;
       if (!row || !packageId || !choice || choice === 'remedial' ||
-        row.version !== selection.version || !row.choices.includes(choice) ||
+        row.version !== selection.version || !canScheduleFollowUp(row, choice, direct) ||
         (!direct && !decision) || (decision && (decision.choice !== choice || decision.evidenceVersion !== selection.version ||
           (decision.packageId && decision.packageId !== packageId))) ||
         (direct && (row.schedule || row.score !== null))) {
@@ -602,7 +610,8 @@ export class ExamScheduleService {
       type: source.gradeTarget, studentId: { in: input.participants.map(row => row.studentId) },
     }, select: { id: true } });
     if (officialGrade) throw new ConflictException('Sebagian peserta sudah memiliki nilai resmi. Tinjau kembali daftar siswa.');
-    const direct = { sessionId, source, choice: input.choice, packageId };
+    const direct = { sessionId, source, choice: input.choice, packageId,
+      teacherConfirmedUnstarted: input.choice === 'absence' && input.teacherConfirmedUnstarted === true };
     const result = await this.inspectMixedFollowUps(tx, {
       placements: input.participants.map(row => ({ ...row, sessionId, slotId: input.slotId })),
     }, direct);
@@ -639,14 +648,17 @@ export class ExamScheduleService {
       for (const { studentId, version, evidence } of result.targets) {
         if (!evidence.decision) {
           await tx.examFollowUp.create({ data: { sessionId, studentId, choice: direct.choice, packageId: direct.packageId,
-            evidenceVersion: version, teacherUserId: source.teacher.userId } });
+            evidenceVersion: version, teacherUserId: source.teacher.userId,
+            note: input.plan.choice === 'absence' && evidence.requiresTeacherConfirmation ? input.plan.note || null : null } });
         } else if (!evidence.decision.packageId) {
           await tx.examFollowUp.update({ where: { sessionId_studentId: { sessionId, studentId } }, data: { packageId: direct.packageId } });
         }
       }
       const published = await this.createFollowUpDraft(tx, result.targets, user, direct);
       await this.audit(tx, user, input.requestId, action, { digest, originSessionId: sessionId, sessionId: published,
-        choice: direct.choice, participantCount: result.targets.length });
+        choice: direct.choice, participantCount: result.targets.length,
+        teacherConfirmedUnstartedStudentIds: result.targets.filter(({ evidence }) => evidence.requiresTeacherConfirmation)
+          .map(({ studentId }) => studentId) });
       return { sessionId: published };
     }, { timeout: 30_000 });
   }
@@ -992,6 +1004,24 @@ export class ExamScheduleService {
       });
       return { closedAt: now };
     });
+  }
+
+  async monitoring(user: AuthUser, after?: string) {
+    if (!user.roles.some(role => ['SUPER_ADMIN', 'KEPALA_SEKOLAH', 'WAKA_KURIKULUM', 'GURU', 'TATA_USAHA'].includes(role)))
+      throw new ForbiddenException('Monitor khusus petugas ujian.');
+    const scheduled: Prisma.AssessmentSessionWhereInput = { examSchedule: { is: {
+      AND: [this.scope(user, true), { publishedAt: { not: null }, cancelledAt: null }],
+    } } };
+    const schoolWide = user.roles.some(role => [...managerRoles, 'KEPALA_SEKOLAH'].includes(role));
+    const direct: Prisma.AssessmentSessionWhereInput = { examSchedule: { is: null },
+      ...(schoolWide ? {} : { teacher: { ...OPERATIONAL_TEACHER_WHERE, user: {
+        ...OPERATIONAL_TEACHER_WHERE.user, keycloakId: user.keycloakId,
+      } } }),
+    };
+    return this.db.$transaction(
+      (tx) => readExamMonitoring(tx, this.periods, { OR: [scheduled, direct] }, after),
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+    );
   }
 
   async monitor(sessionId: string, user: AuthUser) {
@@ -1472,7 +1502,7 @@ export class ExamScheduleService {
               message: 'Usulan Guru sudah berubah. Buka kembali daftar tindak lanjut untuk memeriksa usulan terbaru.',
             });
           }
-          if (current.version !== version || !current.choices.includes(decision.choice)) {
+          if (current.version !== version || !canScheduleFollowUp(current, decision.choice, direct)) {
             throw new ConflictException({
               code: 'EXAM_FOLLOW_UP_CHANGED',
               message: 'Bukti sumber berubah. Kembalikan usulan agar Guru meninjau dan mengajukannya kembali.',
@@ -1716,7 +1746,7 @@ export class ExamScheduleService {
           const current = currentById.get(participant.studentId);
           if (participant.sourceEvidenceVersion && (!current?.decision ||
             current.decision.evidenceVersion !== participant.sourceEvidenceVersion ||
-            current.version !== participant.sourceEvidenceVersion || !current.choices.includes(current.decision.choice) ||
+            current.version !== participant.sourceEvidenceVersion || !canScheduleFollowUp(current, current.decision.choice, direct) ||
             (current.decision.packageId && current.decision.packageId !== draft.packageId)))
             throw new ConflictException('Usulan Guru atau bukti sumber berubah. Periksa kembali jadwal tindak lanjut.');
           if (direct && (current?.decision?.choice !== direct.choice || current.score !== null))

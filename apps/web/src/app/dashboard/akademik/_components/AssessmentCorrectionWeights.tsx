@@ -14,6 +14,8 @@ type CorrectionWeights = {
   questions: { id: string; type: string; points: number }[];
   config: AssessmentWeightConfig;
   version: string;
+  kktp?: { value: number | null; provenance: 'module' | 'config' | 'system_default' | 'unconfigured' };
+  makeupKktp?: { thresholds: number[]; missingCount: number } | null;
 };
 
 const point = (value: number) => formatAssessmentPoints.format(value);
@@ -129,6 +131,21 @@ export default function AssessmentCorrectionWeights({ sessionId, sessionTitle, o
       {visible && <>
         <p className="break-words text-sm font-semibold">{sessionTitle}</p>
         <p className="text-sm">Bobot berlaku untuk seluruh peserta dalam sesi ini. Nilai jawaban yang sudah dikoreksi langsung dihitung ulang sebelum sinkron ke Gradebook.</p>
+        {snapshot?.kktp?.value != null && <p className="text-sm font-medium">
+          {snapshot.kktp.provenance === 'module' ? 'KKTP modul'
+            : snapshot.kktp.provenance === 'config' ? 'KKTP mapel' : 'KKTP bawaan'} {snapshot.kktp.value}
+        </p>}
+        {snapshot?.makeupKktp && (
+          <div className="space-y-1 text-sm">
+            {snapshot.makeupKktp.thresholds.length > 0 && <p>
+              <strong>KKTP tersimpan untuk perbaikan nilai {snapshot.makeupKktp.thresholds.join(', ')}</strong>
+              {' · nilai akhir mengikuti KKTP yang tercatat untuk masing-masing peserta.'}
+            </p>}
+            {snapshot.makeupKktp.missingCount > 0 && <p>
+              KKTP tersimpan belum lengkap untuk {snapshot.makeupKktp.missingCount} peserta. Periksa rincian peserta.
+            </p>}
+          </div>
+        )}
         {loading && <p role="status" className="text-sm">Memuat bobot sesi…</p>}
         {error && <p role="alert" className="rounded-lg bg-amber-50 p-2 text-sm text-amber-950 dark:bg-amber-950 dark:text-amber-100">{error}</p>}
         {((error && !snapshot) || reloadRequired) && !loading && (

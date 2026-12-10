@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { assessmentRequest, programButton, programField, programPanel, programPrimary } from './assessment-program-client';
 
 type Observation = { dimension: string; kind: 'interest' | 'observed_strength'; interpretation: string;
@@ -50,8 +50,8 @@ export function AssessmentProfiles() {
 
 const emptyObservation = (): Observation => ({ dimension: '', kind: 'interest', interpretation: '' });
 
-export function ProgramProfileEditor({ id, profile, separate }: {
-  id: string; profile: boolean; separate: boolean;
+export function ProgramProfileEditor({ id, profile, separate, openResults }: {
+  id: string; profile: boolean; separate: boolean; openResults?: boolean;
 }) {
   const [participants, setParticipants] = useState<Participant[]>();
   const [error, setError] = useState('');
@@ -69,11 +69,12 @@ export function ProgramProfileEditor({ id, profile, separate }: {
   const invalidate = () => {
     setInstrument(''); setVersion(''); setSummary(''); setNext(''); setObservations([emptyObservation()]); setPublish(false); setPublished(false);
   };
-  function load() {
+  const load = useCallback(() => {
     setError(''); setBusy(true);
     void assessmentRequest<Participant[]>('assessment-programs/' + id + '/participants').then(setParticipants)
       .catch((failure: Error) => setError(failure.message)).finally(() => setBusy(false));
-  }
+  }, [id]);
+  useEffect(() => { if (openResults) load(); }, [openResults, load]);
   function chooseStudent(idOfStudent: string) {
     setStudent(''); invalidate(); setError(''); setNotice('');
     if (!idOfStudent) return;

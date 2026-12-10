@@ -7,6 +7,7 @@
 
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
+import { resolveKktpThreshold, SYSTEM_DEFAULT_KKTP } from '../academic/kktp-resolver';
 import { PrismaService } from '../prisma/prisma.service';
 import { EVENTS, RppReviewedPayload } from '../events/events.types';
 
@@ -47,7 +48,9 @@ export class LmsEventListener {
       // Extract metadata dari RPP body (JSONB — Modul Ajar terstruktur)
       const body = (rpp.body ?? {}) as Record<string, unknown>;
       const jpAllocation = typeof body['jpAllocation'] === 'number' ? body['jpAllocation'] as number : null;
-      const kktp = typeof body['kktp'] === 'number' ? body['kktp'] as number : 75; // default KKM
+      const kktp = typeof body.kktp === 'number'
+        ? body.kktp
+        : (await resolveKktpThreshold(this.prisma, rpp)).value ?? SYSTEM_DEFAULT_KKTP;
       const tpArray = Array.isArray(body['tp']) ? body['tp'] as string[] : [];
       const tp = tpArray.length > 0 ? tpArray[0]!.slice(0, 50) : null;
 
