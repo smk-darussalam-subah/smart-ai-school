@@ -53,12 +53,12 @@ export class AssessmentCompletionPlan {
     return { version, counts, rows: this.rows, notSubmitted: this.notSubmitted };
   }
 
-  assertConfirmation(expectedVersion: string) {
+  assertConfirmation(expectedVersion: string, saveOtherParticipants = false) {
     const snapshot = this.snapshot();
     if (snapshot.version !== expectedVersion) {
       throw new ConflictException('Data peserta atau nilai berubah. Muat ulang pratinjau dan periksa kembali.');
     }
-    if (snapshot.counts.conflict > 0) {
+    if (!saveOtherParticipants && snapshot.counts.conflict > 0) {
       throw new ConflictException('Ada nilai resmi atau penugasan yang bentrok. Periksa rincian sebelum finalisasi.');
     }
   }

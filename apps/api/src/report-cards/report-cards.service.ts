@@ -608,7 +608,7 @@ export class ReportCardsService {
     db: ReportSnapshotDb, studentIds: string[], classId: string, academicYear: string, semester: number,
   ) {
     const grades = await db.grade.findMany({
-      where: { studentId: studentIds.length === 1 ? studentIds[0] : { in: studentIds }, academicYear, semester, assignment: { classId } },
+      where: { archivedAt: null, studentId: studentIds.length === 1 ? studentIds[0] : { in: studentIds }, academicYear, semester, assignment: { classId } },
       select: { studentId: true, score: true, type: true, updatedAt: true, assignment: { select: { subject: true } } },
     });
     type SubjectGroup = { count: number; byType: Map<string, number[]> };
@@ -1130,7 +1130,7 @@ export class ReportCardsService {
       select: { id: true, title: true, subject: true, body: true, updatedAt: true },
       orderBy: [{ title: 'asc' }, { id: 'asc' }],
     }), withGradebook ? tx.grade.findMany({
-      where: { studentId: report.studentId, academicYear: report.academicYear, semester: report.semester,
+      where: { archivedAt: null, studentId: report.studentId, academicYear: report.academicYear, semester: report.semester,
         assignmentId: { in: eligible.map(item => item.id) } },
       select: teacherCapaianGradeSelect,
     }) : []]);
@@ -1191,7 +1191,7 @@ export class ReportCardsService {
         await lockReportPermissionSnapshot(tx, user.keycloakId, 'academic.grade.read');
         await assertFreshMutationAuthority(tx, this.permissions, user.keycloakId, 'academic.grade.read', ['GURU']);
         const grades = await tx.grade.findMany({
-          where: { studentId: report.studentId, academicYear: report.academicYear, semester: report.semester, assignmentId: assignment.id },
+          where: { archivedAt: null, studentId: report.studentId, academicYear: report.academicYear, semester: report.semester, assignmentId: assignment.id },
           select: teacherCapaianGradeSelect,
         });
         if (teacherGradeRevision(grades) !== dto.expectedGradeRevision ||

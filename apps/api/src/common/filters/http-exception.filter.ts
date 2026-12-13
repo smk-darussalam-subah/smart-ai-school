@@ -22,7 +22,9 @@ interface ErrorResponse {
     | 'EXAM_DEVICE_CHANGED'
     | 'EXAM_DEADLINE'
     | 'EXAM_FOLLOW_UP_CHANGED'
-    | 'EXAM_SLOT_PAGE_CHANGED';
+    | 'EXAM_SLOT_PAGE_CHANGED'
+    | 'REMEDIAL_SCHEDULE_CONFLICT';
+  remedialSchedule?: { opensAt: string; dueAt: string; durationMinutes: number };
 }
 
 @Catch()
@@ -36,6 +38,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
     let message: string | string[] = 'Terjadi kesalahan pada server';
     let errorType = 'Internal Server Error';
     let safeCode: ErrorResponse['code'];
+    let remedialSchedule: ErrorResponse['remedialSchedule'];
 
     if (exception instanceof HttpException) {
       statusCode = exception.getStatus();
@@ -61,6 +64,16 @@ export class HttpExceptionFilter implements ExceptionFilter {
             resp.code === 'EXAM_FOLLOW_UP_CHANGED' || resp.code === 'EXAM_SLOT_PAGE_CHANGED')
         ) {
           safeCode = resp.code;
+        }
+        if (statusCode === HttpStatus.CONFLICT && resp.code === 'REMEDIAL_SCHEDULE_CONFLICT') {
+          const schedule = resp.remedialSchedule as Partial<NonNullable<ErrorResponse['remedialSchedule']>> | undefined;
+          if (typeof schedule?.opensAt === 'string' && typeof schedule.dueAt === 'string' &&
+            typeof schedule.durationMinutes === 'number') {
+            safeCode = resp.code;
+            remedialSchedule = {
+              opensAt: schedule.opensAt, dueAt: schedule.dueAt, durationMinutes: schedule.durationMinutes,
+            };
+          }
         }
       }
 
@@ -90,6 +103,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
       timestamp: new Date().toISOString(),
       path: request.url,
       ...(safeCode ? { code: safeCode } : {}),
+      ...(remedialSchedule ? { remedialSchedule } : {}),
     };
 
     reply.status(statusCode).send(response);

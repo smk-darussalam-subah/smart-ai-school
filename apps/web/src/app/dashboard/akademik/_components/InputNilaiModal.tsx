@@ -24,6 +24,7 @@ const TYPES: [string, string][] = [
 ];
 
 interface Props {
+  initialStudentId?: string;
   classId: string;
   className: string;
   subject: string;
@@ -34,6 +35,7 @@ interface Props {
 }
 
 export default function InputNilaiModal({
+  initialStudentId,
   classId,
   className,
   subject,
@@ -43,7 +45,8 @@ export default function InputNilaiModal({
   onClose,
 }: Props) {
   const { roster, status: rosterStatus, error: rosterError, retry } = useClassRoster(classId);
-  const [studentId, setStudentId] = useState('');
+  const [studentId, setStudentId] = useState(initialStudentId ?? '');
+  const request = useRef<{ payload: string; id: string } | null>(null);
   const [type, setType] = useState('uh');
   const [score, setScore] = useState('');
   const [saving, setSaving] = useState(false);
@@ -81,14 +84,10 @@ export default function InputNilaiModal({
     setSaving(true);
     setError('');
     try {
-      const r = await createGrade({
-        studentId,
-        assignmentId,
-        semester,
-        academicYear,
-        score: numericScore,
-        type,
-      });
+      const payload = { studentId, assignmentId, semester, score: numericScore, type };
+      const key = JSON.stringify(payload);
+      if (request.current?.payload !== key) request.current = { payload: key, id: crypto.randomUUID() };
+      const r = await createGrade({ ...payload, requestId: request.current.id });
       if (r?.success) setDone(true);
       else setError(r?.error || 'Nilai belum tersimpan. Silakan coba lagi.');
     } catch {
@@ -195,6 +194,7 @@ export default function InputNilaiModal({
               <Input
                 id="in-score"
                 type="number"
+                step="any"
                 min={0}
                 max={100}
                 className="min-h-11 border-slate-300 bg-white text-slate-950 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100"

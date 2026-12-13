@@ -32,6 +32,9 @@ import { UpdateGradeDto } from './dto/update-grade.dto';
 import { ListGradesQuery } from './dto/list-grades.dto';
 import { EVENTS, GradeSubmittedPayload } from '../events/events.types';
 import { AcademicPeriodService } from '../academic-period/academic-period.service';
+import { PermissionsService } from '../permissions/permissions.service';
+import { assertFreshMutationAuthority } from '../common/helpers/identity-mutation-lock';
+import { OPERATIONAL_TEACHER_WHERE } from '../common/helpers/operational-teacher';
 import { parseMakeupGradeSnapshot } from '../assessment/exam-makeup-grade';
 
 // ── Konstanta ─────────────────────────────────────────────────────────────────
@@ -51,6 +54,11 @@ const GRADE_SELECT = {
   notes:        true,
   submittedBy:  true,
   sourceAssessmentSessionId: true,
+  requestId: true,
+  archivedAt: true,
+  archivedBy: true,
+  archiveReason: true,
+  sourceAssessmentSession: { select: { title: true, examSchedule: { select: { makeupOfSessionId: true } } } },
   createdAt:    true,
   updatedAt:    true,
   student: {
@@ -83,6 +91,53 @@ export class GradeService {
     private readonly academicPeriod: AcademicPeriodService,
   ) {}
 
+  async roster(
+    { assignmentId, academicYear, semester }: { assignmentId: string; academicYear: string; semester: number },
+    user: AuthUser,
+  ) {
+    const teacherId = await resolveTeacherId(this.prisma, user.keycloakId);
+    return this.prisma.$transaction(async tx => {
+      const assignment = await tx.teachingAssignment.findFirst({
+        where: { id: assignmentId, academicYear, teacherId },
+        select: { classId: true },
+      });
+      if (!assignment) throw new NotFoundException('Penugasan rombel untuk periode ini tidak ditemukan.');
+
+      const active = await this.academicPeriod.getActivePeriod(tx);
+      const period = await this.academicPeriod.findPeriodByCodeAndSemester(academicYear, semester, tx);
+      const { classId } = assignment;
+      const historical = active.semesterId !== period.semesterId;
+      const where: Prisma.StudentWhereInput = historical
+        ? {
+          deletedAt: null,
+          joinedAt: { lte: period.endDate },
+          OR: [
+            { grades: { some: { assignmentId, academicYear, semester } } },
+            { reportCards: { some: { classId, academicYear, semester, distributedAt: { not: null } } } },
+            { attendance: { some: { classId, date: { gte: period.startDate, lte: period.endDate } } } },
+            { sessionAttendance: { some: { session: { classId, semesterId: period.semesterId } } } },
+            { examParticipations: { some: { rosterClassId: classId, schedule: {
+              publishedAt: { not: null }, cancelledAt: null, session: { academicYear, semester },
+            } } } },
+            { examParticipations: { some: { rosterClassId: null, schedule: {
+              publishedAt: { not: null }, cancelledAt: null,
+              session: { classId, academicYear, semester, program: null },
+            } } } },
+          ],
+        }
+        : { classId, status: 'active', deletedAt: null, joinedAt: { lte: period.endDate } };
+      const rows = await tx.student.findMany({
+        where,
+        orderBy: [{ user: { fullName: 'asc' } }, { id: 'asc' }],
+        select: { id: true, nis: true, user: { select: { fullName: true } } },
+      });
+      return {
+        historical,
+        students: rows.map(row => ({ id: row.id, nis: row.nis, name: row.user.fullName })),
+      };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+  }
+
   /** keycloakId → student.id[] (satu atau lebih anak untuk ORANG_TUA) */
   private async resolveChildStudentIds(keycloakId: string): Promise<string[]> {
     const userId = await resolveUserId(this.prisma, keycloakId);
@@ -111,12 +166,15 @@ export class GradeService {
     const assignmentFilter: Prisma.TeachingAssignmentWhereInput = {};
     if (query.classId) assignmentFilter.classId = query.classId;
 
-    const ownsAssignments = isGuruOnly(user) && !user.roles.includes('WAKA_KURIKULUM');
+    const ownsAssignments = isGuruOnly(user) && (!user.roles.includes('WAKA_KURIKULUM') || query.includeArchived);
+    const includeHistory = query.includeArchived && (ownsAssignments || user.roles.includes('SUPER_ADMIN'));
+    if (!includeHistory) where.archivedAt = null;
     if (ownsAssignments) {
       // GURU: hanya nilai dari assignment yang dipegang sendiri
       const myTeacherId = await resolveTeacherId(this.prisma, user.keycloakId);
       assignmentFilter.teacherId = myTeacherId;
       where.assignment = assignmentFilter;
+      if (query.studentId) where.studentId = query.studentId;
     } else if (isSiswaOnly(user)) {
       // SISWA: hanya nilai sendiri (query.studentId diabaikan)
       where.studentId = await resolveSiswaId(this.prisma, user.keycloakId);
@@ -136,23 +194,44 @@ export class GradeService {
         where,
         skip,
         take: query.limit,
-        select: { ...GRADE_SELECT, examMakeupParticipants: ownsAssignments ? {
-          where: { schedule: { session: { status: 'completed' } }, makeupGradeSnapshot: { not: Prisma.DbNull } },
+        select: { ...GRADE_SELECT, examMakeupParticipants: {
+          where: {
+            schedule: { session: { status: 'completed' } },
+            makeupGradeSnapshot: { not: Prisma.DbNull },
+            ...((ownsAssignments || includeHistory) ? {} : { studentId: { in: [] } }),
+          },
           orderBy: [{ schedule: { session: { completedAt: 'desc' } } }, { sessionId: 'asc' }],
-          select: { makeupGradeSnapshot: true }, take: 1,
-        } : undefined },
+          select: { makeupGradeSnapshot: true, schedule: { select: { session: { select: { title: true, completedAt: true } } } } },
+          ...(includeHistory ? {} : { take: 1 }),
+        }, remedialParticipants: {
+          where: includeHistory ? {} : { id: { in: [] } },
+          orderBy: [{ assignedAt: 'asc' }, { id: 'asc' }],
+          select: { id: true, assignedAt: true, finalizedAt: true, rawScore: true, effectiveScore: true, status: true,
+            session: { select: { title: true } } },
+        } },
         orderBy: [{ academicYear: 'desc' }, { createdAt: 'desc' }, { id: 'asc' }],
       }),
       this.prisma.grade.count({ where }),
     ]);
 
-    return { data: data.map(({ examMakeupParticipants, ...grade }) => {
+    return { data: data.map(({ examMakeupParticipants, remedialParticipants, requestId: _requestId, ...grade }) => {
       const saved = examMakeupParticipants?.[0];
       const history = saved ? parseMakeupGradeSnapshot(saved.makeupGradeSnapshot) : null;
-      return history?.applied ? { ...grade, examImprovement: {
+      const detail = includeHistory ? { ...grade, gradeHistory: [
+        ...(remedialParticipants ?? []).map(row => ({
+          title: row.session.title, at: row.finalizedAt ?? row.assignedAt, raw: row.rawScore,
+          effective: row.effectiveScore, status: row.status,
+        })),
+        ...(examMakeupParticipants ?? []).flatMap(row => {
+          const value = parseMakeupGradeSnapshot(row.makeupGradeSnapshot);
+          return value?.applied ? [{ title: row.schedule.session.title, at: row.schedule.session.completedAt,
+            raw: value.applied.rawScore, effective: value.applied.finalScore, status: 'finalized' }] : [];
+        }),
+      ] } : grade;
+      return history?.applied ? { ...detail, examImprovement: {
         original: history.originalScore, raw: history.applied.rawScore, threshold: history.kktp,
         officialAtFinalization: history.applied.finalScore,
-      } } : grade;
+      } } : detail;
     }), total, page: query.page, limit: query.limit };
   }
 
@@ -210,14 +289,15 @@ export class GradeService {
     }
 
     const createGrade = async (db: PrismaService | Prisma.TransactionClient) => {
-      // 4. DOBEL GUARD: UTS/UAS hanya boleh satu per (siswa, assignment, semester, type)
-      if (dto.type === 'uts' || dto.type === 'uas') {
+      // Pertahankan kontrak klien lama yang belum mengirim identitas hasil.
+      if (!dto.requestId && (dto.type === 'uts' || dto.type === 'uas')) {
         const existing = await db.grade.findFirst({
           where: {
             studentId:    dto.studentId,
             assignmentId: dto.assignmentId,
             semester:     dto.semester,
             type:         dto.type as GradeType,
+            archivedAt: null,
           },
           select: { id: true },
         });
@@ -239,18 +319,31 @@ export class GradeService {
           score:        dto.score,
           type:         dto.type as GradeType,
           notes:        dto.notes,
+          requestId:    dto.requestId,
           submittedBy:  userId,
         },
         select: GRADE_SELECT,
       });
     };
 
-    const grade = await this.prisma.$transaction(async (tx) => {
+    const { grade, created } = await this.prisma.$transaction(async (tx) => {
       await this.academicPeriod.assertWritablePeriodWithCutoverLock(tx, {
         academicYear: assignment.academicYear,
         semester: dto.semester,
       });
-      return createGrade(tx);
+      if (dto.requestId) {
+        await tx.$executeRaw(Prisma.sql`
+          SELECT pg_advisory_xact_lock(hashtextextended(${'manual-grade:' + dto.requestId}, 0))
+        `);
+      }
+      const existing = dto.requestId ? await tx.grade.findUnique({ where: { requestId: dto.requestId }, select: GRADE_SELECT }) : null;
+      if (existing) {
+        if (existing.submittedBy !== userId || existing.studentId !== dto.studentId || existing.assignmentId !== dto.assignmentId ||
+          existing.type !== dto.type || existing.semester !== dto.semester || !new Prisma.Decimal(dto.score).toDecimalPlaces(2).equals(existing.score) ||
+          existing.notes !== (dto.notes ?? null)) throw new ConflictException('Kode simpan sudah dipakai untuk catatan nilai lain.');
+        return { grade: existing, created: false };
+      }
+      return { grade: await createGrade(tx), created: true };
     });
 
     // Emit grade.submitted — fire-and-forget
@@ -263,9 +356,49 @@ export class GradeService {
       semester:     grade.semester,
       academicYear: grade.academicYear,
     };
-    this.eventEmitter.emit(EVENTS.GRADE_SUBMITTED, gradePayload);
+    if (created) this.eventEmitter.emit(EVENTS.GRADE_SUBMITTED, gradePayload);
 
     return grade;
+  }
+
+  async archive(id: string, version: string, reason: string, user: AuthUser, permissions: PermissionsService) {
+    return this.prisma.$transaction(async tx => {
+      const grade = await tx.grade.findUnique({
+        where: { id }, select: { id: true, studentId: true, academicYear: true, semester: true, updatedAt: true,
+          archivedAt: true, assignment: { select: { id: true, classId: true } } },
+      });
+      if (!grade) throw new NotFoundException('Catatan nilai tidak ditemukan.');
+      await this.academicPeriod.assertWritablePeriodWithCutoverLock(tx, grade);
+      await assertFreshMutationAuthority(tx, permissions, user.keycloakId, 'academic.grade.update', ['SUPER_ADMIN', 'GURU']);
+      if (!user.roles.includes('SUPER_ADMIN') && !await tx.teachingAssignment.findFirst({
+        where: { id: grade.assignment.id, teacher: { ...OPERATIONAL_TEACHER_WHERE,
+          user: { ...OPERATIONAL_TEACHER_WHERE.user, keycloakId: user.keycloakId } } }, select: { id: true },
+      })) throw new ForbiddenException('Guru hanya dapat mengarsipkan nilai dalam penugasannya.');
+      await tx.$executeRaw(Prisma.sql`
+        SELECT pg_advisory_xact_lock(hashtextextended(${'report-grade:' + grade.studentId + ':' + grade.assignment.classId + ':' + grade.academicYear + ':' + grade.semester}, 0))
+      `);
+      const [locked, actor] = await Promise.all([
+        tx.reportCard.findFirst({ where: {
+          studentId: grade.studentId, classId: grade.assignment.classId, academicYear: grade.academicYear,
+          semester: grade.semester, status: { in: ['checked', 'published', 'distributed'] },
+        }, select: { id: true } }),
+        tx.user.findUniqueOrThrow({ where: { keycloakId: user.keycloakId }, select: { id: true } }),
+      ]);
+      if (locked) throw new ConflictException('Rapor sudah dikunci. Gunakan alur revisi rapor.');
+      const saved = await tx.grade.findUniqueOrThrow({ where: { id }, select: { archivedAt: true } });
+      if (saved.archivedAt) return { id, archivedAt: saved.archivedAt };
+      const archivedAt = new Date();
+      const archived = await tx.grade.updateMany({
+        where: { id, archivedAt: null, updatedAt: new Date(version) },
+        data: { archivedAt, archivedBy: actor.id, archiveReason: reason },
+      });
+      if (archived.count !== 1) throw new ConflictException('Nilai berubah. Muat ulang rincian lalu periksa kembali.');
+      await tx.auditLog.create({ data: { action: 'grade.archive', actorId: user.keycloakId, actorRoles: user.roles,
+        resourceType: 'Grade', resourceId: id, method: 'POST', path: '/grades/:id/archive',
+        statusCode: 200, outcome: 'success', metadata: { reason },
+      } });
+      return { id, archivedAt };
+    });
   }
 
   // ── update ──────────────────────────────────────────────────────────────────
@@ -273,9 +406,10 @@ export class GradeService {
   async update(id: string, dto: UpdateGradeDto, user: AuthUser) {
     const grade = await this.prisma.grade.findUnique({
       where: { id },
-      select: { id: true, submittedBy: true, createdAt: true, academicYear: true, semester: true },
+      select: { id: true, submittedBy: true, createdAt: true, academicYear: true, semester: true, archivedAt: true },
     });
     if (!grade) throw new NotFoundException('Grade tidak ditemukan');
+    if (grade.archivedAt) throw new ConflictException('Nilai ini sudah diarsipkan.');
 
     // SA: akses penuh, tidak ada batasan waktu
     if (!user.roles.includes('SUPER_ADMIN')) {
@@ -298,6 +432,8 @@ export class GradeService {
         academicYear: grade.academicYear,
         semester: grade.semester,
       });
+      const current = await tx.grade.findUnique({ where: { id }, select: { archivedAt: true } });
+      if (!current || current.archivedAt) throw new ConflictException('Catatan nilai sudah diarsipkan atau tidak tersedia.');
       return tx.grade.update({
         where: { id },
         data: dto,

@@ -342,7 +342,7 @@ export class StudentDashboardService {
     const data = await Promise.all(
       students.map(async (s) => {
         const grades = await this.prisma.grade.findMany({
-          where: { studentId: s.id },
+          where: { archivedAt: null, studentId: s.id },
           select: {
             score: true,
             type: true,
@@ -437,7 +437,7 @@ export class StudentDashboardService {
         const entries = await Promise.all(
           classmates.map(async (c) => {
             const grades = await this.prisma.grade.findMany({
-              where: { studentId: c.id },
+              where: { archivedAt: null, studentId: c.id },
               select: { score: true, type: true, assignment: { select: { subject: true } } },
             });
 
@@ -549,7 +549,7 @@ export class StudentDashboardService {
     // Fetch recent grades, attendance anomalies, and LMS completions
     const [grades, attendance, lmsProgress] = await Promise.all([
       this.prisma.grade.findMany({
-        where: { studentId: s.id },
+        where: { archivedAt: null, studentId: s.id },
         orderBy: { createdAt: 'desc' },
         take: 20,
         select: {

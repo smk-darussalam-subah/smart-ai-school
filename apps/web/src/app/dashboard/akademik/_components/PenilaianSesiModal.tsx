@@ -157,6 +157,8 @@ export default function PenilaianSesiModal({
   const essayGradingOpen = gradingResults !== null;
   const [discardOpen, setDiscardOpen] = useState(false);
   const [completionOpen, setCompletionOpen] = useState(false);
+  const [noHeldSessionId, setNoHeldSessionId] = useState<string>();
+  const analysisGradebookButton = useRef<HTMLButtonElement>(null);
   const [completionResult, setCompletionResult] = useState<{ session: AssessmentSessionData; canCorrectEssay: boolean }>();
   const suspendedStudio = useRef(false);
   const [lateReviewTarget, setLateReviewTarget] = useState<{
@@ -1191,13 +1193,19 @@ export default function PenilaianSesiModal({
             )}
             {workingSessionId && sessionData && sessionData.purpose !== 'remedial' && sessionData.type !== 'diagnostik' &&
               (sessionData.gradeTarget === 'uh' || sessionData.gradeTarget === 'uts' || sessionData.gradeTarget === 'uas') && !responseFocus &&
-              (sessionData.status === 'active' || (sessionData.status === 'completed' && onGradebook)) &&
+              (sessionData.status === 'active' || (sessionData.status === 'completed' && (onGradebook || !sessionData.examSchedule?.makeupOfSessionId))) &&
               <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--staff-line)] p-3 text-sm" aria-label="Hasil resmi Gradebook">
                 <p className="max-w-lg">{sessionData.status === 'active' ? 'Periksa dampak pada Gradebook sebelum menetapkan nilai resmi.' : 'Baca nilai resmi dan riwayat hasil pada Gradebook.'}</p>
-                <button type="button" disabled={saving || loading} className="min-h-11 rounded-lg bg-emerald-700 px-4 font-semibold text-white disabled:opacity-60"
+                {(sessionData.status === 'active' || onGradebook) && <button ref={analysisGradebookButton} type="button" disabled={saving || loading} className="min-h-11 rounded-lg bg-emerald-700 px-4 font-semibold text-white disabled:opacity-60"
                   onClick={sessionData.status === 'active' ? activateOrComplete : () => onGradebook?.()}>
                   {sessionData.status === 'active' ? 'Tinjau finalisasi' : 'Lihat di Gradebook'}
-                </button>
+                </button>}
+                {sessionData.status === 'completed' && !sessionData.examSchedule?.makeupOfSessionId && noHeldSessionId !== workingSessionId && (
+                  <button type="button" disabled={saving || loading} className="min-h-11 rounded-lg border border-[var(--staff-line)] px-4 font-semibold disabled:opacity-60"
+                    onClick={() => setCompletionOpen(true)}>
+                    Periksa hasil tertahan
+                  </button>
+                )}
               </section>}
             {responseFocus && resultsData ? (() => {
               const person = resultsData.responses.find(row => row.id === responseFocus);
@@ -1259,7 +1267,15 @@ export default function PenilaianSesiModal({
           key={workingSessionId}
           sessionId={workingSessionId}
           session={sessionData}
-          onClose={() => setCompletionOpen(false)}
+          onClose={() => {
+            setCompletionOpen(false);
+            if (noHeldSessionId === workingSessionId) requestAnimationFrame(() =>
+              (analysisGradebookButton.current ?? analysisTab.current)?.focus());
+          }}
+          onNoHeldResults={() => setNoHeldSessionId(workingSessionId)}
+          onGradebook={onGradebook && sessionData?.status === 'completed' &&
+            (sessionData.gradeTarget === 'uh' || sessionData.gradeTarget === 'uts' || sessionData.gradeTarget === 'uas')
+            ? () => onGradebook(sessionData.gradeTarget as AssessmentGradeColumn) : undefined}
           onCompleted={(completed, confirmed, canCorrectEssay) => {
             setSessionData(completed);
             setCompletionOpen(false);
