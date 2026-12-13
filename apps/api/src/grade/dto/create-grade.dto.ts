@@ -10,6 +10,7 @@ export const CreateGradeSchema = z
     score:        z.number().min(0).max(100),
     type:         z.enum(['uts', 'uh', 'uas', 'praktik', 'sikap']),
     notes:        z.string().max(1000).optional(),
+    requestId:    z.string().uuid().optional(),
   })
   .strict();
 

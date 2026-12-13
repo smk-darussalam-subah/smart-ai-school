@@ -97,7 +97,7 @@ export async function readSchedulingMonitoring(
       teacher: { select: { user: { select: { fullName: true } } } },
       class: { select: { name: true } },
       grades: {
-        where: { academicYear: query.academicYear, semester: query.semester },
+        where: { academicYear: query.academicYear, semester: query.semester, archivedAt: null },
         select: { score: true },
       },
     },

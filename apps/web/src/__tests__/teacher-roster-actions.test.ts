@@ -14,7 +14,7 @@ jest.mock('@/lib/api', () => ({
   apiFetchResult: (...args: unknown[]) => mockRead(...args),
   apiErrorMessage: () => 'Permintaan belum dapat diproses.',
 }));
-import { fetchClassRoster, fetchWaliClasses } from '@/app/dashboard/akademik/actions';
+import { fetchClassRoster, fetchGradeRoster, fetchWaliClasses } from '@/app/dashboard/akademik/actions';
 const classId = '10000000-0000-4000-8000-000000000001';
 beforeEach(() => {
   mockRead.mockReset();
@@ -27,6 +27,27 @@ it('represents only a verified empty roster as success with zero rows', async ()
     data: { data: [], total: 0, page: 1, limit: 100 },
   });
   await expect(fetchClassRoster(classId)).resolves.toEqual({ success: true, data: [] });
+});
+
+it('loads the assigned grade roster for the requested period', async () => {
+  const students = [{ id: classId, nis: 'SYN', name: 'Siswa sintetis' }];
+  mockFetch.mockResolvedValue(new Response(JSON.stringify({ historical: true, students })));
+  await expect(fetchGradeRoster(classId, '2026/2027', 1)).resolves.toEqual({
+    success: true, data: students, historical: true,
+  });
+  const path = new URL(mockFetch.mock.calls[0][0]);
+  expect(path.pathname).toBe('/api/v1/grades/roster');
+  expect(Object.fromEntries(path.searchParams)).toEqual({
+    assignmentId: classId, academicYear: '2026/2027', semester: '1',
+  });
+  expect(mockRead).not.toHaveBeenCalled();
+});
+
+it('does not substitute the active roster after a denied historical read', async () => {
+  mockFetch.mockResolvedValue(new Response(JSON.stringify({ message: 'Akses ditolak' }), { status: 403 }));
+  await expect(fetchGradeRoster(classId, '2026/2027', 1)).resolves.toMatchObject({ success: false });
+  expect(mockFetch).toHaveBeenCalledTimes(1);
+  expect(mockRead).not.toHaveBeenCalled();
 });
 it.each(['forbidden', 'unavailable', 'invalidResponse'] as const)(
   '%s does not turn into a successful empty roster',

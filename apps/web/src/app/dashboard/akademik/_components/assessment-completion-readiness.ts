@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 const resultsSchema = z.object({
-  session: z.object({ id: z.string(), status: z.literal('active') }),
+  session: z.object({ id: z.string(), status: z.enum(['active', 'completed']) }),
   classStudentCount: z.number().int().nonnegative(),
   submitted: z.number().int().nonnegative(),
   pendingManualCount: z.number().int().nonnegative(),
@@ -15,9 +15,9 @@ const resultsSchema = z.object({
   ),
 });
 
-export function assessmentCompletionReadiness(source: unknown, sessionId: string) {
+export function assessmentCompletionReadiness(source: unknown, sessionId: string, status: 'active' | 'completed' = 'active') {
   const parsed = resultsSchema.safeParse(source);
-  if (!parsed.success || parsed.data.session.id !== sessionId) return null;
+  if (!parsed.success || parsed.data.session.id !== sessionId || parsed.data.session.status !== status) return null;
   const data = parsed.data;
   let started = 0;
   let inProgress = 0;

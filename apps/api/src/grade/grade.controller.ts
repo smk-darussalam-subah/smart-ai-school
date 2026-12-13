@@ -12,6 +12,7 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  Header,
   HttpCode,
   HttpStatus,
   Param,
@@ -21,6 +22,7 @@ import {
   Query,
 } from '@nestjs/common';
 import { AuthUser } from '@smk/auth';
+import { z } from 'zod';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { RequirePermission } from '../permissions/decorators/require-permission.decorator';
@@ -32,12 +34,29 @@ import { ListGradesQuerySchema } from './dto/list-grades.dto';
 import { isOrangTuaOnly, isSiswaOnly } from '../common/helpers/role-helpers';
 import { PermissionsService } from '../permissions/permissions.service';
 
+const ArchiveGradeSchema = z.object({ version: z.string().datetime(), reason: z.string().trim().min(1).max(500) }).strict();
+const GradeRosterSchema = z.object({
+  assignmentId: z.string().uuid(),
+  academicYear: z.string().regex(/^\d{4}\/\d{4}$/),
+  semester: z.coerce.number().int().min(1).max(2),
+}).strict();
+
 @Controller('grades')
 export class GradeController {
   constructor(
     private service: GradeService,
     private readonly permissions: PermissionsService,
   ) {}
+
+  @Roles('GURU')
+  @RequirePermission('academic.grade.read')
+  @Get('roster')
+  @Header('Cache-Control', 'no-store')
+  roster(@Query() rawQuery: unknown, @CurrentUser() user: AuthUser) {
+    const scope = GradeRosterSchema.safeParse(rawQuery);
+    if (!scope.success) throw new BadRequestException(scope.error.issues);
+    return this.service.roster(scope.data, user);
+  }
 
   /**
    * POST /grades — Guru input nilai.
@@ -71,6 +90,15 @@ export class GradeController {
       throw new ForbiddenException(`Permission '${required}' diperlukan untuk konteks nilai ini`);
     }
     return this.service.findAll(parsed.data, user);
+  }
+
+  @Roles('SUPER_ADMIN', 'GURU')
+  @RequirePermission('academic.grade.update')
+  @Post(':id/archive')
+  @HttpCode(HttpStatus.OK)
+  archive(@Param('id', ParseUUIDPipe) id: string, @Body(ZodPipe(ArchiveGradeSchema)) input: z.infer<typeof ArchiveGradeSchema>,
+    @CurrentUser() user: AuthUser) {
+    return this.service.archive(id, input.version, input.reason, user, this.permissions);
   }
 
   /**

@@ -12,6 +12,8 @@ import {
   Printer,
 } from 'lucide-react';
 import QuestionBankEditor from './QuestionBankEditor';
+import GradeDetailDialog from './GradeDetailDialog';
+import { useClassRoster } from './use-class-roster';
 import clsx from 'clsx';
 import type { GradeItem } from '@/lib/api';
 import { updateGrade } from '../actions';
@@ -45,6 +47,7 @@ interface CellVal {
   id: string;
   score: number;
   improvement?: GradeItem['examImprovement'];
+  source?: string;
 }
 
 function ExamImprovementHistory({ history }: { history: NonNullable<GradeItem['examImprovement']> }) {
@@ -75,7 +78,9 @@ interface Props {
   grades: GradeItem[];
   className: string;
   subject: string;
-  onInputNilai: () => void;
+  onInputNilai: (studentId?: string) => void;
+  classId?: string;
+  assignmentId?: string;
   academicYear?: string;
   semester?: number;
   thresholds?: TeacherThreshold[];
@@ -98,6 +103,8 @@ function PeriodGradebook({
   className,
   subject,
   onInputNilai,
+  classId,
+  assignmentId,
   academicYear,
   semester,
   thresholds = [],
@@ -108,6 +115,14 @@ function PeriodGradebook({
 }: Props) {
   const [mode, setMode] = useState<Mode>('rekap');
   const [remedialOnly, setRemedialOnly] = useState(false);
+  const rosterPeriod = assignmentId && academicYear && semester ? { assignmentId, academicYear, semester } : undefined;
+  const { roster, status: rosterStatus, historical, retry: retryRoster } = useClassRoster(
+    classId ?? '', Boolean(classId && rosterPeriod && dataState === 'ready'), rosterPeriod,
+  );
+  const canExport = dataState === 'ready' && (!rosterPeriod || rosterStatus === 'ready');
+  const [detail, setDetail] = useState<{ sid: string; name: string; type?: GradeItem['type']; opener: HTMLElement }>();
+  const [archived, setArchived] = useState(() => new Set<string>());
+  const [detailRevision, setDetailRevision] = useState(0);
   const [overrides, setOverrides] = useState<Record<string, AcknowledgedGradeEdit>>({});
   const source = sourceSnapshot ?? grades;
   const [read, setRead] = useState<GradeReadSnapshot>(() => ({ rows: source, state: dataState }));
@@ -149,9 +164,11 @@ function PeriodGradebook({
       string,
       { name: string; nis: string; cells: Map<string, CellVal[]> }
     >();
+    for (const student of roster) byStudent.set(student.id, { name: student.name, nis: student.nis, cells: new Map() });
     for (const g of dataState === 'ready' ? grades : []) {
       if (
-        g.assignment.subject !== subject ||
+        g.archivedAt || archived.has(g.id) || g.assignment.subject !== subject ||
+        (assignmentId && g.assignment.id !== assignmentId) ||
         (academicYear &&
           (g.academicYear !== academicYear || g.assignment.academicYear !== academicYear)) ||
         (semester && g.semester !== semester) ||
@@ -168,7 +185,8 @@ function PeriodGradebook({
         byStudent.set(sid, row);
       }
       const records = row.cells.get(g.type) ?? [];
-      records.push({ id: g.id, score: Number(g.score), improvement: g.examImprovement });
+      records.push({ id: g.id, score: Number(g.score), improvement: g.examImprovement,
+        source: g.sourceAssessmentSession?.title ?? 'Input Guru' });
       row.cells.set(g.type, records);
     }
     for (const row of byStudent.values())
@@ -177,7 +195,7 @@ function PeriodGradebook({
     return [...byStudent.entries()]
       .map(([sid, r]) => ({ sid, ...r }))
       .sort((a, b) => a.name.localeCompare(b.name));
-  }, [grades, dataState, subject, academicYear, semester]);
+  }, [grades, dataState, subject, assignmentId, academicYear, semester, roster, archived]);
 
   const scoreFor = (cell: CellVal) => gradeRecordScore(cell.score, currentRead, overrides[cell.id]);
   const scoreOf = (records: CellVal[] | undefined) =>
@@ -228,12 +246,13 @@ function PeriodGradebook({
     try {
       const result = await updateGrade(cell.id, { score: n });
       if (!mounted.current) return;
-      if (result.success)
+      if (result.success) {
         setOverrides((previous) => ({
           ...previous,
           [cell.id]: { score: n, snapshot: currentRead },
         }));
-      else setSaveError('Nilai belum tersimpan. Catatan sebelumnya tetap digunakan; coba lagi.');
+        setDetailRevision(previous => previous + 1);
+      } else setSaveError('Nilai belum tersimpan. Catatan sebelumnya tetap digunakan; coba lagi.');
     } catch {
       if (mounted.current)
         setSaveError('Nilai belum tersimpan. Catatan sebelumnya tetap digunakan; coba lagi.');
@@ -244,7 +263,7 @@ function PeriodGradebook({
   };
 
   const exportCsv = () => {
-    if (dataState !== 'ready') return;
+    if (!canExport) return;
     const values: (string | number | null)[][] = [
       [
         'Rekap Nilai',
@@ -258,10 +277,13 @@ function PeriodGradebook({
         subject,
       ],
       ['Siswa', 'NIS', ...COLS.map((c) => c.label), 'NA', 'KKTP', 'Status'],
-      ...rows.map((r) => [
+      ...shown.map((r) => [
         r.name,
         r.nis,
-        ...COLS.map((c) => scoreOf(r.cells.get(c.key))),
+        ...COLS.map((c) => {
+          const score = scoreOf(r.cells.get(c.key));
+          return score === null ? null : Math.round(score * 100) / 100;
+        }),
         r.na,
         kktp,
         statusOf(r.na),
@@ -366,7 +388,7 @@ function PeriodGradebook({
           </button>
           <button
             type="button"
-            disabled={dataState !== 'ready'}
+            disabled={!canExport}
             onClick={exportCsv}
             className="inline-flex items-center gap-1.5 rounded-xl border border-[#e6efea] bg-white px-3 py-2 text-[12.5px] font-bold text-[#355a4e] hover:bg-[#f4f7f5] disabled:opacity-50"
           >
@@ -375,7 +397,7 @@ function PeriodGradebook({
           </button>
           <button
             type="button"
-            onClick={onInputNilai}
+            onClick={() => onInputNilai()}
             className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-[12.5px] font-bold text-white hover:bg-emerald-700"
           >
             <Plus className="h-4 w-4" />
@@ -428,6 +450,15 @@ function PeriodGradebook({
         </div>
       )}
 
+      {rosterPeriod && dataState === 'ready' && rosterStatus === 'loading' && (
+        <p role="status" className="text-sm">Memuat daftar siswa untuk periode ini…</p>
+      )}
+      {historical && <p className="text-sm text-[var(--staff-muted,#475569)]">
+        Daftar semester lampau mengikuti catatan sekolah pada periode itu. Siswa tanpa catatan mungkin belum tercakup.
+      </p>}
+      {assignmentId && rosterStatus === 'error' && <p role="alert" className="text-sm">
+        Daftar siswa belum dapat dimuat. <button type="button" className="min-h-11 underline" onClick={retryRoster}>Muat ulang daftar siswa</button>
+      </p>}
       <div className="overflow-x-auto rounded-2xl border border-[#e6efea] bg-white shadow-sm">
         <table className="w-full border-separate" style={{ borderSpacing: 0 }}>
           <thead>
@@ -441,6 +472,7 @@ function PeriodGradebook({
               </th>
               <th className="border-b border-[#e6efea] px-2 py-2">Akhir</th>
               <th className="border-b border-[#e6efea] px-2 py-2">KKTP</th>
+              <th rowSpan={2} scope="col" className="border-b border-[#e6efea] px-2 py-2">Detail</th>
             </tr>
             <tr className="text-[11px] font-bold text-[#355a4e]">
               <th className="sticky left-0 z-10 bg-white px-3 py-2 text-left">&nbsp;</th>
@@ -460,7 +492,7 @@ function PeriodGradebook({
             {shown.length === 0 ? (
               <tr>
                 <td
-                  colSpan={8}
+                  colSpan={9}
                   className="px-3 py-10 text-center text-[12.5px] font-medium text-[#526b62]"
                 >
                   {dataState !== 'ready'
@@ -482,7 +514,19 @@ function PeriodGradebook({
                     const v = scoreOf(records);
                     return (
                       <td key={c.key} className="px-2 py-2 text-center">
-                        {records?.length === 1 ? (
+                        {assignmentId && records?.length && v !== null ? (
+                          <div className="group relative inline-flex">
+                            <button type="button" className={clsx('min-h-11 min-w-11 rounded-md px-2 font-bold', cellColor(v, kktp))}
+                              aria-label={`Rincian ${c.label} ${r.name}`} aria-describedby={`rekap-${r.sid}-${c.key}`}
+                              onClick={event => setDetail({ sid: r.sid, name: r.name, type: c.key, opener: event.currentTarget })}>
+                              {Math.round(v * 100) / 100}
+                            </button>
+                            <span id={`rekap-${r.sid}-${c.key}`} role="tooltip"
+                              className="pointer-events-none absolute left-1/2 top-full z-20 hidden w-max max-w-52 -translate-x-1/2 whitespace-pre-line rounded-md bg-slate-900 p-2 text-left text-xs text-white shadow-lg group-hover:block group-focus-within:block">
+                              {records.map(record => `${record.source ?? 'Nilai'}: ${scoreFor(record)}`).join('\n')}
+                            </span>
+                          </div>
+                        ) : records?.length === 1 ? (
                           <>
                             {recordEditor(records[0]!, `${c.label} ${r.name}`)}
                             {records[0]!.improvement && <ExamImprovementHistory history={records[0]!.improvement} />}
@@ -530,8 +574,14 @@ function PeriodGradebook({
                         r.na !== null ? cellColor(r.na, kktp) : 'text-[#526b62]',
                       )}
                     >
-                      {statusOf(r.na)}
+                      {dataState === 'ready' ? statusOf(r.na) : 'Belum tersedia'}
                     </span>
+                  </td>
+                  <td className="px-2 py-2 text-center">
+                    {assignmentId && <button type="button" className="min-h-11 px-2 text-sm font-semibold underline" aria-label={'Detail nilai ' + r.name}
+                      onClick={event => setDetail({ sid: r.sid, name: r.name, opener: event.currentTarget })}>Detail</button>}
+                    {assignmentId && rosterStatus === 'ready' && !historical && dataState === 'ready' && r.na === null && <button type="button" className="min-h-11 px-2 text-sm font-semibold underline"
+                      aria-label={'Input Nilai ' + r.name} onClick={() => onInputNilai(r.sid)}>Input Nilai</button>}
                   </td>
                 </tr>
               ))
@@ -550,6 +600,7 @@ function PeriodGradebook({
                 ))}
                 <td className="bg-[#f9fbfa] px-2 py-2 text-center">{avgNa ?? '—'}</td>
                 <td className="bg-[#f9fbfa] px-2 py-2 text-center">—</td>
+                <td className="bg-[#f9fbfa]" />
               </tr>
             </tfoot>
           )}
@@ -585,6 +636,12 @@ function PeriodGradebook({
           </span>
         ))}
       </div>
+
+      {detail && assignmentId && academicYear && semester && <GradeDetailDialog
+        key={detail.sid + '/' + (detail.type ?? 'all')} scope={{ assignmentId, studentId: detail.sid, academicYear, semester }}
+        category={detail.type} studentName={detail.name} subject={subject} threshold={kktp} opener={detail.opener} revision={detailRevision}
+        onClose={() => setDetail(undefined)} onArchived={id => setArchived(previous => new Set([...previous, id]))}
+        renderEditor={row => recordEditor({ id: row.id, score: Number(row.score) }, 'Edit ' + row.type.toUpperCase() + ' ' + detail.name)} />}
 
       {/* Bank Soal — real CRUD via /questions API (P20) */}
       {pgBankOpen && (

@@ -170,6 +170,11 @@ export const RetryRemedialParticipantSchema = z
   .strict();
 export type RetryRemedialParticipantDto = z.infer<typeof RetryRemedialParticipantSchema>;
 
+export const RescheduleRemedialParticipantSchema = CreateRemedialSessionSchema.pick({
+  opensAt: true, dueAt: true, durationMinutes: true, questionSelections: true,
+}).required({ opensAt: true, dueAt: true, durationMinutes: true }).partial({ questionSelections: true });
+export type RescheduleRemedialParticipantDto = z.infer<typeof RescheduleRemedialParticipantSchema>;
+
 export const SubmitResponseSchema = z
   .object({
     answers: AnswerMapSchema,

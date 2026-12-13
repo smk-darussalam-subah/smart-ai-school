@@ -111,7 +111,7 @@ export async function followUpSource(db: Prisma.TransactionClient, sessionId: st
     select: { status: true, semester: true, academicYear: true, classId: true, teacherId: true, durationMinutes: true,
       gradeTarget: true, class: { select: { grade: true, isActive: true, academicYear: true } },
       questions: true, weightConfig: true, teacher: { select: { userId: true } },
-      teachingAssignment: { select: { id: true, subject: true, classId: true, academicYear: true } }, module: { select: { kktp: true } }, examSchedule: { select: { packageId: true, package: { select: { title: true, version: true } } } } },
+      teachingAssignment: { select: { id: true, subject: true, classId: true, academicYear: true } }, module: { select: { kktp: true } }, examSchedule: { select: { room: true, packageId: true, package: { select: { title: true, version: true } } } } },
   });
   if (!exam?.teachingAssignment || exam.classId !== exam.teachingAssignment.classId ||
       (exam.gradeTarget !== 'uts' && exam.gradeTarget !== 'uas'))
@@ -129,7 +129,7 @@ export async function teacherFollowUps(db: Prisma.TransactionClient, sessionId: 
         incidents: { where: { resolvedAt: null }, select: { id: true }, orderBy: { id: 'asc' } } } }),
     db.assessmentResponse.findMany({ where: { sessionId, studentId }, select: { id: true, studentId: true, startedAt: true, submittedAt: true,
       lateSubmissionStatus: true, answeredCount: true, itemScores: true, updatedAt: true, answers: true, lastSavedAt: true } }),
-    db.grade.findMany({ where: { studentId, OR: [{ sourceAssessmentSessionId: sessionId }, {
+    db.grade.findMany({ where: { archivedAt: null, studentId, OR: [{ sourceAssessmentSessionId: sessionId }, {
       assignmentId: source.teachingAssignment.id, academicYear: source.academicYear, semester: source.semester, type: source.gradeTarget,
     }] }, select: { id: true, studentId: true, sourceAssessmentSessionId: true,
       score: true, updatedAt: true, remedialParticipants: { where: { status: { not: 'cancelled' },
@@ -159,8 +159,7 @@ export async function teacherFollowUps(db: Prisma.TransactionClient, sessionId: 
     lastReview.set(metadata.studentId, { id: review.id,
       reason: review.action === 'exam.follow_up.returned' && typeof metadata.reason === 'string' ? metadata.reason : null });
   }
-  const snapshotQuestions = source.status === 'completed' && source.questions &&
-    roster.some(person => person.incidents.length > 0 && person.attendanceStatus === 'hadir')
+  const snapshotQuestions = source.status === 'completed' && source.questions
     ? parseSnapshotQuestions(source.questions) : [];
   return roster.flatMap(person => {
     const response = responseById.get(person.studentId);
@@ -178,18 +177,20 @@ export async function teacherFollowUps(db: Prisma.TransactionClient, sessionId: 
       typeof response.answers === 'object' && Object.keys(response.answers).length === 0);
     const kind = officialElsewhere && (caseKind === 'absence' || caseKind === 'incident' ||
       (caseKind === 'verify' && noWork)) ? 'review' : caseKind;
-    const requiresTeacherConfirmation = kind === 'verify' && noWork;
+    const requiresTeacherConfirmation = source.status === 'completed' && noWork && !grade &&
+      !officialElsewhere && !schedule && kind !== 'absence';
     if (!kind && !person.followUp) return [];
     const hasRemedial = Boolean(grade?.remedialParticipants.length);
     const choices: ExamFollowUpChoice[] = [];
     if (kind === 'absence') choices.push('absence');
-    const continuation = kind === 'incident' && source.status === 'completed' && score === null &&
-      person.attendanceStatus === 'hadir' && person.incidents.length > 0 &&
+    const continuation = source.status === 'completed' && score === null && !officialElsewhere &&
       response?.startedAt && !response.submittedAt && !response.lateSubmissionStatus
       ? continuationSnapshot(response, snapshotQuestions) : null;
     if (continuation && !schedule) choices.push('continuation');
-    if (kind === 'remedial' && source.status === 'completed' && !hasRemedial) {
-      if (!schedule) choices.push('remedial');
+    if (source.status === 'completed' && score !== null && threshold.value !== null &&
+      score < threshold.value && !hasRemedial && !schedule && !pendingEssay &&
+      (response?.lateSubmissionStatus == null || response.lateSubmissionStatus === 'accepted')) {
+      choices.push('remedial');
       if (response?.submittedAt && (response.lateSubmissionStatus === null || response.lateSubmissionStatus === 'accepted') &&
           ['config', 'module'].includes(threshold.provenance)) choices.push('improvement');
     }
