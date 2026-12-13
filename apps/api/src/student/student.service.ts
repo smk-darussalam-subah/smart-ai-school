@@ -280,7 +280,7 @@ export class StudentService {
 
     // Aggregate grades
     const grades = await this.prisma.grade.findMany({
-      where: { studentId: student.id },
+      where: { archivedAt: null, studentId: student.id },
       select: { score: true },
     });
     const scores = grades.map((g) => Number(g.score)).filter((n) => !Number.isNaN(n));
@@ -473,7 +473,7 @@ export class StudentService {
     await this.assertGuruCanReadStudent(student, requestUser);
 
     return this.prisma.grade.findMany({
-      where: { studentId: id },
+      where: { archivedAt: null, studentId: id },
       select: GRADE_SELECT,
       orderBy: [{ academicYear: 'desc' }, { semester: 'desc' }],
     });

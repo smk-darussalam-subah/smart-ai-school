@@ -738,6 +738,100 @@ postgres('Tindak lanjut ujian lintas mapel pada PostgreSQL', () => {
     ]);
     expect((await db.assessmentResponse.findUniqueOrThrow({where:{id:photoResponse.id}})).answers).toEqual(photoAnswer);
 
+    // Tiga kondisi dari keputusan Guru. Semua insiden tetap terbuka dan presensi kosong.
+    const solo = await seed(guruA, 'QA Jadwal Guru', roomClass.id);
+    const soloUser = await user('SISWA', 'QA Peserta Perbaikan');
+    const improving = await addStudent(soloUser, 5, roomClass.id);
+    const participants = [student, other, improving];
+    for (const entry of participants) {
+      await db.examParticipant.create({data:{sessionId:solo.session.id, studentId:entry.id}});
+      await db.examIncident.create({data:{sessionId:solo.session.id, studentId:entry.id, kind:'device_request',
+        reason:'Bukti gangguan sintetis', createdBy:roomGuard.keycloakId}});
+    }
+    const soloQuestion = solo.questions[0]!.id;
+    await db.assessmentResponse.create({data:{sessionId:solo.session.id,studentId:other.id,startedAt:time(-110),
+      answers:{[soloQuestion]:{type:'true_false',value:true}},answeredCount:1,lastSavedAt:time(-105)}});
+    await db.assessmentResponse.create({data:{sessionId:solo.session.id,studentId:improving.id,startedAt:time(-110),
+      submittedAt:time(-65),score:70,answeredCount:1}});
+    const sourceGrade = await db.grade.create({data:{studentId:improving.id,assignmentId:solo.assignment.id,
+      sourceAssessmentSessionId:solo.session.id,submittedBy:guruA.id,academicYear:studyYear,semester:1,score:70,type:'uas'}});
+    const directPackage = await db.examPackage.create({data:{teacherId:solo.pkg.teacherId,subject:solo.pkg.subject,
+      title:'Paket tindak lanjut Guru',version:1,questions:solo.questions}});
+    const primary = solo.session.id + '/teacher-follow-ups';
+    const options = (await req(guruA,'GET',primary)).json<Array<{ studentId:string; version:string; choices:string[];
+      attendance:string|null; incidentCount:number; requiresTeacherConfirmation:boolean }>>();
+    expect(options).toHaveLength(3);
+    expect(options.every(row => row.attendance === null && row.incidentCount === 1)).toBe(true);
+    expect(options.find(row => row.studentId===student.id)?.requiresTeacherConfirmation).toBe(true);
+    for (const [index, choice] of (['absence','continuation','improvement'] as const).entries()) {
+      const entry = participants[index]!;
+      const row = options.find(option => option.studentId === entry.id)!;
+      const directPlan = { choice, ownWindow:{opensAt:time(4000+index*25).toISOString(),room:'QA Ruang Guru ' + suffix},
+        participants:[{studentId:entry.id,version:row.version}], ...(choice === 'continuation'
+          ? { confirmed:true } : {packageId:directPackage.id,...(choice==='absence'?{teacherConfirmedUnstarted:true}:{})}) };
+      const check = await req(guruA,'POST',primary+'/direct/preview',directPlan);
+      if (check.statusCode!==201) throw new Error(check.body);
+      expect(check.json()).toMatchObject({hasConflict:false,room:{ownWindow:true}});
+      expect((await req(guruB,'POST',primary+'/direct/preview',directPlan)).statusCode).toBe(404);
+      const intent = {plan:directPlan,version:check.json().version,requestId:randomUUID()};
+      const saved = await req(guruA,'POST',primary+'/direct',intent);
+      if (saved.statusCode!==201) throw new Error(saved.body);
+      expect((await req(guruA,'POST',primary+'/direct',intent)).json()).toEqual(saved.json());
+      const scheduled = await db.examParticipant.findUniqueOrThrow({
+        where:{sessionId_studentId:{sessionId:saved.json().sessionId,studentId:entry.id}},
+        include:{schedule:true},
+      });
+      expect(scheduled.schedule).toMatchObject({publishedAt:expect.any(Date),agendaId:null,makeupOfSessionId:solo.session.id});
+      expect(scheduled.makeupSourceGradeId).toBe(choice==='improvement' ? sourceGrade.id : null);
+      if (choice==='continuation') expect(scheduled.continuationSnapshot).toMatchObject({lockedIds:[soloQuestion]});
+    }
+    expect(await db.examIncident.count({where:{sessionId:solo.session.id,resolvedAt:null}})).toBe(3);
+    expect(await db.examParticipant.count({where:{sessionId:solo.session.id,attendanceStatus:null}})).toBe(3);
+    expect(await db.examSchedule.count({where:{makeupOfSessionId:solo.session.id}})).toBe(3);
+
+    // Empat hasil pertama dan satu hasil tambahan dari 27 peserta.
+    const additionalStudents = await Promise.all(Array.from({ length: 24 }, async (_, index) =>
+      addStudent(await user('SISWA', 'QA Roster UAS ' + index), index + 10, roomClass.id)));
+    const newExam = await db.assessmentSession.create({data:{
+      teacherId:solo.session.teacherId,classId:roomClass.id,moduleId:solo.session.moduleId,
+      teachingAssignmentId:solo.assignment.id,academicYear:studyYear,semester:1,type:'sumatif',status:'active',
+      gradeTarget:'uas',title:'UAS kedua sintetis',questions:solo.questions,
+    }});
+    await db.assessmentResponse.createMany({data:[improving, student, other, ...additionalStudents.slice(0, 2)]
+      .map(entry => ({sessionId:newExam.id,studentId:entry.id,startedAt:time(-7),
+        submittedAt:time(-2),score:90,answeredCount:2}))});
+    const owner = actors.get(guruA.keycloakId)!;
+    const secondResultPreview = await grading.completionPreview(newExam.id,owner);
+    expect(secondResultPreview.gradebook?.counts).toMatchObject({new:5,conflict:0});
+    expect(secondResultPreview.gradebook?.notSubmitted).toBe(22);
+    expect(secondResultPreview.gradebook?.rows.find(row => row.studentId === improving.id))
+      .toMatchObject({reason:'Rata-rata UAS setelah simpan: 80.'});
+    await grading.completeSession(newExam.id,owner,{version:secondResultPreview.gradebook?.version});
+    expect(await db.grade.count({where:{sourceAssessmentSessionId:newExam.id,type:'uas'}})).toBe(5);
+    const results = await db.grade.findMany({where:{studentId:improving.id,assignmentId:solo.assignment.id,type:'uas'}});
+    expect(results.map(row=>Number(row.score)).sort()).toEqual([70,90]);
+    await code('academic.grade.update','GURU');
+    const newGrade = results.find(row=>Number(row.score)===90)!;
+    const query = {studentId:improving.id,assignmentId:solo.assignment.id,page:1,limit:20};
+    const current = await gradebook.findAll(query,owner);
+    expect(current.data.reduce((total,row)=>total+Number(row.score),0)/current.total).toBe(80);
+    await expect(gradebook.archive(newGrade.id,newGrade.updatedAt.toISOString(),'Uji arsip nilai',actors.get(guruB.keycloakId)!,permissions))
+      .rejects.toThrow('penugasannya');
+    await gradebook.archive(newGrade.id,newGrade.updatedAt.toISOString(),'Uji arsip nilai',owner,permissions);
+    expect((await gradebook.findAll(query,owner)).data.map(row=>Number(row.score))).toEqual([70]);
+    expect((await gradebook.findAll({...query,includeArchived:true},owner)).data).toEqual(expect.arrayContaining([
+      expect.objectContaining({id:newGrade.id,archivedAt:expect.any(Date)}),
+    ]));
+    const manualResult = { studentId: improving.id, assignmentId: solo.assignment.id, semester: 1,
+      type: 'uas' as const, score: 0, requestId: randomUUID() };
+    const [firstWrite, secondWrite] = await Promise.all([
+      gradebook.create(manualResult, owner), gradebook.create(manualResult, owner),
+    ]);
+    expect(firstWrite.id).toBe(secondWrite.id);
+    const activeResults = await gradebook.findAll(query, owner);
+    expect(activeResults.total).toBe(2);
+    expect(activeResults.data.reduce((sum, row) => sum + Number(row.score), 0) / activeResults.total).toBe(35);
+
     // Fixture terpisah untuk replay melalui build dan Keycloak.
     const browserOrigin = await seed(guruB,'QA Susulan UI',secondClass.id);
     await slot('Lab Bukti UI', 115, 133);

@@ -31,11 +31,11 @@ const STATUS_MAP: Record<string, { label: string; variant: 'default' | 'secondar
   hadir: { label: 'Hadir', variant: 'default' }, izin: { label: 'Izin', variant: 'secondary' }, sakit: { label: 'Sakit', variant: 'outline' }, alpha: { label: 'Alpha', variant: 'destructive' },
 };
 
-interface GradeForm { studentId: string; assignmentId: string; type: string; score: string; semester: string; academicYear: string; notes: string; }
+interface GradeForm { studentId: string; assignmentId: string; type: string; score: string; semester: string; notes: string; }
 interface AttForm { classId: string; date: string; status: string; studentIds: string; }
 interface AsgForm { teacherId: string; classId: string; subject: string; hoursPerWeek: string; academicYear: string; }
 
-const makeEmptyGrade = (ay: string): GradeForm => ({ studentId: '', assignmentId: '', type: 'uh', score: '', semester: '1', academicYear: ay, notes: '' });
+const emptyGrade: GradeForm = { studentId: '', assignmentId: '', type: 'uh', score: '', semester: '1', notes: '' };
 const emptyAtt: AttForm = { classId: '', date: '', status: 'hadir', studentIds: '' };
 const makeEmptyAsg = (ay: string): AsgForm => ({ teacherId: '', classId: '', subject: '', hoursPerWeek: '2', academicYear: ay });
 
@@ -124,7 +124,6 @@ function SubjectCombobox({
 
 export default function AkademikClient({ grades, attendances, classes, assignments, subjects, canManage, canEditAssignment, academicYear }: Props) {
   const ay = academicYear || '2026/2027';
-  const emptyGrade = makeEmptyGrade(ay);
   const emptyAsg = makeEmptyAsg(ay);
   const [tab, setTab] = useState<'grades' | 'attendance' | 'penugasan'>('grades');
   const [search, setSearch] = useState('');
@@ -144,7 +143,7 @@ export default function AkademikClient({ grades, attendances, classes, assignmen
 
   const submitGrade = async (e: React.FormEvent) => {
     e.preventDefault(); setLoading(true); setError('');
-    const r = await createGrade({ studentId: gf.studentId, assignmentId: gf.assignmentId, semester: Number(gf.semester), academicYear: gf.academicYear, score: Number(gf.score), type: gf.type, notes: gf.notes || undefined });
+    const r = await createGrade({ studentId: gf.studentId, assignmentId: gf.assignmentId, semester: Number(gf.semester), score: Number(gf.score), type: gf.type, notes: gf.notes || undefined });
     setLoading(false); if (r?.success) { setGradeOpen(false); setGf(emptyGrade); } else setError(r?.error || 'Gagal');
   };
 
@@ -219,10 +218,7 @@ export default function AkademikClient({ grades, attendances, classes, assignmen
               <div><Label>Tipe</Label><Select value={gf.type} onValueChange={(v: string) => ug('type', v)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{Object.entries(TYPE_LABEL).map(([k, v]) => <SelectItem key={k} value={k}>{v}</SelectItem>)}</SelectContent></Select></div>
               <div><Label htmlFor="gsc">Nilai</Label><Input id="gsc" type="number" min={0} max={100} value={gf.score} onChange={e => ug('score', e.target.value)} required /></div>
             </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div><Label>Semester</Label><Select value={gf.semester} onValueChange={(v: string) => ug('semester', v)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="1">1</SelectItem><SelectItem value="2">2</SelectItem></SelectContent></Select></div>
-              <div><Label htmlFor="gay">TA</Label><Input id="gay" value={gf.academicYear} onChange={e => ug('academicYear', e.target.value)} required /></div>
-            </div>
+            <div><Label>Semester</Label><Select value={gf.semester} onValueChange={(v: string) => ug('semester', v)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="1">1</SelectItem><SelectItem value="2">2</SelectItem></SelectContent></Select></div>
             <div><Label htmlFor="gno">Catatan</Label><Input id="gno" value={gf.notes} onChange={e => ug('notes', e.target.value)} /></div>
             {error && <p className="text-sm text-red-600">{error}</p>}
             <div className="flex justify-end gap-3 pt-2"><Button type="button" variant="outline" onClick={() => setGradeOpen(false)}>Batal</Button><Button type="submit" disabled={loading} className="bg-smk-blue hover:bg-primary-700">{loading ? 'Menyimpan...' : 'Simpan'}</Button></div>

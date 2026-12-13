@@ -27,8 +27,8 @@ type Row = { studentId: string; name: string; responseId?: string | null; kind: 
 function needsReview(row: Row) {
   return !row.schedule && !row.hasRemedial && Boolean(row.decision && row.decision.evidenceVersion !== row.version);
 }
-function isDirectChoice(choice: Choice | '') {
-  return choice === 'absence' || choice === 'continuation';
+function isDirectChoice(choice: Choice | ''): choice is Exclude<Choice, 'remedial'> {
+  return choice === 'absence' || choice === 'continuation' || choice === 'improvement';
 }
 function allowsChoice(row: Row, choice: Choice) {
   return row.choices.includes(choice) || (choice === 'absence' && row.requiresTeacherConfirmation && !row.schedule);
@@ -43,9 +43,6 @@ function inFilter(row: Row, filter: Filter) {
 type Session = { id: string; title: string; className: string; subject?: string; threshold?: number | null };
 export type FollowUpInspection = {
   responseId?: string | null; name: string; kind: 'late' | 'essay' | 'review' | 'incident' | 'verify' | 'changed';
-};
-type GroupIntent = {
-  sessionId: string; packageId: string; participants: Pick<Row, 'studentId' | 'version'>[];
 };
 type Props = { sessions: Session[]; sessionId: string; selectSession: (id: string) => void;
   onRemedial: (row: { name: string; gradeId: string; sessionId: string; studentId: string }) => void; onInspect: (target: FollowUpInspection) => void; refreshed?: number; onBank?: () => void;
@@ -63,7 +60,6 @@ export default function TeacherFollowUpPanel(props: Props) {
   const [selected, setSelected] = useState<{ sessionId: string; studentId: string; choice: Choice | ''; note: string; packageId: string; confirmedVersion: string | null } | null>(null);
   const [saving, setSaving] = useState(false);
   const [batch, setBatch] = useState<{ choice: 'absence' | 'improvement'; ids: string[]; packageId: string } | null>(null);
-  const [groupIntent, setGroupIntent] = useState<GroupIntent | null>(null);
   const [withdrawal, setWithdrawal] = useState<{ key: string; studentId: string; createdAt: string } | null>(null);
   const withdrawalTrigger = useRef<HTMLButtonElement>(null);
   const sessionSelect = useRef<HTMLSelectElement>(null);
@@ -88,8 +84,7 @@ export default function TeacherFollowUpPanel(props: Props) {
   }, [sessionId, refresh, mode, revision]);
   const current = result?.key === sessionId + '/' + refresh ? result : null;
   const rows = current?.rows;
-  const pendingGroup = groupIntent?.sessionId === sessionId ? groupIntent : null;
-  const locked = saving || Boolean(pendingGroup);
+  const locked = saving;
   const withdrawable = withdrawal && current?.key === withdrawal.key ? rows?.find(row =>
     row.studentId === withdrawal.studentId && row.decision?.createdAt === withdrawal.createdAt &&
     !row.schedule && !row.hasRemedial) : undefined;
@@ -107,42 +102,9 @@ export default function TeacherFollowUpPanel(props: Props) {
     requestAnimationFrame(() => sessionSelect.current?.focus());
   }
 
-  async function approveGroup() {
-    if (saving) return;
-    let intent = pendingGroup;
-    if (!intent) {
-      if (batch?.choice !== 'improvement' || !batch.packageId || !group.length) return;
-      intent = { sessionId, packageId: batch.packageId,
-        participants: group.map(({ studentId, version }) => ({ studentId, version })) };
-      setGroupIntent(intent);
-    }
-    setSaving(true);
-    setFeedback(null);
-    try {
-      const response = await fetch('/api/backend/exam-schedule/' + intent.sessionId + '/teacher-follow-ups/approve-group', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ choice: 'improvement', packageId: intent.packageId, participants: intent.participants }),
-      });
-      if (response.redirected || (response.status >= 400 && response.status < 500 && response.status !== 429)) {
-        setGroupIntent(null);
-        setBatch(null); setRefresh(n=>n+1);
-        setFeedback({ sessionId,error:true,message:'Akses atau keadaan peserta berubah. Periksa kembali daftar terbaru.' });
-        return;
-      }
-      if (!response.ok) throw new Error();
-      const receipt: { approved?: number } = await response.json();
-      if (receipt.approved !== intent.participants.length) throw new Error();
-      setGroupIntent(null);
-      setBatch(null); setRefresh(n=>n+1);
-      setFeedback({ sessionId,error:false,message:receipt.approved+' peserta dikirim ke Panitia.' });
-    } catch {
-      setFeedback({ sessionId,error:true,message:'Pengiriman belum terkonfirmasi. Coba lagi dengan pilihan yang sama.' });
-    } finally { setSaving(false); }
-  }
-
   async function save(row: Row) {
     if (!selected?.choice || selected.sessionId !== sessionId || saving) return;
-    if (isDirectChoice(selected.choice) || (selected.choice === 'improvement' && !selected.packageId)) return;
+    if (isDirectChoice(selected.choice)) return;
     setSaving(true);
     setFeedback(null);
     try {
@@ -213,10 +175,6 @@ export default function TeacherFollowUpPanel(props: Props) {
         origin.threshold != null ? 'KKTP ' + origin.threshold : null].filter(Boolean).join(' · ')}</p>}
     </div>
     {feedback?.sessionId === sessionId && <p role={feedback.error ? 'alert' : 'status'}>{feedback.message}</p>}
-    {pendingGroup && saving && <p role="status">Mengirim {pendingGroup.participants.length} peserta ke Panitia…</p>}
-    {pendingGroup && !saving && <button type="button" className={button} onClick={() => void approveGroup()}>
-      Coba lagi kirim {pendingGroup.participants.length} peserta
-    </button>}
     {props.registryError && <p role="alert">{props.registryError} <button type="button" className={button} onClick={props.retryRegistry}>Muat ulang sesi</button></p>}
     {props.more && <button type="button" className={button} disabled={props.loadingSessions} onClick={props.loadMore}>Muat sesi lainnya</button>}
     {!sessionId ? <p role="status">{props.loadingSessions ? 'Memuat daftar sesi…' : 'Pilih ujian asal untuk melihat peserta yang perlu ditindaklanjuti.'}</p>
@@ -253,19 +211,8 @@ export default function TeacherFollowUpPanel(props: Props) {
           Pilih peserta yang tampil</button>
           <FollowUpPackagePicker sessionId={sessionId} value={batch.packageId} disabled={locked} onBank={props.onBank}
             onChange={packageId=>setBatch(current=>current ? {...current,packageId} : current)} />
-          {batch.choice === 'absence'
-            ? <TeacherDirectFollowUpSchedule key={sessionId + '/group'} sessionId={sessionId} choice="absence"
-              packageId={batch.packageId} participants={group} onBusy={setSaving} onPublished={finishDirect} onReload={() => finishDirect(false)} />
-            : !pendingGroup && <section aria-label="Ringkasan pengiriman ke Panitia" className="space-y-2 rounded-lg bg-[var(--staff-inset)] p-3 text-sm">
-              <strong>Perbaikan resmi · {group.length} peserta</strong>
-              {origin && <p className="break-words">Ujian asal · {origin.title}</p>}
-              <p>Panitia akan menetapkan jadwal. Nilai resmi diperbarui setelah Guru memfinalisasi hasil.</p>
-              {group.length > 0 && <details><summary className="min-h-11 cursor-pointer py-3">Periksa peserta terpilih</summary>
-                <ul className="space-y-1">{group.map(row => <li key={row.studentId}>{row.name}</li>)}</ul></details>}
-              <button type="button" className={button} disabled={!batch.packageId || !group.length || saving} onClick={()=>void approveGroup()}>
-                Kirim {group.length} peserta ke Panitia
-              </button>
-            </section>}</> : <p role="status">Belum ada peserta siap pada kategori dan filter ini.</p>}
+          <TeacherDirectFollowUpSchedule key={sessionId + '/group/' + batch.choice} sessionId={sessionId} choice={batch.choice}
+            packageId={batch.packageId} participants={group} onBusy={setSaving} onPublished={finishDirect} onReload={() => finishDirect(false)} /></> : <p role="status">Belum ada peserta siap pada kategori dan filter ini.</p>}
       </section>}
       <ul className="divide-y divide-[var(--staff-line,#cbd5e1)]">{shown.map(row => {
         const active = selected?.sessionId === sessionId && selected.studentId === row.studentId ? selected : null;
@@ -292,7 +239,8 @@ export default function TeacherFollowUpPanel(props: Props) {
               </p>}
               <small className="text-[var(--staff-muted)]">Presensi {row.attendance ?? 'belum dicatat'} · {row.submitted ? 'Terkirim' : 'Belum terkirim'}
                 {row.answeredCount !== null && ' · ' + row.answeredCount + ' jawaban'}
-                {row.score !== null && ' · Nilai ' + row.score + (row.threshold !== null ? ' / KKTP ' + row.threshold : '')}</small>
+                {row.score !== null && ' · Nilai ' + row.score + (row.threshold !== null ? ' / KKTP ' + row.threshold : '')}
+                {Boolean(row.incidentCount) && ' · ' + row.incidentCount + ' insiden terbuka'}</small>
               {row.officialElsewhere && !row.schedule && <p className="text-sm font-semibold">Nilai resmi sudah tercatat. Periksa Gradebook.</p>}
               {row.returnReason && <p className="break-words text-sm">Dikembalikan Panitia · {row.returnReason}</p>}
               {needsReview(row) && <p className="text-sm font-semibold text-amber-900 dark:text-amber-200">
@@ -306,9 +254,12 @@ export default function TeacherFollowUpPanel(props: Props) {
             <div className="flex flex-wrap gap-2">
               {!batch && (pendingDirect || (!row.decision && (row.choices.length > 0 || canConfirm))) && <button type="button" aria-expanded={Boolean(active)} className={button}
                 disabled={saving} onClick={() => setSelected(active ? null : { sessionId, studentId: row.studentId,
-                  choice: row.decision?.choice ?? (canConfirm ? 'absence' : row.choices.length === 1 ? row.choices[0] ?? '' : ''), note: '',
+                  choice: row.decision?.choice ?? (canConfirm ? 'absence' : row.choices.length === 1 ? row.choices[0] ?? ''
+                    : row.choices.includes('improvement') ? 'improvement' : ''), note: '',
                   packageId: row.decision?.packageId ?? '', confirmedVersion: null })}>
-                {canConfirm ? 'Konfirmasi dan jadwalkan susulan' : row.kind === 'absence' ? 'Jadwalkan susulan' : row.kind === 'incident' ? 'Tinjau bukti' : 'Siapkan tindak lanjut'}
+                {canConfirm ? 'Konfirmasi dan jadwalkan susulan' : row.kind === 'absence' ? 'Jadwalkan susulan'
+                  : row.choices.includes('continuation') ? 'Jadwalkan lanjutan'
+                  : row.choices.includes('improvement') ? 'Jadwalkan perbaikan' : 'Siapkan tindak lanjut'}
               </button>}
               {canOpenRemedial && <button type="button" className={button} disabled={locked} onClick={() => props.onRemedial({ name: row.name, gradeId: row.gradeId!, sessionId, studentId: row.studentId })}>
                 Buka remedial
@@ -339,7 +290,7 @@ export default function TeacherFollowUpPanel(props: Props) {
             {active.choice && <p className="text-sm">{{
               absence: 'Pilih paket dan slot ujian, lalu terbitkan. Hasil susulan dicatat setelah finalisasi.',
               remedial: 'Jika lulus dan difinalisasi, nilai sumber menjadi KKTP.',
-              improvement: 'Panitia menyiapkan jadwal. Nilai akhir memakai rata-rata nilai awal dan susulan, dengan KKTP sebagai batas bawah.',
+              improvement: 'Pilih paket dan jadwal. Nilai hasil perbaikan memakai rata-rata nilai awal dan susulan, dengan KKTP sebagai batas bawah.',
               continuation: 'Periksa bukti gangguan sebelum memilih slot. Siswa hanya mengerjakan soal tersisa.',
             }[active.choice]}</p>}
             {(active.choice === 'absence' || active.choice === 'improvement') && <FollowUpPackagePicker
@@ -350,7 +301,7 @@ export default function TeacherFollowUpPanel(props: Props) {
               <p className="rounded-lg bg-[var(--staff-inset)] p-3"><strong>{row.savedCount ?? 0} jawaban terkunci</strong> · {row.remainingCount ?? 0} soal tersisa</p>
               <dl className="grid gap-2 sm:grid-cols-2">
                 <div><dt className="text-[var(--staff-muted)]">Presensi ujian</dt>
-                  <dd className="font-semibold">Hadir{row.attendanceRecordedAt ? ' · ' + timeWib.format(new Date(row.attendanceRecordedAt)) + ' WIB' : ''}</dd></div>
+                  <dd className="font-semibold">{row.attendance === 'hadir' ? 'Hadir' : row.attendance || 'Belum dicatat'}{row.attendanceRecordedAt ? ' · ' + timeWib.format(new Date(row.attendanceRecordedAt)) + ' WIB' : ''}</dd></div>
                 <div><dt className="text-[var(--staff-muted)]">Gangguan tercatat</dt><dd className="font-semibold">{row.incidentCount ?? 0} insiden terbuka</dd></div>
                 <div><dt className="text-[var(--staff-muted)]">Simpan terakhir di server</dt>
                   <dd className="font-semibold">{row.lastSavedAt ? timeWib.format(new Date(row.lastSavedAt)) + ' WIB' : '—'}</dd></div>
@@ -369,12 +320,12 @@ export default function TeacherFollowUpPanel(props: Props) {
                   onChange={e => setSelected({ ...active, note: e.target.value })} />
               </label>
               <button type="submit" className={button}
-                disabled={!active.choice || saving || (active.choice === 'improvement' && !active.packageId)}>
-                {saving ? 'Menyimpan…' : active.choice === 'remedial' ? 'Simpan tindak lanjut' : 'Kirim ke Panitia'}
+                disabled={active.choice !== 'remedial' || saving}>
+                {saving ? 'Menyimpan…' : 'Simpan tindak lanjut'}
               </button>
             </>}
           </form>}
-          {active && (active.choice === 'absence' || active.choice === 'continuation') && (!row.decision || pendingDirect) &&
+          {active && isDirectChoice(active.choice) && (!row.decision || pendingDirect) &&
             <TeacherDirectFollowUpSchedule key={sessionId + row.studentId + active.choice} sessionId={sessionId}
               choice={active.choice} packageId={active.packageId} participants={[row]} confirmed={active.confirmedVersion === row.version}
               onBusy={setSaving} onPublished={finishDirect} onReload={() => finishDirect(false)} />}

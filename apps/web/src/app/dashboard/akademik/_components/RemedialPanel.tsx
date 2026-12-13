@@ -25,6 +25,7 @@ import {
   type RemedialCandidateData,
 } from '../actions';
 import EssayGradingModal from './EssayGradingModal';
+import RemedialRescheduleDialog, { type RemedialRescheduleTarget } from './RemedialRescheduleDialog';
 
 interface Props {
   initialSearch?: string;
@@ -82,6 +83,7 @@ function participantLabel(
   if (participant.lateSubmissionStatus === 'pending') return 'Kiriman terlambat menunggu tinjauan';
   if (participant.lateSubmissionStatus === 'rejected') return 'Kiriman terlambat ditolak';
   if (participant.needsEssay) return 'Menunggu koreksi esai';
+  if (participant.replacementSessionId) return 'Tidak mengerjakan · Dijadwalkan ulang';
   if (participant.status === 'in_progress' && participant.workTimeExpired) return 'Waktu pengerjaan habis';
   if (sessionClosed && participant.status === 'assigned') return 'Tidak mengerjakan';
   if (sessionClosed && participant.status === 'in_progress') return 'Mulai, belum ada kiriman';
@@ -136,6 +138,8 @@ export default function RemedialPanel({
   const [loading, setLoading] = useState(false);
   const [pending, startTransition] = useTransition();
   const [essay, setEssay] = useState<{ sessionId: string; items: AssessmentEssayCorrection[] } | null>(null);
+  const [reschedule, setReschedule] = useState<(RemedialRescheduleTarget & { scope: string }) | null>(null);
+  const rescheduleOpener = useRef<HTMLButtonElement>(null);
   const [reviews, setReviews] = useState<Record<string, LateReview>>({});
   const [reviewId, setReviewId] = useState<string | null>(null);
   const activeReview = reviewId ? reviews[reviewId] : null;
@@ -831,6 +835,18 @@ export default function RemedialPanel({
                       )}
                     </div>
                     <div className="flex flex-wrap gap-1.5">
+                      {session.closedForWork && participant.status === 'assigned' &&
+                        !participant.responseId && !participant.replacementSessionId && (
+                        <Button type="button" variant="outline" className="min-h-11"
+                          disabled={pending || sessionStatus !== 'verified'}
+                          onClick={event => {
+                            rescheduleOpener.current = event.currentTarget;
+                            setReschedule({ scope, sessionId: session.id, participantId: participant.id,
+                              name: participant.student.user.fullName, durationMinutes: session.durationMinutes ?? 30 });
+                          }}>
+                          Jadwalkan ulang
+                        </Button>
+                      )}
                       {participant.lateSubmissionStatus === 'pending' && participant.responseId &&
                         canReviewSession(session.status) && !reviews[participant.responseId] && (
                         <Button variant="outline" className="min-h-11"
@@ -1009,6 +1025,26 @@ export default function RemedialPanel({
         />
       )}
 
+      {reschedule?.scope === scope && sessionStatus !== 'denied' && <RemedialRescheduleDialog
+        target={reschedule} subject={subject} toWibIso={toWibIso}
+        onClose={reload => {
+          setReschedule(null);
+          if (reload) void refresh();
+        }}
+        onDenied={() => {
+          setReschedule(null);
+          denySessionRead();
+        }}
+        onSaved={nextMessage => {
+          setReschedule(null);
+          setMessage(nextMessage);
+          void refresh();
+        }}
+        returnFocus={() => {
+          const opener = rescheduleOpener.current;
+          (opener?.isConnected && !opener.disabled ? opener : sessionsHeading.current)?.focus();
+        }}
+      />}
       {selectedQuestionIds.length === 0 && (
         <div className="flex gap-2 rounded-lg bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-700">
           <AlertTriangle className="h-4 w-4 shrink-0" />
