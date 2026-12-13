@@ -135,7 +135,7 @@ export class AnalyticsService {
     const where = this.gradeWhere(period, query);
 
     const rows = await this.prisma.grade.findMany({
-      where,
+      where: { ...where, archivedAt: null },
       select: {
         score: true,
         assignment: {
@@ -272,7 +272,7 @@ export class AnalyticsService {
       }),
       this.prisma.grade.groupBy({
         by: ['studentId'],
-        where: gradeWhere,
+        where: { ...gradeWhere, archivedAt: null },
         _avg: { score: true },
       }),
     ]);
@@ -526,7 +526,7 @@ export class AnalyticsService {
 
     // Fetch all grades with assignment details (includes teacher + class + subject)
     const grades = await this.prisma.grade.findMany({
-      where,
+      where: { ...where, archivedAt: null },
       select: {
         score: true,
         type: true,
@@ -675,7 +675,7 @@ export class AnalyticsService {
     };
 
     const grades = await this.prisma.grade.findMany({
-      where: gradeWhere,
+      where: { ...gradeWhere, archivedAt: null },
       select: {
         score: true,
         type: true,
@@ -950,6 +950,7 @@ export class StudentAnalyticsService {
 
     const grades = await this.prisma.grade.findMany({
       where: {
+        archivedAt: null,
         studentId: { in: studentIds },
         academicYear,
         semester,

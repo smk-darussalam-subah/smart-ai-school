@@ -9,18 +9,21 @@ const control = 'min-h-11 rounded-lg border border-[var(--staff-line)] px-3 py-2
 const field = control + ' w-full min-w-0 bg-[var(--staff-panel)] text-[var(--staff-text)]';
 const primary = control + ' border-emerald-700 bg-emerald-700 text-white hover:bg-emerald-800 disabled:opacity-60';
 type Participant = { studentId: string; version: string; name: string; requiresTeacherConfirmation?: boolean };
-type Review = { version: string; room: Omit<Slot, 'agenda'> & { distributed: number; latestEntryAt: string };
+type Review = { version: string; room: Omit<Slot, 'agenda' | 'id'> & { id: string | null; distributed: number; latestEntryAt: string; ownWindow?: boolean };
   hasConflict: boolean; overCapacity: boolean; continuation: { studentId: string; savedCount: number; remainingCount: number }[] };
 const cohort = (grade: number) => ({ 10: 'X', 11: 'XI', 12: 'XII' }[grade] ?? String(grade));
 const format = (value: string) => examTime.format(new Date(value));
 
 export default function TeacherDirectFollowUpSchedule({ sessionId, choice, packageId, participants, confirmed, onBusy, onPublished, onReload }: {
-  sessionId: string; choice: 'absence' | 'continuation'; packageId?: string; participants: Participant[];
+  sessionId: string; choice: 'absence' | 'continuation' | 'improvement'; packageId?: string; participants: Participant[];
   confirmed?: boolean; onBusy: (busy: boolean) => void; onPublished: () => void; onReload: () => void;
 }) {
   const endpoint = '/api/backend/exam-schedule/' + sessionId + '/teacher-follow-ups/direct';
   const [day, setDay] = useState(() => wibDay.format(new Date()));
   const [slotId, setSlotId] = useState('');
+  const [ownTime, setOwnTime] = useState(false);
+  const [startsAt, setStartsAt] = useState('');
+  const [room, setRoom] = useState('');
   const [busy, setBusy] = useState<'review' | 'publish'>();
   const [reviewed, setReviewed] = useState<{ key: string; review: Review; requestId: string }>();
   const [staleVersions, setStaleVersions] = useState<ReadonlyMap<string, string>>();
@@ -33,7 +36,7 @@ export default function TeacherDirectFollowUpSchedule({ sessionId, choice, packa
   const mounted = useRef(true);
   const heading = useRef<HTMLHeadingElement>(null);
 
-  const slotPage = useFollowUpSlots(endpoint, day, undefined, !denied);
+  const slotPage = useFollowUpSlots(endpoint, day, undefined, !denied && !ownTime);
   const { slots } = slotPage;
   const slot = slots.find(row => row.id === slotId);
   const needsEvidenceReload = participants.some(({ studentId, version }) => staleVersions?.get(studentId) === version);
@@ -41,14 +44,15 @@ export default function TeacherDirectFollowUpSchedule({ sessionId, choice, packa
   const confirmationKey = JSON.stringify(toConfirm.map(({ studentId, version }) => [studentId, version]));
   const confirmedUnstarted = toConfirm.length > 0 && confirmedUnstartedKey === confirmationKey;
   const note = confirmationNote.key === confirmationKey ? confirmationNote.text : '';
-  const plan = { choice, slotId, participants: participants.map(({ studentId, version }) => ({ studentId, version })),
-    ...(choice === 'absence' ? { packageId, ...(confirmedUnstarted && {
-      teacherConfirmedUnstarted: true, ...(note.trim() && { note: note.trim() }),
-    }) } : { confirmed }) };
+  const plan = { choice, participants: participants.map(({ studentId, version }) => ({ studentId, version })),
+    ...(ownTime ? { ownWindow: { opensAt: day + 'T' + startsAt + ':00+07:00', ...(room.trim() && { room: room.trim() }) } } : { slotId }),
+    ...(choice === 'continuation' ? { confirmed } : { packageId }),
+    ...(confirmedUnstarted && { teacherConfirmedUnstarted: true, ...(note.trim() && { note: note.trim() }) }),
+  };
   const key = JSON.stringify(plan);
   const current = reviewed?.key === key ? reviewed : undefined;
-  const canReview = Boolean(slot && participants.length && participants.length <= 50
-    && (choice === 'absence' ? packageId && (!toConfirm.length || confirmedUnstarted) : confirmed));
+  const canReview = Boolean((ownTime ? day && startsAt : slot) && participants.length && participants.length <= 50
+    && (choice === 'continuation' ? confirmed : packageId && (!toConfirm.length || confirmedUnstarted)));
   const review = current?.review;
   const blocked = review?.hasConflict || review?.overCapacity;
 
@@ -87,7 +91,7 @@ export default function TeacherDirectFollowUpSchedule({ sessionId, choice, packa
         if (response.status < 500) {
           setUncertain(false);
           setReviewed(undefined);
-          if (response.status === 409 && (choice === 'continuation' || confirmedUnstarted)) {
+          if (response.status === 409 && (choice !== 'absence' || confirmedUnstarted)) {
             setStaleVersions(new Map(participants.map(({ studentId, version }) => [studentId, version])));
             keepIntent = true;
           }
@@ -124,7 +128,7 @@ export default function TeacherDirectFollowUpSchedule({ sessionId, choice, packa
   return <form onSubmit={submit} className="space-y-3 rounded-xl border border-[var(--staff-line)] bg-[var(--staff-panel)] p-4">
     <div>
       <h4 ref={heading} tabIndex={-1} className="font-bold">{review ? 'Periksa jadwal akhir' : 'Pilih slot ujian'}</h4>
-      <p className="text-sm text-[var(--staff-muted)]">Gunakan slot yang sudah disiapkan sekolah. Siswa dapat mulai pada jam buka setelah jadwal diterbitkan.</p>
+      <p className="text-sm text-[var(--staff-muted)]">Siswa dapat mulai pada jam buka setelah jadwal diterbitkan.</p>
     </div>
     {toConfirm.length > 0 && <fieldset disabled={Boolean(busy) || uncertain}
       className="rounded-lg border border-[var(--staff-line)] px-3 pb-2 text-sm">
@@ -148,19 +152,35 @@ export default function TeacherDirectFollowUpSchedule({ sessionId, choice, packa
       </details>
     </fieldset>}
     <fieldset disabled={Boolean(busy) || uncertain || needsEvidenceReload} className="grid gap-3 sm:grid-cols-2">
-      <label className="grid gap-1 text-sm font-semibold">Tanggal slot (WIB)
+      <label className="col-span-2 flex min-h-11 items-center gap-2 text-sm font-semibold">
+        <input type="checkbox" checked={ownTime} onChange={event => {
+          setOwnTime(event.target.checked); setReviewed(undefined); setMessage('');
+        }} /> Tentukan jadwal sendiri
+      </label>
+      <label className="grid gap-1 text-sm font-semibold">Tanggal (WIB)
         <input type="date" className={field} value={day} onChange={event => {
           slotPage.reset(); setDay(event.target.value); setSlotId(''); setReviewed(undefined); setMessage('');
         }} />
       </label>
-      <label className="grid gap-1 text-sm font-semibold">Ruang dan waktu
+      {ownTime ? <>
+        <label className="grid gap-1 text-sm font-semibold">Jam buka (WIB)
+          <input type="time" className={field} value={startsAt} onChange={event => {
+            setStartsAt(event.target.value); setReviewed(undefined);
+          }} />
+        </label>
+        <label className="col-span-2 grid gap-1 text-sm font-semibold">Ruang (kosong untuk memakai ruang asal)
+          <input className={field} maxLength={80} value={room} onChange={event => {
+            setRoom(event.target.value); setReviewed(undefined);
+          }} />
+        </label>
+      </> : <label className="grid gap-1 text-sm font-semibold">Ruang dan waktu
         <select className={field} value={slotId} disabled={!slots.length} onChange={event => {
           setSlotId(event.target.value); setReviewed(undefined); setMessage('');
         }}>
           <option value="">Pilih slot</option>
           {slots.map(row => <option key={row.id} value={row.id}>{row.room} · {format(row.opensAt)}–{format(row.closesAt)} WIB</option>)}
         </select>
-      </label>
+      </label>}
     </fieldset>
     {slotPage.loading && <p role="status" className="text-sm">Memuat slot ujian…</p>}
     {slotPage.reloadChanged && !slotPage.loading && !slotPage.error && <p role="status" className="text-sm">
@@ -172,10 +192,11 @@ export default function TeacherDirectFollowUpSchedule({ sessionId, choice, packa
     </div>}
     {slotPage.next && !slotPage.error && <button type="button" className={control}
       disabled={slotPage.loading || Boolean(busy) || uncertain} onClick={slotPage.loadMore}>Muat slot lain</button>}
-    {day && !slotPage.loading && !slotPage.error && !slots.length && <p role="status" className="text-sm">
-      Belum ada slot dengan ruang, pengawas, dan proktor angkatan yang sesuai. Pilih tanggal lain atau hubungi Panitia untuk menyiapkan slot.
+    {!ownTime && day && !slotPage.loading && !slotPage.error && !slots.length && <p role="status" className="text-sm">
+      Belum ada slot pada tanggal ini. Pilih Tentukan jadwal sendiri atau ubah tanggal.
     </p>}
-    {slot && <dl className="grid gap-3 rounded-lg border border-[var(--staff-line)] p-3 text-sm sm:grid-cols-2">
+    {ownTime && review?.room.ownWindow && <p className="text-sm">{review.room.room} · {format(review.room.opensAt)}–{format(review.room.closesAt)} WIB · Guru pengampu</p>}
+    {!ownTime && slot && <dl className="grid gap-3 rounded-lg border border-[var(--staff-line)] p-3 text-sm sm:grid-cols-2">
       <div><dt>Ruang</dt><dd className="break-words font-semibold">{slot.room}</dd></div>
       <div><dt>Jam ujian</dt><dd className="font-semibold">{examDate.format(new Date(slot.opensAt))} · {format(slot.opensAt)}–{format(slot.closesAt)} WIB</dd></div>
       <div><dt>Agenda</dt><dd className="break-words font-semibold">{slot.agenda.title}</dd></div>

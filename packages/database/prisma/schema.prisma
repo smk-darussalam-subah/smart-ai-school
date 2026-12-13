@@ -467,6 +467,10 @@ model Grade {
   type         GradeType
   notes        String?   @db.Text
   sourceAssessmentSessionId String? @map("source_assessment_session_id") @db.Uuid
+  requestId    String?   @unique @map("request_id") @db.Uuid
+  archivedAt   DateTime? @map("archived_at") @db.Timestamptz(3)
+  archivedBy   String?   @map("archived_by") @db.Uuid
+  archiveReason String?  @map("archive_reason") @db.VarChar(500)
   submittedBy  String    @map("submitted_by") @db.Uuid   // userId pelaku (auth.users, audit — no FK; jika perlu teacher, trace via user→teacher)
   createdAt    DateTime  @default(now()) @map("created_at")
   updatedAt    DateTime  @updatedAt @map("updated_at")

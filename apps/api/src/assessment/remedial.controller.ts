@@ -27,6 +27,8 @@ import {
   FinalizeRemedialParticipantSchema,
   ListAssessmentSessionSchema,
   RemedialCandidatesQuerySchema,
+  RescheduleRemedialParticipantDto,
+  RescheduleRemedialParticipantSchema,
   RetryRemedialParticipantDto,
   RetryRemedialParticipantSchema,
   UpdateRemedialSessionDto,
@@ -134,5 +136,18 @@ export class RemedialController {
     @CurrentUser() user: AuthUser,
   ) {
     return this.service.retryRemedialParticipant(id, dto, user);
+  }
+
+  @Roles('GURU')
+  @RequirePermission('academic.remedial.manage')
+  @Post(':id/participants/:participantId/reschedule')
+  @HttpCode(HttpStatus.OK)
+  reschedule(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('participantId', ParseUUIDPipe) participantId: string,
+    @Body(ZodPipe(RescheduleRemedialParticipantSchema)) dto: RescheduleRemedialParticipantDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.service.rescheduleRemedialParticipant(id, participantId, dto, user);
   }
 }

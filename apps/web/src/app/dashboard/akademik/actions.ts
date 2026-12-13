@@ -6,7 +6,7 @@ import { getActionSession as getServerSession } from '@/lib/action-session';
 import { authOptions } from '@/lib/auth';
 import { revalidatePath } from 'next/cache';
 import { redirect } from 'next/navigation';
-import { apiErrorMessage } from '@/lib/api';
+import { apiErrorMessage, type GradeItem } from '@/lib/api';
 import { academicPagesResult } from '@/lib/academic-pages-server';
 import { buildQuestionSourceOptions } from './_components/assessment-workspace-mappers';
 import type { QuestionSourceOption } from './_components/question-bank-ai-request';
@@ -19,6 +19,19 @@ import {
 } from '@/lib/learner-attendance';
 
 const API_BASE = process.env.API_URL ?? 'http://localhost:3001';
+
+export type RemedialScheduleWindow = { opensAt: string; dueAt: string; durationMinutes: number };
+
+function readRemedialScheduleConflict(body: unknown): RemedialScheduleWindow | undefined {
+  if (!body || typeof body !== 'object' || !('code' in body) || body.code !== 'REMEDIAL_SCHEDULE_CONFLICT' ||
+    !('remedialSchedule' in body) || !body.remedialSchedule || typeof body.remedialSchedule !== 'object') return;
+  const schedule = body.remedialSchedule as Partial<RemedialScheduleWindow>;
+  const { opensAt, dueAt, durationMinutes } = schedule;
+  if (typeof opensAt !== 'string' || typeof dueAt !== 'string' || typeof durationMinutes !== 'number' ||
+    !Number.isFinite(Date.parse(opensAt)) || !Number.isFinite(Date.parse(dueAt)) ||
+    Date.parse(dueAt) <= Date.parse(opensAt) || !Number.isInteger(durationMinutes) || durationMinutes < 1) return;
+  return { opensAt, dueAt, durationMinutes };
+}
 
 async function apiCall(path: string, method: string, body?: unknown) {
   const session = await getServerSession(authOptions);
@@ -41,11 +54,13 @@ async function apiCall(path: string, method: string, body?: unknown) {
         redirect('/login?reason=session');
       }
       const err = await res.json().catch(() => null);
+      const remedialSchedule = res.status === 409 ? readRemedialScheduleConflict(err) : undefined;
       return {
         success: false,
         error: apiErrorMessage(err),
         errorCode: apiErrorCode(err),
         httpStatus: res.status,
+        remedialSchedule,
       };
     }
     return { success: true, data: await res.json() };
@@ -71,17 +86,18 @@ function apiErrorCode(body: unknown): string | undefined {
   return typeof value === 'string' && value.startsWith('AI_') ? value : undefined;
 }
 
-export async function createGrade(data: {
+export async function createGrade({ studentId, assignmentId, semester, score, type, notes, requestId }: {
   studentId: string;
   assignmentId: string;
   semester: number;
-  academicYear: string;
   score: number;
   type: string;
   notes?: string;
+  requestId?: string;
 }) {
-  const r = await apiCall('/grades', 'POST', data);
-  revalidatePath('/dashboard/akademik');
+  // The API derives the academic year from the teaching assignment.
+  const r = await apiCall('/grades', 'POST', { studentId, assignmentId, semester, score, type, notes, ...(requestId && { requestId }) });
+  if (r.success) revalidatePath('/dashboard/akademik');
   return r;
 }
 
@@ -89,6 +105,20 @@ export async function updateGrade(id: string, data: { score: number; notes?: str
   const r = await apiCall(`/grades/${id}`, 'PATCH', data);
   revalidatePath('/dashboard/akademik');
   return r;
+}
+
+export async function readGradeHistory(input: { assignmentId: string; studentId: string; academicYear: string; semester: number }) {
+  const session = await getServerSession(authOptions);
+  if (!session?.accessToken) redirect('/login?reason=session');
+  const search = new URLSearchParams({ assignmentId: input.assignmentId, studentId: input.studentId,
+    academicYear: input.academicYear, semester: String(input.semester), includeArchived: 'true' });
+  return academicPagesResult<GradeItem>('/grades?' + search.toString(), session.accessToken);
+}
+
+export async function archiveGrade(id: string, version: string, reason: string) {
+  const result = await apiCall('/grades/' + encodeURIComponent(id) + '/archive', 'POST', { version, reason });
+  if (result.success) revalidatePath('/dashboard/akademik');
+  return result;
 }
 
 export async function createAttendance(data: {
@@ -156,6 +186,18 @@ export interface RosterStudent {
   id: string;
   nis: string;
   name: string;
+}
+
+export async function fetchGradeRoster(assignmentId: string, academicYear: string, semester: number) {
+  const query = new URLSearchParams({ assignmentId, academicYear, semester: String(semester) });
+  const result = await apiCall(`/grades/roster?${query}`, 'GET');
+  if (!result.success) return { success: false as const, error: result.error ?? 'Daftar siswa belum dapat dimuat.' };
+  const parsed = z.object({
+    historical: z.boolean(),
+    students: z.array(z.object({ id: z.string().uuid(), nis: z.string(), name: z.string() })),
+  }).safeParse(result.data);
+  if (!parsed.success) return { success: false as const, error: 'Daftar siswa belum dapat diverifikasi.' };
+  return { success: true as const, data: parsed.data.students, historical: parsed.data.historical };
 }
 
 /** Roster siswa aktif satu kelas (untuk modal Absen). */
@@ -930,10 +972,15 @@ export async function fetchRemedialDecisionStatus(
 /** P2 (S-01): Fetch a single assessment session with its questions (for preview mode). */
 export async function fetchAssessmentSession(
   sessionId: string,
+  refreshCompletedGradebook = false,
 ): Promise<{ success: boolean; data?: AssessmentSessionData; error?: string }> {
   const r = await apiCall(`/assessment/sessions/${sessionId}`, 'GET');
   if (!r.success) return { success: false, error: r.error };
-  return { success: true, data: r.data as AssessmentSessionData };
+  const data = r.data as AssessmentSessionData;
+  if (refreshCompletedGradebook && data?.id === sessionId && data.status === 'completed') {
+    revalidatePath('/dashboard/akademik');
+  }
+  return { success: true, data };
 }
 
 export async function fetchAssessmentSessions(params?: {
@@ -991,6 +1038,8 @@ export interface AssessmentSessionData {
     pendingManualCount: number;
     skippedCount: number;
     gradeTarget: string | null;
+    heldCount?: number;
+    recovered?: boolean;
   };
   dueAt?: string | null;
   createdAt?: string;
@@ -1030,6 +1079,7 @@ export interface RemedialParticipantData {
   workTimeExpired?: boolean;
   needsEssay?: boolean;
   canFinalize?: boolean;
+  replacementSessionId?: string | null;
   sourceScore: string | number;
   rawScore: number | null;
   effectiveScore: string | number | null;
@@ -1173,6 +1223,23 @@ export async function retryRemedialParticipant(
   return r;
 }
 
+export async function rescheduleRemedialParticipant(sessionId: string, participantId: string, data: {
+  opensAt: string;
+  dueAt: string;
+  durationMinutes: number;
+  questionSelections?: QuestionSelectionData[];
+}): Promise<{
+  success: boolean;
+  data?: RemedialScheduleWindow & { sessionId: string; status: string; alreadyScheduled: boolean };
+  httpStatus?: number;
+  error?: string;
+  remedialSchedule?: RemedialScheduleWindow;
+}> {
+  const result = await apiCall(`/assessment/remedials/${sessionId}/participants/${participantId}/reschedule`, 'POST', data);
+  if (result.success) revalidatePath('/dashboard/akademik');
+  return result as Awaited<ReturnType<typeof rescheduleRemedialParticipant>>;
+}
+
 /** P2 (S-03): GURU starts/activates a session (draft → active). */
 export async function startAssessmentSession(
   sessionId: string,
@@ -1189,14 +1256,23 @@ export type CompletionGradebookPreview = {
   notSubmitted: number;
   rows: { studentId: string; name: string; kind: CompletionImpact; current: number | null; proposed: number | null; reason?: string }[];
 };
-export type AssessmentCompletionPreview = { blocker: string | null; gradebook: CompletionGradebookPreview | null };
+export type AssessmentCompletionPreview = {
+  blocker: string | null;
+  gradebook: CompletionGradebookPreview | null;
+  recoveryAvailable?: false;
+};
 
-export async function fetchAssessmentCompletionPreview(sessionId: string): Promise<{
+export async function fetchAssessmentCompletionPreview(sessionId: string, recovery = false): Promise<{
   success: boolean; data?: AssessmentCompletionPreview; error?: string; httpStatus?: number;
 }> {
   const result = await apiCall(`/assessment/sessions/${sessionId}/completion-preview`, 'GET');
   if (!result.success) return { success: false, error: result.error, httpStatus: result.httpStatus };
-  return { success: true, data: result.data as AssessmentCompletionPreview };
+  const data = result.data as AssessmentCompletionPreview;
+  // A fresh recovery preview can confirm a write acknowledged by a different dialog instance.
+  if (recovery && data?.gradebook?.rows.some(row => row.kind === 'unchanged' && typeof row.current === 'number')) {
+    revalidatePath('/dashboard/akademik');
+  }
+  return { success: true, data };
 }
 
 /** Complete the session under the same source and roster version the teacher reviewed. */

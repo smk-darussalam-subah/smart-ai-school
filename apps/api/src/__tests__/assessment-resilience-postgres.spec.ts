@@ -555,7 +555,7 @@ describePostgres('Assessment resilience PostgreSQL service integration proof', (
   });
 
   it.each(['uts', 'uas'] as const)(
-    'returns a business conflict and rolls back duplicate %s sync without altering the first Grade',
+    'keeps distinct %s results and rejects repeating finalization of the same session',
     async (target) => {
       const ids: string[] = [];
       try {
@@ -591,21 +591,22 @@ describePostgres('Assessment resilience PostgreSQL service integration proof', (
         }
         const service = buildActualService();
         await service.completeSession(ids[0]!, GURU);
+        await service.completeSession(ids[1]!, GURU);
         await expect(service.completeSession(ids[1]!, GURU)).rejects.toMatchObject({ status: 409 });
         const rows = await prisma.grade.findMany({
           where: { sourceAssessmentSessionId: { in: ids } },
         });
-        expect(rows).toHaveLength(1);
-        expect(Number(rows[0]!.score)).toBe(100);
-        expect(rows[0]!.sourceAssessmentSessionId).toBe(ids[0]);
+        expect(rows).toHaveLength(2);
+        expect(rows.find(row => row.sourceAssessmentSessionId === ids[0])?.score.toString()).toBe('100');
+        expect(rows.find(row => row.sourceAssessmentSessionId === ids[1])?.score.toString()).toBe('0');
         expect(
           (await prisma.assessmentSession.findUniqueOrThrow({ where: { id: ids[1]! } })).status,
-        ).toBe('active');
+        ).toBe('completed');
         expect(
           await prisma.assessmentEventOutbox.count({
             where: { dedupeKey: `assessment.completed:${ids[1]}` },
           }),
-        ).toBe(0);
+        ).toBe(1);
       } finally {
         const rows = await prisma.grade.findMany({
           where: { sourceAssessmentSessionId: { in: ids } },

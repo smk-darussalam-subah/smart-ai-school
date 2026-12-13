@@ -22,6 +22,7 @@ import { AuthUser } from '@smk/auth';
 import { logger } from '@smk/logger';
 import { Observable } from 'rxjs';
 import { createHash, randomUUID } from 'crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { validateQuestionMedia } from '../question-bank/question-media';
 import { PrismaService } from '../prisma/prisma.service';
 import { allocateAssessmentWeights } from '@smk/types';
@@ -43,6 +44,7 @@ import {
   RemedialCandidatesQueryDto,
   ReviewLateSubmissionDto,
   RetryRemedialParticipantDto,
+  RescheduleRemedialParticipantDto,
   SubmitResponseDto,
   UpdateAssessmentSessionDto,
   UpdateRemedialSessionDto,
@@ -217,6 +219,8 @@ const REMEDIAL_SESSION_SELECT = {
       kktpProvenance: true,
       finalizedAt: true,
       sourceGradeUpdatedAt: true,
+      startedAt: true,
+      retryParticipants: { select: { sessionId: true }, take: 1 },
       sourceGrade: { select: { id: true, type: true, updatedAt: true, score: true } },
       student: { select: { id: true, nis: true, user: { select: { fullName: true } } } },
     },
@@ -1225,7 +1229,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
     return {
       data: data.map((session) => {
         const hasEssay = parseSnapshotQuestions(session.questions).some(({ type }) => type === 'essay');
-        const remedialParticipants = session.remedialParticipants.map((participant) => {
+        const remedialParticipants = session.remedialParticipants.map(({ retryParticipants, ...participant }) => {
           const response = byParticipant.get(session.id + ':' + participant.student.id);
           const submitted = participant.status === 'submitted' && response?.submittedAt &&
             (response.lateSubmissionStatus === null || response.lateSubmissionStatus === 'accepted')
@@ -1236,6 +1240,8 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
             ? remedialWorkDeadline(session, response.startedAt) : null;
           return {
             ...participant,
+            replacementSessionId: participant.status === 'cancelled' && !participant.startedAt
+              ? retryParticipants?.[0]?.sessionId ?? null : null,
             responseId: response?.id ?? null,
             lateSubmissionStatus: response?.lateSubmissionStatus ?? null,
             lateSubmittedAt: response?.lateSubmittedAt ?? null,
@@ -1752,12 +1758,29 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
       where: { id, teacherId }, select: completionSessionSelect,
     });
     if (!session) throw new NotFoundException('Sesi asesmen tidak ditemukan');
-    if (session.status !== 'active') {
+    if (session.status !== 'active' && session.status !== 'completed') {
       throw new ConflictException(
         `Hanya sesi 'active' yang bisa diselesaikan (sekarang '${session.status}')`,
       );
     }
     return session;
+  }
+
+  private async completionRecovery(tx: Prisma.TransactionClient, session: CompletionSession) {
+    if (session.status !== 'completed') return undefined;
+    if (hasCompletionGradeTarget(session) && !session.examSchedule?.makeupOfSessionId) {
+      const partial = await tx.auditLog.findFirst({
+        where: { action: 'assessment.completion.partial', resourceType: 'AssessmentSession', resourceId: session.id },
+        select: { metadata: true },
+      });
+      if (partial?.metadata && typeof partial.metadata === 'object' && !Array.isArray(partial.metadata)) {
+        const ids = partial.metadata.studentIds;
+        if (Array.isArray(ids) && ids.length && ids.every((id): id is string => typeof id === 'string')) {
+          return new Set(ids);
+        }
+      }
+    }
+    return null;
   }
 
   private async completionBlocker(tx: Prisma.TransactionClient, session: CompletionSession) {
@@ -1778,7 +1801,10 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
     return pending ? 'Server masih menyelesaikan jawaban. Coba kembali.' : null;
   }
 
-  private async readCompletionPlan(tx: Prisma.TransactionClient, session: CompletionSession, readOnly: boolean) {
+  private async readCompletionPlan(
+    tx: Prisma.TransactionClient, session: CompletionSession, readOnly: boolean,
+    recovery?: ReadonlySet<string>,
+  ) {
     const student = { id: true, classId: true, updatedAt: true, user: { select: { fullName: true } } } as const;
     const [roster, responses] = await Promise.all([
       session.examSchedule ? tx.examParticipant.findMany({
@@ -1797,12 +1823,12 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
     ]);
     const submitted = new Set(responses.filter(row => row.submittedAt || row.lateSubmittedAt).map(row => row.studentId));
     return new AssessmentCompletionPlan(
-      [session.id, session.updatedAt, session.correctionWeightRevision, session.gradeTarget, responses],
-      roster.map(({ student: row, rosterClassId }) => ({
+      [session.id, session.status, session.updatedAt, session.correctionWeightRevision, session.gradeTarget, responses],
+      roster.filter(({ student: row }) => !recovery || recovery.has(row.id)).map(({ student: row, rosterClassId }) => ({
         studentId: row.id, name: row.user.fullName,
         rosterRevision: JSON.stringify([rosterClassId, row.classId, row.updatedAt]),
       })),
-      roster.filter(({ student: row }) => !submitted.has(row.id)).length,
+      roster.filter(({ student: row }) => (!recovery || recovery.has(row.id)) && !submitted.has(row.id)).length,
       readOnly,
     );
   }
@@ -1811,38 +1837,44 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
     const teacherId = await this.resolveTeacherId(user.keycloakId);
     return this.prisma.$transaction(async (tx) => {
       const session = await this.readCompletionSession(tx, id, teacherId);
+      const recovery = await this.completionRecovery(tx, session);
+      if (recovery === null) return { recoveryAvailable: false, blocker: null, gradebook: null };
       const blocker = await this.completionBlocker(tx, session);
       if (!hasCompletionGradeTarget(session)) return { blocker, gradebook: null };
-      const plan = await this.readCompletionPlan(tx, session, true);
-      await this.syncGradesForCompletedSession(session, user, tx, { finalizing: true, completionPlan: plan });
+      const plan = await this.readCompletionPlan(tx, session, true, recovery);
+      await this.syncGradesForCompletedSession(session, user, tx, { finalizing: true, completionPlan: plan, recovery });
       return { blocker, gradebook: plan.snapshot() };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
   }
 
   private async completeSessionNow(id: string, user: AuthUser, confirmation?: { version?: string }) {
     const teacherId = await this.resolveTeacherId(user.keycloakId);
-    const { session, gradingSummary } = await this.prisma.$transaction(async (tx) => {
+    const { session, gradingSummary, heldCount, recovered } = await this.prisma.$transaction(async (tx) => {
       await this.lockAssessmentSession(tx, id);
       const existing = await this.readCompletionSession(tx, id, teacherId);
+      const recovery = await this.completionRecovery(tx, existing);
+      if (recovery === null)
+        throw new ConflictException('Sesi sudah ditutup dan tidak memiliki hasil tertahan untuk diproses melalui finalisasi.');
       await this.assertWritablePeriodInTransaction(tx, {
         academicYear: existing.academicYear,
         semester: existing.semester,
       });
       const blocker = await this.completionBlocker(tx, existing);
       if (blocker) throw new ConflictException(blocker);
-      const mustConfirm = confirmation !== undefined && hasCompletionGradeTarget(existing);
+      const mustConfirm = Boolean(recovery) || (confirmation !== undefined && hasCompletionGradeTarget(existing));
       if (mustConfirm && !confirmation?.version)
         throw new ConflictException('Buka pratinjau Gradebook sebelum memfinalisasi sesi.');
       if (mustConfirm && !this.permissions)
         throw new ForbiddenException('Kewenangan finalisasi tidak dapat diperiksa.');
       if (mustConfirm && this.permissions)
         await assertFreshMutationAuthority(tx, this.permissions, user.keycloakId, 'lms.own.manage', ['GURU']);
-      const completionPlan = mustConfirm ? await this.readCompletionPlan(tx, existing, false) : undefined;
+      if (mustConfirm) await this.lockCompletionRoster(tx, id);
+      const completionPlan = mustConfirm ? await this.readCompletionPlan(tx, existing, false, recovery) : undefined;
 
       const grading =
         (existing.purpose ?? 'regular') === 'regular'
           ? await this.syncGradesForCompletedSession(existing, user, tx, {
-              finalizing: true, completionPlan, confirmedVersion: confirmation?.version,
+              finalizing: true, completionPlan, confirmedVersion: confirmation?.version, recovery,
             })
           : ({
               gradedCount: 0,
@@ -1864,18 +1896,26 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
                 skippedCount: 0,
               },
             } satisfies GradeSyncSummary);
-      const updated = await tx.assessmentSession.updateMany({
-        where: { id, status: 'active' },
-        data: { status: 'completed', completedAt: new Date() },
-      });
-      if (updated.count !== 1) {
-        throw new ConflictException('Sesi sudah diproses oleh permintaan lain');
+      const heldIds = completionPlan?.snapshot().rows
+        .filter(row => row.kind === 'conflict').map(row => row.studentId) ?? [];
+      if (!recovery) {
+        const updated = await tx.assessmentSession.updateMany({
+          where: { id, status: 'active' },
+          data: { status: 'completed', completedAt: new Date() },
+        });
+        if (updated.count !== 1) throw new ConflictException('Sesi sudah diproses oleh permintaan lain');
+        if (heldIds.length) await tx.auditLog.create({ data: {
+          actorId: user.keycloakId, actorRoles: user.roles, action: 'assessment.completion.partial',
+          resourceType: 'AssessmentSession', resourceId: id, method: 'PATCH',
+          path: '/assessment/sessions/:id/complete', statusCode: 200, outcome: 'success',
+          metadata: { studentIds: heldIds },
+        } });
       }
       const completed = await tx.assessmentSession.findUniqueOrThrow({
         where: { id },
         select: SESSION_SELECT,
       });
-      return { session: completed, gradingSummary: grading };
+      return { session: completed, gradingSummary: grading, heldCount: heldIds.length, recovered: Boolean(recovery) };
     });
 
     this.runAssessmentOutboxWorker('completion');
@@ -1884,7 +1924,23 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
       assessmentEvent: _assessmentEvent,
       ...publicSummary
     } = gradingSummary;
-    return { ...session, gradingSummary: publicSummary };
+    return { ...session, gradingSummary: {
+      ...publicSummary,
+      ...(heldCount > 0 && { heldCount }),
+      ...(recovered && { recovered: true }),
+    } };
+  }
+
+  private async lockCompletionRoster(tx: Prisma.TransactionClient, sessionId: string) {
+    await tx.$queryRaw(Prisma.sql`
+      SELECT s.id FROM student.students AS s
+      WHERE EXISTS (
+        SELECT 1 FROM academic.assessment_responses AS r
+        WHERE r.session_id = ${sessionId}::uuid AND r.student_id = s.id AND r.submitted_at IS NOT NULL
+      )
+      ORDER BY s.id
+      FOR SHARE OF s
+    `);
   }
 
   private async syncGradesForCompletedSession(
@@ -1893,6 +1949,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
       title: string;
       type: string;
       moduleId: string | null;
+      teachingAssignmentId?: string | null;
       classId: string | null;
       academicYear: string;
       semester: number;
@@ -1904,8 +1961,10 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
     },
     actor: AuthUser,
     db: Prisma.TransactionClient | PrismaService = this.prisma,
-    { finalizing = false, completionPlan, confirmedVersion }: {
+    { finalizing = false, completionPlan, confirmedVersion, recovery, responseScope }: {
       finalizing?: boolean; completionPlan?: AssessmentCompletionPlan; confirmedVersion?: string;
+      recovery?: ReadonlySet<string>;
+      responseScope?: { id: string; studentId: string };
     } = {},
   ): Promise<GradeSyncSummary> {
     const curriculum = session.program?.package ?? session.module;
@@ -1915,6 +1974,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
     const responses = await db.assessmentResponse.findMany({
       where: {
         sessionId: session.id,
+        ...(responseScope && { id: responseScope.id, studentId: responseScope.studentId }),
         submittedAt: { not: null },
         OR: [{ lateSubmissionStatus: null }, { lateSubmissionStatus: 'accepted' }],
       },
@@ -1958,9 +2018,11 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
     }
     const gradeTarget: 'uh' | 'uts' | 'uas' = session.gradeTarget;
 
+    if (responseScope) await db.$queryRaw(Prisma.sql`
+      SELECT id FROM student.students WHERE id = ${responseScope.studentId}::uuid FOR SHARE
+    `);
     if (!session.program && !session.classId) throw new ConflictException('Sesi bernilai wajib memiliki kelas');
     const assignments = new Map<string, { id: string; academicYear: string; classId: string }>();
-    const rosterByStudent = new Map<string, string>();
     if (session.program) {
       const permissions = this.permissions;
       if (!permissions || !session.program.kind.allowsGrade || session.program.kind.category !== 'custom')
@@ -1977,14 +2039,9 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
       for (const row of rows) assignments.set(row.classId, row);
       if (session.program.classes.some((row) => assignments.get(row.classId)?.id !== row.assignmentId || !row.assignmentId))
         throw new ConflictException('Penugasan rombel berubah. Sinkronisasi seluruh program dibatalkan.');
-      const roster = await db.examParticipant.findMany({ where: { sessionId: session.id }, select: {
-        studentId: true, rosterClassId: true, student: { select: { classId: true } },
-      } });
-      for (const row of roster) {
-        if (row.rosterClassId && row.rosterClassId === row.student.classId) rosterByStudent.set(row.studentId, row.rosterClassId);
-      }
     } else {
       const assignment = await db.teachingAssignment.findFirst({ where: {
+        ...(session.teachingAssignmentId ? { id: session.teachingAssignmentId } : {}),
         teacherId: curriculum.teacherId, subject: curriculum.subject, academicYear: session.academicYear, classId: session.classId!,
       }, select: { id: true, academicYear: true, classId: true } });
       if (!assignment) throw new ConflictException('TeachingAssignment tidak ditemukan untuk sinkronisasi Grade');
@@ -1996,8 +2053,32 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
       select: { userId: true },
     });
     const submittedBy = teacherUser?.userId ?? '00000000-0000-0000-0000-000000000000';
-    const orderedResponses = responses.sort((left, right) => left.studentId.localeCompare(right.studentId));
-    const classFor = (studentId: string) => session.program ? rosterByStudent.get(studentId) : session.classId;
+    const orderedResponses = responses
+      .filter(response => !recovery || recovery.has(response.studentId))
+      .sort((left, right) => left.studentId.localeCompare(right.studentId));
+    const rosterByStudent = new Map<string, string>();
+    if (session.examSchedule || session.program) {
+      const roster = await db.examParticipant.findMany({ where: {
+        sessionId: session.id, ...(responseScope && { studentId: responseScope.studentId }),
+      }, select: {
+        studentId: true, rosterClassId: true, student: { select: { classId: true, status: true, deletedAt: true } },
+      } });
+      for (const row of roster) {
+        const classId = row.rosterClassId ?? (session.program ? null : session.classId);
+        if (classId && classId === row.student.classId && row.student.status === 'active' && !row.student.deletedAt &&
+            (session.program || classId === session.classId)) {
+          rosterByStudent.set(row.studentId, classId);
+        }
+      }
+    } else if (responseScope && session.classId) {
+      const student = await db.student.findFirst({
+        where: { id: responseScope.studentId, classId: session.classId, status: 'active', deletedAt: null },
+        select: { id: true },
+      });
+      if (student) rosterByStudent.set(student.id, session.classId);
+    }
+    const classFor = (studentId: string) => session.examSchedule || session.program || responseScope
+      ? rosterByStudent.get(studentId) : session.classId;
     const gradeBoundary = (studentId: string, classId: string) => ({
       studentId, academicYear: session.academicYear, semester: session.semester, assignment: { classId },
     });
@@ -2013,17 +2094,24 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
     const makeupRows = originSessionId ? await db.examParticipant.findMany({
       where: { sessionId: session.id, OR: [{ makeupSourceGradeId: { not: null } }, { continuationSnapshot: { not: Prisma.DbNull } }] },
       select: { studentId: true, makeupGradeSnapshot: true, continuationSnapshot: true, makeupSourceGrade: {
-        select: { id: true, score: true, updatedAt: true, assignmentId: true, sourceAssessmentSessionId: true },
+        select: { id: true, score: true, updatedAt: true, assignmentId: true, sourceAssessmentSessionId: true, archivedAt: true },
       } },
     }) : [];
     const makeupByStudent = new Map(makeupRows.map((row) => [row.studentId, row]));
-    const termGrades = completionPlan && (gradeTarget === 'uts' || gradeTarget === 'uas') && responses.length
+    const termGrades = (completionPlan || originSessionId) && (gradeTarget === 'uts' || gradeTarget === 'uas') && responses.length
       ? await db.grade.findMany({
-        where: { studentId: { in: responses.map(row => row.studentId) }, semester: session.semester, type: gradeTarget,
+        where: { archivedAt: null, studentId: { in: responses.map(row => row.studentId) }, semester: session.semester, type: gradeTarget,
           assignmentId: { in: [...assignments.values()].map(row => row.id) } },
         select: { id: true, studentId: true, assignmentId: true, sourceAssessmentSessionId: true, score: true, updatedAt: true },
+        orderBy: [{ studentId: 'asc' }, { id: 'asc' }],
       }) : [];
-    const officialByAssignment = new Map(termGrades.map(row => [`${row.studentId}:${row.assignmentId}`, row]));
+    const officialByAssignment = new Map<string, typeof termGrades>();
+    for (const row of termGrades) {
+      const key = `${row.studentId}:${row.assignmentId}`;
+      const current = officialByAssignment.get(key) ?? [];
+      current.push(row);
+      officialByAssignment.set(key, current);
+    }
     let gradedCount = 0;
     let pendingManualCount = 0;
     let skippedCount = 0;
@@ -2054,25 +2142,26 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
         continue;
       }
       const boundary = gradeBoundary(response.studentId, classId);
-      if (session.program && !completionPlan?.readOnly) {
+      if ((session.program || responseScope) && !completionPlan?.readOnly) {
         if (!completionPlan) await this.lockGradeSnapshot(db, boundary);
         await this.assertNoLockedReportForGrade(boundary, db);
       }
       const makeup = makeupByStudent.get(response.studentId);
       const continuation = continuationRead(makeup?.continuationSnapshot);
       const gradeSourceSessionId = continuation && originSessionId ? originSessionId : session.id;
-      const official = officialByAssignment.get(`${response.studentId}:${assignment.id}`);
-      const allowedSource = makeup && !continuation ? originSessionId : gradeSourceSessionId;
-      completionPlan?.recordEvidence([response.id, assignment.id, official ?? null, makeup ?? null]);
-      if (completionPlan && official && official.sourceAssessmentSessionId !== allowedSource) {
-        completionPlan.add(response.studentId, 'conflict', Number(official.score), response.score,
-          'Nilai resmi dari sumber lain sudah tercatat. Cocokkan sumbernya di Gradebook.');
+      const official = officialByAssignment.get(`${response.studentId}:${assignment.id}`) ?? [];
+      const otherGrade = originSessionId && official.find(row => row.sourceAssessmentSessionId !== gradeSourceSessionId);
+      completionPlan?.recordEvidence([response.id, assignment.id, official, makeup ?? null]);
+      if (otherGrade && (!makeup || continuation)) {
+        if (!completionPlan) throw new ConflictException('Peserta sudah memiliki nilai resmi untuk ujian susulan ini.');
+        completionPlan.add(response.studentId, 'conflict', Number(otherGrade.score), response.score,
+          'Peserta sudah memiliki nilai resmi untuk ujian susulan ini.');
         continue;
       }
       if (makeup && !continuation) {
         const grade = makeup.makeupSourceGrade;
         const snapshot = readMakeupGradeSnapshot(makeup.makeupGradeSnapshot);
-        if (!grade || grade.assignmentId !== assignment.id ||
+        if (!grade || grade.archivedAt || grade.assignmentId !== assignment.id ||
             grade.sourceAssessmentSessionId !== session.examSchedule?.makeupOfSessionId) {
           if (completionPlan) {
             completionPlan.add(response.studentId, 'conflict', grade ? Number(grade.score) : null, null,
@@ -2096,7 +2185,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
           previousScore, finalScore, 'Perbaikan resmi dari sesi asal.');
         if (snapshot.applied?.rawScore !== rawScore) {
           const writeMakeup = async () => {
-            if (!completionPlan) await this.lockGradeSnapshot(db, boundary);
+            if (!completionPlan && !responseScope) await this.lockGradeSnapshot(db, boundary);
             await this.assertNoLockedReportForGrade(boundary, db);
             const mutation = await db.grade.updateMany({
               where: { id: grade.id, updatedAt: grade.updatedAt, score: grade.score },
@@ -2135,13 +2224,17 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
       };
       const previousGrade = await db.grade.findUnique({
         where: uniqueWhere,
-        select: { id: true, score: true, updatedAt: true, assignmentId: true, type: true, semester: true,
+        select: { id: true, score: true, updatedAt: true, assignmentId: true, type: true, semester: true, archivedAt: true,
           examMakeupParticipants: {
           where: { schedule: { session: { status: 'completed' } } },
           select: { makeupGradeSnapshot: true },
         } },
       });
       completionPlan?.recordEvidence(previousGrade ?? null);
+      if (previousGrade?.archivedAt) {
+        completionPlan?.add(response.studentId, 'unchanged', null, null, 'Hasil sudah diarsipkan.');
+        continue;
+      }
       if (continuation && previousGrade) {
         if (!completionPlan) throw new ConflictException('Ujian asal sudah memiliki nilai resmi. Periksa hasil sebelum finalisasi.');
         completionPlan.add(response.studentId, 'conflict', Number(previousGrade.score), response.score,
@@ -2165,13 +2258,32 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
       }
       const score = response.score;
       const currentScore = previousGrade ? Number(previousGrade.score) : null;
-      if (completionPlan && previousGrade && (previousGrade.assignmentId !== assignment.id ||
+      if (previousGrade && (previousGrade.assignmentId !== assignment.id ||
           previousGrade.semester !== session.semester || previousGrade.type !== gradeTarget)) {
+        if (!completionPlan) throw new ConflictException('Tujuan nilai resmi tidak lagi sesuai.');
         completionPlan.add(response.studentId, 'conflict', currentScore, score, 'Tujuan nilai resmi tidak lagi sesuai.');
         continue;
       }
-      completionPlan?.add(response.studentId, !previousGrade ? 'new' : currentScore === score ? 'unchanged' : 'updated', currentScore, score);
-      if (completionPlan && previousGrade && currentScore === score) {
+      if (recovery && previousGrade) {
+        completionPlan?.add(response.studentId, 'unchanged', currentScore, currentScore, 'Hasil sudah tersimpan.');
+        continue;
+      }
+      if (responseScope && !previousGrade && await db.auditLog.findFirst({
+        where: {
+          action: 'assessment.completion.partial', resourceType: 'AssessmentSession', resourceId: session.id,
+          metadata: { path: ['studentIds'], array_contains: [response.studentId] },
+        }, select: { id: true },
+      })) {
+        skippedCount++;
+        continue;
+      }
+      const termTotal = official.reduce((sum, row) => sum + Number(row.score), 0);
+      const average = !originSessionId && !previousGrade && official.length
+        ? (termTotal + Number(score)) / (official.length + 1) : null;
+      completionPlan?.add(response.studentId, !previousGrade ? 'new' : currentScore === score ? 'unchanged' : 'updated',
+        average === null ? currentScore : termTotal / official.length, score,
+        average === null ? undefined : `Rata-rata ${gradeTarget.toUpperCase()} setelah simpan: ${average.toLocaleString('id-ID', { maximumFractionDigits: 2 })}.`);
+      if ((completionPlan || responseScope) && previousGrade && currentScore === score) {
         gradedCount++;
         continue;
       }
@@ -2184,7 +2296,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
             sourceAssessmentSessionId: gradeSourceSessionId,
           };
           const select = { id: true, studentId: true, type: true } as const;
-          if (completionPlan && previousGrade) {
+          if ((completionPlan || responseScope) && previousGrade) {
             const updated = await db.grade.updateMany({
               where: { id: previousGrade.id, updatedAt: previousGrade.updatedAt, score: previousGrade.score },
               data: { score, notes: data.notes, submittedBy },
@@ -2192,7 +2304,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
             if (updated.count !== 1) throw new ConflictException('Nilai resmi berubah saat dikonfirmasi.');
             return { id: previousGrade.id, studentId: response.studentId, type: gradeTarget };
           }
-          return completionPlan ? db.grade.create({ data, select }) : db.grade.upsert({
+          return completionPlan || responseScope ? db.grade.create({ data, select }) : db.grade.upsert({
             where: uniqueWhere,
             create: data, update: { score, notes: data.notes, submittedBy }, select,
           });
@@ -2252,7 +2364,8 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
     if (completionPlan?.readOnly) return summary;
     if (completionPlan) {
       if (!confirmedVersion) throw new ConflictException('Buka pratinjau Gradebook sebelum memfinalisasi sesi.');
-      completionPlan.assertConfirmation(confirmedVersion);
+      completionPlan.assertConfirmation(confirmedVersion, !originSessionId && gradedCount > 0);
+      if (recovery && writes.length === 0) throw new ConflictException('Belum ada hasil tertahan yang siap disimpan.');
       for (const write of writes) await write();
     }
     await this.enqueueAssessmentEvents(summary, db);
@@ -3279,7 +3392,9 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
         currentSession.status === 'completed' &&
         session.purpose === 'regular'
       ) {
-        await this.syncGradesForCompletedSession(session, user, tx);
+        await this.syncGradesForCompletedSession({
+          ...session, teachingAssignmentId: session.teachingAssignment?.id,
+        }, user, tx, { responseScope: { id: response.id, studentId: response.studentId } });
       }
 
       const reviewedResponse = await tx.assessmentResponse.findUniqueOrThrow({
@@ -3711,7 +3826,9 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
         },
       });
       if (currentSession.status === 'completed' && session.purpose === 'regular') {
-        await this.syncGradesForCompletedSession(session, user, tx);
+        await this.syncGradesForCompletedSession({
+          ...session, teachingAssignmentId: session.teachingAssignment?.id,
+        }, user, tx, { responseScope: { id: response.id, studentId: response.studentId } });
       }
       return {
         response: updatedResponse,
@@ -4185,6 +4302,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
 
     const grades = await this.prisma.grade.findMany({
       where: {
+        archivedAt: null,
         assignmentId: assignment.id,
         semester: query.semester,
         ...(query.type ? { type: query.type } : {}),
@@ -4267,7 +4385,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('Daftar nilai sumber remedial tidak boleh berulang');
     }
     const grades = await this.prisma.grade.findMany({
-      where: { id: { in: uniqueGradeIds } },
+      where: { id: { in: uniqueGradeIds }, archivedAt: null },
       select: {
         id: true,
         studentId: true,
@@ -4337,7 +4455,7 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
       await this.assertRemedialManageAssignment(first.assignment, user, tx);
       await this.lockGradeSnapshots(tx, grades);
       const freshGrades = await tx.grade.findMany({
-        where: { id: { in: uniqueGradeIds } },
+        where: { id: { in: uniqueGradeIds }, archivedAt: null },
         select: {
           id: true,
           studentId: true,
@@ -4621,19 +4739,9 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
         where: { id },
         select: REMEDIAL_SESSION_SELECT,
       });
-      const logs = await this.buildRemedialNotificationLogs(tx, {
-        sessionId: id,
-        refType: 'remedial_assignment',
-        refSuffix: 'assigned',
-        subject: 'Remedial baru',
-        body: opensAt > now
+      const logIds = await this.recordRemedialAssignment(tx, id, opensAt > now
           ? `Remedial ${session.title} sudah dijadwalkan. Lihat waktu buka di DIIS.`
-          : `Remedial ${session.title} sudah aktif. Buka DIIS untuk melihat tugas remedial.`,
-        participantStatus: ['assigned', 'in_progress'],
-      });
-      if (logs.length > 0)
-        await tx.notificationLog.createMany({ data: logs, skipDuplicates: true });
-      const logIds = await this.committedPendingNotificationLogIds(tx, logs);
+          : `Remedial ${session.title} sudah aktif. Buka DIIS untuk melihat tugas remedial.`);
       return {
         session,
         logIds,
@@ -4644,6 +4752,19 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
       'remedial_assignment',
     );
     return { ...result.session, notificationHandoff };
+  }
+
+  private async recordRemedialAssignment(tx: Prisma.TransactionClient, sessionId: string, body: string) {
+    const logs = await this.buildRemedialNotificationLogs(tx, {
+      sessionId,
+      refType: 'remedial_assignment',
+      refSuffix: 'assigned',
+      subject: 'Remedial baru',
+      body,
+      participantStatus: ['assigned', 'in_progress'],
+    });
+    if (logs.length > 0) await tx.notificationLog.createMany({ data: logs, skipDuplicates: true });
+    return this.committedPendingNotificationLogIds(tx, logs);
   }
 
   async cancelRemedialSession(id: string, dto: CancelRemedialSessionDto, user: AuthUser) {
@@ -5007,6 +5128,155 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
         select: REMEDIAL_SESSION_SELECT,
       });
     });
+  }
+
+  async rescheduleRemedialParticipant(
+    sessionId: string,
+    participantId: string,
+    dto: RescheduleRemedialParticipantDto,
+    user: AuthUser,
+  ) {
+    const opensAt = new Date(dto.opensAt);
+    const dueAt = new Date(dto.dueAt);
+    const result = await this.prisma.$transaction(async (tx) => {
+      await this.lockAssessmentSession(tx, sessionId);
+      await this.acquireAcademicYearCutoverLock(tx);
+      const previous = await tx.remedialParticipant.findFirst({
+        where: { id: participantId, sessionId, session: { purpose: 'remedial' } },
+        include: {
+          session: true,
+          sourceGrade: { include: { assignment: true } },
+        },
+      });
+      if (!previous) throw new NotFoundException('Peserta remedial tidak ditemukan');
+      const { session, sourceGrade: grade } = previous;
+      await this.assertRemedialManageAssignment(grade.assignment, user, tx);
+      if (session.teacherId !== grade.assignment.teacherId || session.teachingAssignmentId !== grade.assignment.id)
+        throw new ConflictException('Penugasan nilai sumber dan sesi remedial berbeda.');
+
+      const existing = await tx.remedialParticipant.findUnique({
+        where: { retryOfParticipantId: participantId },
+        select: { session: { select: {
+          id: true, status: true, startedAt: true, dueAt: true, durationMinutes: true, questions: true,
+        } } },
+      });
+      if (existing && previous.status === 'cancelled' && !previous.startedAt) {
+        const saved = existing.session;
+        if (saved.status === 'cancelled')
+          throw new ConflictException('Jadwal pengganti sebelumnya dibatalkan. Muat ulang daftar remedial.');
+        if (!saved.startedAt || !saved.dueAt || saved.durationMinutes == null)
+          throw new ConflictException('Rincian jadwal pengganti belum lengkap. Periksa daftar remedial.');
+        const schedule = {
+          opensAt: saved.startedAt.toISOString(),
+          dueAt: saved.dueAt.toISOString(),
+          durationMinutes: saved.durationMinutes,
+        };
+        const savedQuestions = parseSnapshotQuestions(saved.questions);
+        const sameQuestions = dto.questionSelections
+          ? isDeepStrictEqual(
+              savedQuestions.map(({ id, points }) => [id, points]),
+              [...dto.questionSelections].sort((a, b) => a.order - b.order)
+                .map(({ questionId, points }) => [questionId, points]),
+            )
+          : isDeepStrictEqual(
+              savedQuestions.map(this.remedialQuestionContent),
+              parseSnapshotQuestions(session.questions).map(this.remedialQuestionContent),
+            );
+        if (+saved.startedAt !== +opensAt || +saved.dueAt !== +dueAt ||
+          saved.durationMinutes !== dto.durationMinutes || !sameQuestions) {
+          throw new ConflictException({
+            code: 'REMEDIAL_SCHEDULE_CONFLICT',
+            message: 'Siswa sudah punya jadwal pengganti',
+            remedialSchedule: schedule,
+          });
+        }
+        return { sessionId: saved.id, status: saved.status, ...schedule, alreadyScheduled: true, logIds: [] };
+      }
+
+      const now = new Date();
+      if (opensAt <= now || +dueAt - +opensAt < dto.durationMinutes * 60_000) {
+        throw new BadRequestException('Tetapkan waktu buka yang akan datang dan waktu tutup dengan durasi yang cukup.');
+      }
+      if (previous.status !== 'assigned' || previous.startedAt || previous.submittedAt ||
+        (session.status !== 'completed' && !(session.status === 'active' && session.dueAt && session.dueAt <= now)) ||
+        await tx.assessmentResponse.findUnique({
+          where: { sessionId_studentId: { sessionId, studentId: previous.studentId } },
+          select: { id: true },
+        })) {
+        throw new ConflictException('Hanya peserta yang tidak mengerjakan sesi yang telah ditutup dapat dijadwalkan ulang.');
+      }
+
+      const period = await this.academicPeriod.assertWritablePeriodWithCutoverLock(tx, grade);
+      assertExamWindowWithinSemester({ opensAt, closesAt: dueAt }, period);
+      await this.lockGradeSnapshots(tx, [grade]);
+      const fresh = await tx.grade.findFirst({
+        where: {
+          id: grade.id, studentId: previous.studentId, archivedAt: null,
+          updatedAt: previous.sourceGradeUpdatedAt, assignmentId: grade.assignment.id,
+          student: { classId: grade.assignment.classId, status: 'active', deletedAt: null,
+            user: { isActive: true, deletedAt: null } },
+        },
+      });
+      if (!fresh) throw new ConflictException('Nilai sumber atau rombel siswa berubah. Periksa kembali kandidat remedial.');
+      await this.assertNoLockedReportForGrade({ ...fresh, assignment: grade.assignment }, tx);
+      await assertNoOfficialMakeupForRemedial(tx, [fresh]);
+      const kktp = await this.resolveKktpForGrade({ ...fresh, assignment: grade.assignment }, tx);
+      if (Number(fresh.score) >= kktp.value)
+        throw new ConflictException('Nilai sumber sudah memenuhi KKTP.');
+      if (await tx.remedialParticipant.findFirst({
+        where: { id: { not: participantId }, sourceGradeId: fresh.id,
+          status: { in: ['assigned', 'in_progress', 'submitted', 'passed'] } },
+        select: { id: true },
+      })) throw new ConflictException('Nilai sumber masih memiliki sesi remedial lain yang berlaku.');
+
+      const questions = dto.questionSelections
+        ? await this.buildQuestionSnapshot(grade.assignment.teacherId, grade.assignment.subject, dto.questionSelections, tx)
+        : parseSnapshotQuestions(session.questions);
+      if (!questions.length) throw new ConflictException('Pilih soal dari Bank Soal untuk jadwal pengganti.');
+      // The partial unique index permits one open remedial participant per source grade.
+      await tx.remedialParticipant.update({
+        where: { id: previous.id },
+        data: { status: 'cancelled', cancelledAt: now, cancelReason: 'Dijadwalkan ulang setelah tenggat' },
+      });
+      const created = await tx.assessmentSession.create({
+        data: {
+          teachingAssignmentId: grade.assignment.id, teacherId: grade.assignment.teacherId,
+          classId: grade.assignment.classId, title: ('Remedial pengganti - ' + grade.assignment.subject).slice(0, 255),
+          type: this.gradeTypeToAssessmentType(fresh.type), purpose: 'remedial',
+          status: 'active', questions: questions.map(secureMatchingSnapshot) as Prisma.InputJsonValue,
+          academicYear: fresh.academicYear, semester: fresh.semester,
+          startedAt: opensAt, dueAt, durationMinutes: dto.durationMinutes,
+          instructions: session.instructions, randomizeOrder: session.randomizeOrder,
+          remedialParticipants: { create: {
+            studentId: previous.studentId, sourceGradeId: fresh.id,
+            retryOfParticipantId: previous.id, retryRootParticipantId: previous.retryRootParticipantId ?? previous.id,
+            sourceScore: fresh.score, sourceGradeUpdatedAt: fresh.updatedAt,
+            kktpValue: kktp.value, kktpProvenance: kktp.source,
+          } },
+        },
+        select: { id: true, status: true },
+      });
+      await tx.auditLog.create({ data: {
+        actorId: user.keycloakId, actorRoles: user.roles, action: 'remedial.participant.rescheduled',
+        resourceType: 'AssessmentSession', resourceId: created.id, method: 'POST',
+        path: '/assessment/remedials/:id/participants/:participantId/reschedule', statusCode: 200,
+        outcome: 'success', metadata: { sourceSessionId: sessionId, sourceParticipantId: participantId },
+      } });
+      const logIds = await this.recordRemedialAssignment(tx, created.id,
+        'Remedial pengganti sudah dijadwalkan. Lihat waktu buka di DIIS.');
+      return {
+        sessionId: created.id, status: created.status, alreadyScheduled: false, logIds,
+        opensAt: opensAt.toISOString(), dueAt: dueAt.toISOString(), durationMinutes: dto.durationMinutes,
+      };
+    });
+    const { logIds, ...schedule } = result;
+    const notificationHandoff = await this.enqueueCommittedNotificationLogs(logIds, 'remedial_assignment');
+    return { ...schedule, notificationHandoff };
+  }
+
+  private remedialQuestionContent(question: StoredQuestionSnapshot) {
+    // An inherited legacy matching question receives fresh tokens when saved.
+    return question.type === 'matching' ? { ...question, choiceIds: undefined } : question;
   }
 
   async listSubmissions(query: ListSubmissionsQuery, user: AuthUser) {

@@ -240,7 +240,7 @@ export default function AkademikWorkspace({
     startLabel: string;
     jpStart: number;
   } | null>(null);
-  const [inputNilai, setInputNilai] = useState(false);
+  const [inputNilai, setInputNilai] = useState<{ studentId?: string } | null>(null);
   const [penilaian, setPenilaian] = useState<{
     session: TodayClass;
     mode: 'preview' | 'monitor' | 'analysis';
@@ -819,7 +819,9 @@ export default function AkademikWorkspace({
                 thresholds={summaryThresholds}
                 thresholdState={summaryAvailability?.kktp}
                 focusColumn={gradeFocus?.classId === selClass && gradeFocus.subject === subject ? gradeFocus.column : undefined}
-                onInputNilai={() => setInputNilai(true)}
+                classId={selClass}
+                assignmentId={inputAssignmentId}
+                onInputNilai={studentId => setInputNilai({ studentId })}
               />
             )}
             {penilaianPanel === 'sesi' && (
@@ -1206,13 +1208,14 @@ export default function AkademikWorkspace({
       )}
       {inputNilai && (
         <InputNilaiModal
+          initialStudentId={inputNilai.studentId}
           classId={selClass}
           className={selClassName || 'Semua Kelas'}
           subject={subject === 'all' ? '' : subject}
           assignmentId={inputAssignmentId}
           academicYear={academicYear}
           semester={semester}
-          onClose={() => setInputNilai(false)}
+          onClose={() => setInputNilai(null)}
         />
       )}
       {sessFlow && (

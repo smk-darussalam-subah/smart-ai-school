@@ -23,7 +23,7 @@ import type { ScheduleRequest } from './assessment-program-contract';
 import { readMakeupGradeSnapshot, type ExamMakeupGradeSnapshot } from './exam-makeup-grade';
 import { effectiveExamClose, examDeadline, examDeviceHash, latePublicationState } from './scheduled-exam-runtime';
 import {
-  assertNoAgendaProctorConflict, assertNoDirectProctorConflict, examRoomKey, examStaffWhere, lockExamPlanning,
+  assertExamWindowWithinSemester, assertNoAgendaProctorConflict, assertNoDirectProctorConflict, examRoomKey, examStaffWhere, lockExamPlanning,
 } from './exam-operations.service';
 
 const managerRoles = ['SUPER_ADMIN', 'WAKA_KURIKULUM'];
@@ -161,7 +161,7 @@ export class ExamScheduleService {
         select: { studentId: true, lateSubmissionStatus: true },
       }),
       db.grade.findMany({
-        where: { sourceAssessmentSessionId: originalId, ...(studentIds ? { studentId: { in: studentIds } } : {}) },
+        where: { archivedAt: null, sourceAssessmentSessionId: originalId, ...(studentIds ? { studentId: { in: studentIds } } : {}) },
         select: { id: true, studentId: true, score: true, updatedAt: true },
       }),
       resolveKktpThreshold(db, { subject: original.teachingAssignment?.subject, moduleKktp: original.module?.kktp,
@@ -469,7 +469,7 @@ export class ExamScheduleService {
         row.version !== selection.version || !canScheduleFollowUp(row, choice, direct) ||
         (!direct && !decision) || (decision && (decision.choice !== choice || decision.evidenceVersion !== selection.version ||
           (decision.packageId && decision.packageId !== packageId))) ||
-        (direct && (row.schedule || row.score !== null))) {
+        (direct && (row.schedule || (choice !== 'improvement' && row.score !== null)))) {
         throw new ConflictException('Peserta, bukti, atau paket berubah. Periksa kembali tindak lanjut.');
       }
       if (!origin.classId || !origin.teachingAssignmentId || !origin.class || !origin.durationMinutes ||
@@ -601,20 +601,78 @@ export class ExamScheduleService {
     { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
   }
 
+  private async inspectTeacherWindow(tx: Prisma.TransactionClient, direct: DirectFollowUpOrigin,
+    participants: DirectFollowUp['participants'], opensAt: Date, requestedRoom?: string) {
+    const { source, sessionId, choice, packageId } = direct;
+    const room = requestedRoom ?? source.examSchedule?.room ?? '';
+    const roomKey = examRoomKey(room);
+    if (!roomKey || roomKey.length > 80 || opensAt <= new Date())
+      throw new BadRequestException('Pilih ruang yang valid dan waktu buka di masa depan.');
+    const closesAt = new Date(+opensAt + source.durationMinutes! * 60_000);
+    const period = await this.periods.findPeriodByCodeAndSemester(source.academicYear, source.semester, tx);
+    assertExamWindowWithinSemester({ opensAt, closesAt }, period);
+
+    const origin = await tx.assessmentSession.findUniqueOrThrow({
+      where: { id: sessionId }, select: { id: true, title: true, teacherId: true, teachingAssignmentId: true, moduleId: true,
+        classId: true, academicYear: true, semester: true, durationMinutes: true, randomizeOrder: true,
+        gradeTarget: true, questions: true, weightConfig: true },
+    });
+    const rows = new Map((await teacherFollowUps(tx, sessionId, source)).map(row => [row.studentId, row]));
+    const slot = { id: null, agendaId: null, room, opensAt, closesAt };
+    const targets = participants.map(selection => {
+      const evidence = rows.get(selection.studentId);
+      const decision = evidence?.decision;
+      if (!evidence || evidence.schedule || evidence.version !== selection.version ||
+        !canScheduleFollowUp(evidence, choice, direct) ||
+        (decision && (decision.choice !== choice || decision.evidenceVersion !== selection.version ||
+          (decision.packageId && decision.packageId !== packageId))))
+        throw new ConflictException('Bukti peserta berubah. Muat ulang sebelum menerbitkan.');
+      const progress = choice === 'continuation' && evidence.savedCount && evidence.remainingCount
+        ? { savedCount: evidence.savedCount, remainingCount: evidence.remainingCount } : null;
+      return { ...selection, sessionId, origin, slot, slotId: null, name: evidence.name, subject: source.subject,
+        choice, packageId, evidence, opensAt, closesAt, latestEntryAt: closesAt, progress };
+    });
+    await assertNoAgendaProctorConflict(tx, { opensAt, closesAt }, [source.teacher.userId]);
+    const [reserved, roomSlot, directSchedule] = await Promise.all([
+      reservedFollowUpWindows(tx, targets),
+      tx.examRoomSlot.findFirst({
+        where: { opensAt: { lt: closesAt }, closesAt: { gt: opensAt },
+          OR: [{ roomKey }, { supervisorId: source.teacher.userId }] }, select: { id: true },
+      }),
+      tx.examSchedule.findFirst({
+        where: { agendaId: null, cancelledAt: null, opensAt: { lt: closesAt }, closesAt: { gt: opensAt },
+          session: { status: { in: ['draft', 'active'] } },
+          OR: [{ roomKey }, { proctors: { some: { userId: source.teacher.userId } } }] }, select: { sessionId: true },
+      }),
+    ]);
+    const conflicts = targets.filter(target => roomSlot || directSchedule ||
+      reserved.some(other => followUpWindowConflict(target, other)));
+    const summary = { ...slot, latestEntryAt: closesAt, capacity: participants.length, distributed: participants.length,
+      supervisor: 'Guru pengampu', proctorGrades: [], ownWindow: true };
+    const version = followUpPlanVersion([sessionId, choice, packageId, summary,
+      participants, source.teacher.userId, conflicts.map(row => row.studentId)]);
+    return { targets, version, conflicts, rooms: [summary],
+      continuation: targets.flatMap(({ studentId, progress }) => progress ? [{ sessionId, studentId, ...progress }] : []),
+      overCapacity: false };
+  }
+
   private async inspectDirectFollowUp(tx: Prisma.TransactionClient, sessionId: string, source: FollowUpSource, input: DirectFollowUp) {
-    const packageId = input.choice === 'absence' ? input.packageId : source.examSchedule?.packageId;
+    const packageId = input.choice === 'continuation' ? source.examSchedule?.packageId : input.packageId;
     if (!packageId) throw new ConflictException('Paket dari ujian asal tidak tersedia.');
-    if (input.choice === 'absence') await this.assertFollowUpPackage(tx, source, packageId);
+    if (input.choice !== 'continuation') await this.assertFollowUpPackage(tx, source, packageId);
     const officialGrade = await tx.grade.findFirst({ where: {
-      assignmentId: source.teachingAssignment.id, academicYear: source.academicYear, semester: source.semester,
+      archivedAt: null, assignmentId: source.teachingAssignment.id, academicYear: source.academicYear, semester: source.semester,
       type: source.gradeTarget, studentId: { in: input.participants.map(row => row.studentId) },
     }, select: { id: true } });
-    if (officialGrade) throw new ConflictException('Sebagian peserta sudah memiliki nilai resmi. Tinjau kembali daftar siswa.');
+    if (officialGrade && input.choice !== 'improvement')
+      throw new ConflictException('Sebagian peserta sudah memiliki nilai resmi. Tinjau kembali daftar siswa.');
     const direct = { sessionId, source, choice: input.choice, packageId,
       teacherConfirmedUnstarted: input.choice === 'absence' && input.teacherConfirmedUnstarted === true };
-    const result = await this.inspectMixedFollowUps(tx, {
-      placements: input.participants.map(row => ({ ...row, sessionId, slotId: input.slotId })),
-    }, direct);
+    const result = input.ownWindow
+      ? await this.inspectTeacherWindow(tx, direct, input.participants, new Date(input.ownWindow.opensAt), input.ownWindow.room)
+      : await this.inspectMixedFollowUps(tx, {
+          placements: input.participants.map(row => ({ ...row, sessionId, slotId: input.slotId! })),
+        }, direct);
     return { direct, result };
   }
 
@@ -705,7 +763,7 @@ export class ExamScheduleService {
   }
 
   private async createFollowUpDraft(tx: Prisma.TransactionClient,
-    group: Awaited<ReturnType<ExamScheduleService['inspectMixedFollowUps']>>['targets'], user: AuthUser, direct?: DirectFollowUpOrigin) {
+    group: Awaited<ReturnType<ExamScheduleService['inspectDirectFollowUp']>>['result']['targets'], user: AuthUser, direct?: DirectFollowUpOrigin) {
     const { origin, slot, packageId, choice, latestEntryAt } = group[0]!;
     const studentIds = group.map(row => row.studentId);
     await this.periods.assertWritablePeriodWithCutoverLock(tx, origin);
@@ -721,9 +779,10 @@ export class ExamScheduleService {
       questions: snapshot.questions as Prisma.InputJsonValue, weightConfig: snapshot.weightConfig ?? Prisma.DbNull,
     }, select: { id: true } });
     await this.plan(draft.id, {
-      packageId, createOnly: true, agendaId: slot.agendaId, makeupOfSessionId: origin.id, participantIds: studentIds,
+      packageId, createOnly: true, makeupOfSessionId: origin.id, participantIds: studentIds,
       opensAt: slot.opensAt.toISOString(), closesAt: slot.closesAt.toISOString(), latestEntryAt: latestEntryAt.toISOString(),
-      roomAssignments: [{ slotId: slot.id, studentIds }],
+      ...(slot.agendaId && slot.id ? { agendaId: slot.agendaId, roomAssignments: [{ slotId: slot.id, studentIds }] }
+        : { room: slot.room, proctorIds: direct ? [direct.source.teacher.userId] : [] }),
     }, user, tx, { followUpGroup: group.map(({ studentId, version }) => ({ studentId, version })), direct });
     await this.assertFinalRoster(tx, [origin.classId!], studentIds.map(id => ({ id, classId: origin.classId })), true);
     if (direct) await this.publish(draft.id, user, tx, undefined, undefined, direct);
@@ -1450,7 +1509,7 @@ export class ExamScheduleService {
         throw new BadRequestException('Pilih paket program yang tersimpan serta ruang dan proktor sesi.');
       await this.periods.assertWritablePeriodWithCutoverLock(tx, session);
       if (direct) {
-        if (!transaction || program || !input.createOnly || !input.agendaId || !followUpGroup?.length ||
+        if (!transaction || program || !input.createOnly || !followUpGroup?.length ||
             input.makeupOfSessionId !== direct.sessionId || input.packageId !== direct.packageId ||
             session.teacherId !== direct.source.teacherId || session.teachingAssignmentId !== direct.source.teachingAssignment.id)
           throw new ForbiddenException('Jadwal langsung harus memakai konteks ujian asal.');
@@ -1696,10 +1755,11 @@ export class ExamScheduleService {
       await this.periods.assertWritablePeriodWithCutoverLock(tx, draft.session);
       const program = draft.session.program;
       if (direct) {
-        if (!transaction || immediate || program || !draft.agendaId || draft.makeupOfSessionId !== direct.sessionId ||
+        if (!transaction || immediate || program || draft.makeupOfSessionId !== direct.sessionId ||
             draft.packageId !== direct.packageId || draft.session.teacherId !== direct.source.teacherId ||
             draft.session.teachingAssignmentId !== direct.source.teachingAssignment.id ||
-            draft.participants.some(row => !row.sourceEvidenceVersion || row.makeupSourceGradeId))
+            draft.participants.some(row => !row.sourceEvidenceVersion ||
+              Boolean(row.makeupSourceGradeId) !== (direct.choice === 'improvement')))
           throw new ForbiddenException('Penerbitan langsung harus memakai bukti dari ujian asal.');
       } else if (immediate) await this.assertManager(tx, user);
       else await this.assertScheduler(tx, user, program);
@@ -1749,7 +1809,8 @@ export class ExamScheduleService {
             current.version !== participant.sourceEvidenceVersion || !canScheduleFollowUp(current, current.decision.choice, direct) ||
             (current.decision.packageId && current.decision.packageId !== draft.packageId)))
             throw new ConflictException('Usulan Guru atau bukti sumber berubah. Periksa kembali jadwal tindak lanjut.');
-          if (direct && (current?.decision?.choice !== direct.choice || current.score !== null))
+          if (direct && (current?.decision?.choice !== direct.choice ||
+              (direct.choice !== 'improvement' && current.score !== null)))
             throw new ConflictException('Peserta tidak lagi memenuhi syarat penerbitan langsung.');
           if (continuationRead(participant.continuationSnapshot)) {
             if (current?.decision?.choice !== 'continuation')
