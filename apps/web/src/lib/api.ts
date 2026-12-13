@@ -26,6 +26,12 @@ export interface GradeItem {
   score: string; // Prisma Decimal serialized as string
   type: 'uts' | 'uh' | 'uas' | 'praktik' | 'sikap';
   examImprovement?: { original: number; raw: number; threshold: number; officialAtFinalization: number };
+  createdAt?: string;
+  updatedAt?: string;
+  archivedAt?: string | null;
+  archiveReason?: string | null;
+  sourceAssessmentSession?: { title: string; examSchedule: { makeupOfSessionId: string | null } | null } | null;
+  gradeHistory?: { title: string; at: string | null; raw: number | string | null; effective: number | string | null; status: string }[];
   notes: string | null;
   student: StudentRef;
   assignment: {

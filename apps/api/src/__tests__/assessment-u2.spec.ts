@@ -2025,12 +2025,19 @@ describe('AssessmentService grading and analysis', () => {
   });
 
   it('reconciles Grade and outbox when a late acceptance follows session completion', async () => {
-    const gradeUpsert = jest
+    const gradeCreate = jest
       .fn()
       .mockResolvedValue({ id: 'grade-1', studentId: 'student-1', type: 'uh' });
     const outboxCreateMany = jest.fn().mockResolvedValue({ count: 2 });
+    const findSubmitted = jest.fn().mockResolvedValue([{
+      id: 'response-1', studentId: 'student-1', score: 100,
+      itemScores: [{ questionId: MC_ID, status: 'auto' }],
+    }]);
     const service = await buildService({
       $queryRaw: jest.fn().mockResolvedValue([{ id: 'response-1' }]),
+      student: { findFirst: jest.fn().mockResolvedValue({ id: 'student-1' }) },
+      reportCard: { findFirst: jest.fn().mockResolvedValue(null) },
+      auditLog: { findFirst: jest.fn().mockResolvedValue(null) },
       teacher: {
         findFirst: jest.fn().mockResolvedValue({ id: 'teacher-1' }),
         findUnique: jest.fn().mockResolvedValue({ userId: 'user-teacher-1' }),
@@ -2074,18 +2081,11 @@ describe('AssessmentService grading and analysis', () => {
           score: 100,
           lateSubmissionStatus: 'accepted',
         }),
-        findMany: jest.fn().mockResolvedValue([
-          {
-            id: 'response-1',
-            studentId: 'student-1',
-            score: 100,
-            itemScores: [{ questionId: MC_ID, status: 'auto' }],
-          },
-        ]),
+        findMany: findSubmitted,
       },
       grade: {
         findUnique: jest.fn().mockResolvedValue(null),
-        upsert: gradeUpsert,
+        create: gradeCreate,
       },
       assessmentEventOutbox: {
         createMany: outboxCreateMany,
@@ -2102,9 +2102,12 @@ describe('AssessmentService grading and analysis', () => {
       GURU,
     );
 
-    expect(gradeUpsert).toHaveBeenCalledWith(
+    expect(findSubmitted).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ sessionId: 'session-1', id: 'response-1', studentId: 'student-1' }),
+    }));
+    expect(gradeCreate).toHaveBeenCalledWith(
       expect.objectContaining({
-        create: expect.objectContaining({ sourceAssessmentSessionId: 'session-1', score: 100 }),
+        data: expect.objectContaining({ sourceAssessmentSessionId: 'session-1', score: 100 }),
       }),
     );
     expect(outboxCreateMany).toHaveBeenCalledWith(
