@@ -594,7 +594,7 @@ describe('StudentService', () => {
       await service.findGrades('student-uuid-001', SA_USER);
 
       expect(prisma.grade.findMany).toHaveBeenCalledWith(
-        expect.objectContaining({ where: { studentId: 'student-uuid-001' } }),
+        expect.objectContaining({ where: { studentId: 'student-uuid-001', archivedAt: null } }),
       );
     });
 

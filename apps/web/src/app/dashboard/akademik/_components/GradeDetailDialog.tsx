@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import React, { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import type { GradeItem } from '@/lib/api';
 import { GRADE_COMPONENT_KEYS, naOf, type StudentGradeComponents } from '@/lib/academic';
 import { meanGradeScores } from '@/lib/grade-consumers';
