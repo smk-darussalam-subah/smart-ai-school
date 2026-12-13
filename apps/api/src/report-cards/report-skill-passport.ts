@@ -93,7 +93,7 @@ export async function buildSkillPassports(db: Prisma.TransactionClient, period: 
   const [observations, grades] = await Promise.all([
     db.reportSkillObservation.findMany({ where: { ...period, studentId: { in: studentIds } } }),
     db.grade.findMany({
-      where: { academicYear: period.academicYear, semester: period.semester, studentId: { in: studentIds },
+      where: { archivedAt: null, academicYear: period.academicYear, semester: period.semester, studentId: { in: studentIds },
         sourceAssessmentSessionId: { in: [...ownSessions] }, assignment: { classId: period.classId } },
       select: { studentId: true, sourceAssessmentSessionId: true, score: true, updatedAt: true },
       orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],

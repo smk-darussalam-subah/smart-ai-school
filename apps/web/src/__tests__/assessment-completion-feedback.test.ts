@@ -21,6 +21,15 @@ describe('assessment completion feedback follows the authoritative grade outcome
     })).toMatchObject({ description: '3 peserta memiliki nilai UH di Gradebook.',
       detail: '2 jawaban menunggu koreksi.', column: 'uh' });
   });
+
+  it('reports held results and identifies recovery without claiming the session was closed again', () => {
+    expect(assessmentCompletionOutcome({
+      ...base, gradingSummary: { ...summary, gradedCount: 1, heldCount: 1 },
+    })).toMatchObject({ detail: expect.stringContaining('1 hasil tertahan') });
+    expect(assessmentCompletionOutcome({
+      ...base, gradingSummary: { ...summary, gradedCount: 1, recovered: true },
+    })).toMatchObject({ title: 'Hasil tertahan tersimpan', column: 'uh' });
+  });
   it('does not promise a Grade for diagnostic, untargeted or remedial completion', () => {
     for (const session of [
       { type: 'diagnostik', gradeTarget: null },

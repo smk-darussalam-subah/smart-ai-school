@@ -62,7 +62,7 @@ export async function readTeacherCapaianDetail(
     throw new ForbiddenException('Rincian berada di luar penugasan atau penempatan siswa.');
   }
   const grades = await db.grade.findMany({
-    where: { studentId, assignmentId, academicYear, semester },
+    where: { archivedAt: null, studentId, assignmentId, academicYear, semester },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     select: {
       ...teacherCapaianGradeSelect, notes: true,
@@ -124,7 +124,7 @@ export async function readTeacherCapaian(
       select: { ...reportStudentSelect, classId: true },
     }) : [],
     db.grade.findMany({
-      where: { academicYear, semester, assignmentId: { in: assignmentIds },
+      where: { archivedAt: null, academicYear, semester, assignmentId: { in: assignmentIds },
         student: current ? activeStudent : { deletedAt: null } },
       select: { ...teacherCapaianGradeSelect, student: { select: { ...reportStudentSelect, classId: true } } },
     }),

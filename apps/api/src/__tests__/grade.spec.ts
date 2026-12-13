@@ -327,6 +327,7 @@ describe('GradeService', () => {
               assignmentId: 'assign-uuid-001',
               semester:     1,
               type:         'uts',
+              archivedAt:   null,
             },
           }),
         );
@@ -354,7 +355,7 @@ describe('GradeService', () => {
     it('WAKA_KURIKULUM membaca seluruh nilai tanpa scope guru', async () => {
       await service.findAll(BASE_QUERY, WAKA_KURIKULUM_USER);
 
-      expect(prisma.grade.findMany.mock.calls[0][0].where).toEqual({});
+      expect(prisma.grade.findMany.mock.calls[0][0].where).toEqual({ archivedAt: null });
       expect(prisma.teacher.findUnique).not.toHaveBeenCalled();
     });
 

@@ -304,7 +304,7 @@ export class GamificationService {
         select: { id: true },
       }),
       this.prisma.grade.findFirst({
-        where: { studentId, createdAt: { gte: new Date(dateStr) } },
+        where: { archivedAt: null, studentId, createdAt: { gte: new Date(dateStr) } },
         select: { id: true },
       }),
     ]);

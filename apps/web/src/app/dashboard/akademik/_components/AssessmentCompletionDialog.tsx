@@ -19,6 +19,7 @@ import { assessmentCompletionLabel } from './assessment-completion-feedback';
 type Readiness = NonNullable<ReturnType<typeof assessmentCompletionReadiness>>;
 type Result = NonNullable<Awaited<ReturnType<typeof fetchAssessmentResults>>['data']>;
 type CompletionContext = Pick<AssessmentSessionData, 'purpose' | 'type' | 'gradeTarget' | 'gradingSummary'> & {
+  status?: AssessmentSessionData['status'];
   title?: AssessmentSessionData['title'];
   examSchedule?: Pick<NonNullable<AssessmentSessionData['examSchedule']>, 'makeupOfSessionId'> | null;
 };
@@ -95,21 +96,29 @@ export default function AssessmentCompletionDialog({
   session,
   onClose,
   onCompleted,
+  onGradebook,
+  onNoHeldResults,
 }: {
   sessionId: string;
   session: CompletionContext | null;
   onClose: () => void;
   onCompleted: (session: AssessmentSessionData, confirmed: boolean, canCorrectEssay?: boolean) => void;
+  onGradebook?: () => void;
+  onNoHeldResults?: () => void;
 }) {
   const returnFocus = useDialogReturnFocus();
   const [readiness, setReadiness] = useState<Review | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [closing, setClosing] = useState(false);
+  const [saveUncertain, setSaveUncertain] = useState(false);
   const mounted = useRef(false);
   const flight = useRef(false);
   const cancelButton = useRef<HTMLButtonElement>(null);
+  const gradebookButton = useRef<HTMLButtonElement>(null);
+  const refreshButton = useRef<HTMLButtonElement>(null);
   const returnAfterRefresh = useRef(false);
+  const recovery = session?.status === 'completed';
   const confirmsGradebook =
     session?.purpose !== 'remedial' &&
     (session?.gradeTarget === 'uh' ||
@@ -119,8 +128,8 @@ export default function AssessmentCompletionDialog({
   const readReadiness = async () => {
     const result = await fetchAssessmentResults(sessionId);
     if (!result.success) throw new Error(result.error ?? 'Ringkasan peserta belum dapat dimuat.');
-    if (result.data?.session.id === sessionId && result.data.session.status === 'completed') {
-      const current = await fetchAssessmentSession(sessionId);
+    if (!recovery && result.data?.session.id === sessionId && result.data.session.status === 'completed') {
+      const current = await fetchAssessmentSession(sessionId, confirmsGradebook);
       if (
         !current.success ||
         current.data?.id !== sessionId ||
@@ -131,13 +140,15 @@ export default function AssessmentCompletionDialog({
       if (mounted.current) onCompleted(current.data, false);
       return null;
     }
-    const fresh = assessmentCompletionReadiness(result.data, sessionId);
+    const fresh = assessmentCompletionReadiness(result.data, sessionId, recovery ? 'completed' : 'active');
     if (!fresh)
       throw new Error(
         'Kesiapan sesi belum dapat dipastikan. Muat ulang ringkasan sebelum menutup.',
       );
-    const preview = confirmsGradebook ? await fetchAssessmentCompletionPreview(sessionId) : undefined;
-    if (preview && (!preview.success || !preview.data?.gradebook))
+    const preview = confirmsGradebook
+      ? await fetchAssessmentCompletionPreview(sessionId, recovery)
+      : undefined;
+    if (preview && (!preview.success || (!preview.data?.gradebook && preview.data?.recoveryAvailable !== false)))
       throw new Error(preview.error ?? 'Dampak pada Gradebook belum dapat diperiksa.');
     return {
       ...fresh,
@@ -154,12 +165,16 @@ export default function AssessmentCompletionDialog({
     setError(null);
     try {
       const fresh = await readReadiness();
-      if (mounted.current && fresh) setReadiness(fresh);
+      if (mounted.current && fresh) {
+        setReadiness(fresh);
+        setSaveUncertain(false);
+        if (fresh.impact?.recoveryAvailable === false) onNoHeldResults?.();
+      }
     } catch (failure) {
       if (mounted.current) {
         setReadiness(null);
         setError(
-          failure instanceof Error
+          saveUncertain ? 'Belum bisa memeriksa nilai. Coba lagi.' : failure instanceof Error
             ? failure.message
             : 'Ringkasan peserta belum dapat dimuat. Coba lagi.',
         );
@@ -182,17 +197,33 @@ export default function AssessmentCompletionDialog({
   const hasPendingReview = Boolean(session?.examSchedule?.makeupOfSessionId && readiness &&
     (readiness.pendingManual > 0 || readiness.pendingLate > 0));
   const gradebook = readiness?.impact?.gradebook;
-  const gradeConflicts = Boolean(gradebook?.counts.conflict);
+  const noHeldResults = recovery && readiness?.impact?.recoveryAvailable === false;
+  const savedCount = recovery ? (gradebook?.rows.filter(row => row.kind === 'unchanged' && row.current !== null).length ?? 0) : 0;
+  const writableCount = gradebook ? gradebook.counts.new + gradebook.counts.updated : 0;
+  const saveOtherParticipants = !session?.examSchedule?.makeupOfSessionId && writableCount > 0;
+  const gradeConflicts = Boolean(gradebook?.counts.conflict) && !saveOtherParticipants;
   const blocked = hasPendingReview || sourceChanged || Boolean(readiness?.impact?.blocker) ||
-    (confirmsGradebook && (!gradebook || gradeConflicts));
-  const showRefresh = !readiness || blocked;
+    (confirmsGradebook && (!gradebook || gradeConflicts || (recovery && writableCount === 0)));
+  const allHeldResultsSaved = savedCount > 0 && gradebook?.rows.length === savedCount &&
+    !readiness?.impact?.blocker;
+  const showRefresh = !noHeldResults && !allHeldResultsSaved && (!readiness || blocked);
   const cannotComplete = busy || !readiness || blocked;
 
   useEffect(() => {
     if (busy || !returnAfterRefresh.current) return;
     returnAfterRefresh.current = false;
-    if (!showRefresh) cancelButton.current?.focus();
+    if (!showRefresh) (gradebookButton.current ?? cancelButton.current)?.focus();
   }, [busy, showRefresh]);
+
+  useEffect(() => {
+    if (saveUncertain && !busy) refreshButton.current?.focus();
+  }, [saveUncertain, busy]);
+
+  function showUnknownSave() {
+    setReadiness(null);
+    setSaveUncertain(true);
+    setError(null);
+  }
 
   const complete = async () => {
     if (flight.current || !readiness || blocked) return;
@@ -213,6 +244,10 @@ export default function AssessmentCompletionDialog({
       const result = await completeAssessmentSession(sessionId, gradebook?.version);
       if (!mounted.current) return;
       if (!result.success || result.data?.id !== sessionId || result.data.status !== 'completed') {
+        if (recovery && (!result.httpStatus || result.httpStatus >= 500)) {
+          showUnknownSave();
+          return;
+        }
         setReadiness(null);
         setError(result.httpStatus === 409 && result.error?.startsWith('Data peserta atau nilai berubah.')
           ? 'Data peserta atau nilai berubah. Muat ulang pratinjau sebelum melanjutkan.'
@@ -222,6 +257,10 @@ export default function AssessmentCompletionDialog({
       onCompleted(result.data, true, readiness.canCorrectEssay);
     } catch (failure) {
       if (mounted.current) {
+        if (recovery) {
+          showUnknownSave();
+          return;
+        }
         setReadiness(null);
         setError(
           failure instanceof Error
@@ -260,12 +299,13 @@ export default function AssessmentCompletionDialog({
         }}
       >
         <header className="shrink-0 space-y-2 border-b border-[var(--staff-line,#cbd5e1)] px-4 pb-3 pt-4 pr-14 sm:px-5 sm:pr-14">
-          <DialogTitle className="leading-tight">{confirmsGradebook ? 'Tinjau sebelum finalisasi' : 'Tutup sesi asesmen?'}</DialogTitle>
+          <DialogTitle className="leading-tight">{recovery ? 'Periksa hasil tertahan' : confirmsGradebook ? 'Tinjau sebelum finalisasi' : 'Tutup sesi asesmen?'}</DialogTitle>
           {session?.title && <p className="break-words text-sm font-semibold">{session.title}</p>}
           {confirmsGradebook && <p className="text-sm text-[var(--staff-muted,#475569)]">Kolom {session?.gradeTarget?.toUpperCase()} di Gradebook</p>}
           <DialogDescription className="text-sm leading-relaxed text-slate-600 dark:text-slate-300">
-            Setelah ditutup, siswa tidak dapat mulai atau melanjutkan pengerjaan biasa. Kiriman
-            terlambat memerlukan keputusan Guru.
+            {recovery
+              ? 'Periksa hasil sesi yang belum masuk Rekap Nilai.'
+              : 'Setelah ditutup, siswa tidak dapat mulai atau melanjutkan pengerjaan biasa. Kiriman terlambat memerlukan keputusan Guru.'}
           </DialogDescription>
         </header>
         <div role="region" aria-label="Ringkasan dan rincian finalisasi" tabIndex={0}
@@ -276,6 +316,16 @@ export default function AssessmentCompletionDialog({
             </p>
           )}
           {error && <p role="alert" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800">{error}</p>}
+          {saveUncertain && <div role="status" className="space-y-1 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+            <p className="font-semibold">Status simpan belum diketahui</p>
+            <p>Periksa Rekap sebelum mencoba menyimpan lagi.</p>
+          </div>}
+          {savedCount > 0 && <p role="status" className="rounded-lg bg-emerald-50 p-3 text-sm font-semibold text-emerald-900">
+            {savedCount} hasil sudah masuk Rekap
+          </p>}
+          {noHeldResults && <p role="status" className="rounded-lg bg-[var(--staff-inset,#f1f5f9)] p-3 text-sm font-semibold">
+            Tidak ada hasil tertahan
+          </p>}
           {gradeConflicts && <div role="alert" className="flex items-start gap-2 rounded-lg bg-rose-50 p-3 text-sm text-rose-800">
             <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
             <div>
@@ -293,7 +343,10 @@ export default function AssessmentCompletionDialog({
             Selesaikan koreksi esai dan tinjau kiriman terlambat sebelum finalisasi tindak lanjut.
           </p>}
           {gradebook && <GradebookImpact preview={gradebook} />}
-          {readiness && (
+          {recovery && gradebook && !savedCount && writableCount === 0 && !gradeConflicts && (
+            <p role="status" className="text-sm">Tidak ada hasil tertahan yang siap disimpan.</p>
+          )}
+          {readiness && !recovery && (
             <section aria-label="Status peserta" className="space-y-2 rounded-lg bg-[var(--staff-inset,#f1f5f9)] p-3">
             <h3 className="font-semibold">Status peserta</h3>
             <dl className="grid grid-cols-2 gap-x-3 gap-y-2 text-sm text-slate-700 dark:text-slate-200">
@@ -332,14 +385,14 @@ export default function AssessmentCompletionDialog({
               </li>)}
             </ul>
           </section>}
-          <p className="text-sm text-slate-600 dark:text-slate-300">
+          {(!recovery || writableCount > 0) && <p className="text-sm text-slate-600 dark:text-slate-300">
             {session?.purpose === 'remedial'
               ? 'Setelah sesi selesai, tinjau hasil peserta untuk menetapkan nilai remedial.'
               : confirmsGradebook
                 ? `Nilai final yang siap akan disimpan sebagai ${session?.gradeTarget?.toUpperCase()} di Gradebook.`
                 : 'Setelah sesi selesai, hasil tersedia di tab Analisis.'}{' '}
             Koreksi dan keputusan yang tertunda tetap perlu dituntaskan.
-          </p>
+          </p>}
         </div>
         <footer className="grid shrink-0 grid-cols-2 gap-2 border-t border-[var(--staff-line,#cbd5e1)] px-4 py-3 sm:flex sm:flex-wrap sm:justify-end sm:px-5">
           <button
@@ -353,15 +406,25 @@ export default function AssessmentCompletionDialog({
           </button>
           {showRefresh && (
             <button
+              ref={refreshButton}
               type="button"
               disabled={busy}
               onClick={() => { returnAfterRefresh.current = true; void refresh(); }}
               className={`min-h-11 rounded-lg border border-[var(--staff-line,#cbd5e1)] px-3 py-2 text-sm font-semibold text-emerald-800 disabled:opacity-50 ${actionFocus}`}
             >
-              {confirmsGradebook ? 'Muat ulang pratinjau' : 'Muat ulang ringkasan'}
+              {saveUncertain ? 'Cek nilai di Rekap' : confirmsGradebook ? 'Muat ulang pratinjau' : 'Muat ulang ringkasan'}
             </button>
           )}
-          <button
+          {onGradebook && (noHeldResults || savedCount > 0) && <button
+            ref={gradebookButton}
+            type="button"
+            onClick={onGradebook}
+            className={`min-h-11 rounded-lg px-3 py-2 text-sm font-semibold ${actionFocus} ${writableCount > 0
+              ? 'border border-[var(--staff-line,#cbd5e1)]' : 'bg-emerald-700 text-white hover:bg-emerald-800'}`}
+          >
+            Buka Rekap Nilai
+          </button>}
+          {(!recovery || (writableCount > 0 && !saveUncertain)) && <button
             type="button"
             disabled={cannotComplete}
             onClick={() => void complete()}
@@ -369,8 +432,12 @@ export default function AssessmentCompletionDialog({
               ? 'bg-[var(--staff-inset,#f1f5f9)] text-[var(--staff-muted,#475569)]'
               : 'bg-emerald-700 text-white hover:bg-emerald-800'}`}
           >
-            {closing ? 'Memproses…' : assessmentCompletionLabel(session)}
-          </button>
+            {closing ? 'Memproses…' : recovery
+              ? writableCount > 0 ? `Simpan ${writableCount} hasil tertahan` : 'Simpan hasil tertahan'
+              : confirmsGradebook && writableCount > 0
+              ? `Tutup ujian dan simpan ${writableCount} hasil ${session?.gradeTarget?.toUpperCase() ?? 'asesmen'}`
+              : assessmentCompletionLabel(session)}
+          </button>}
         </footer>
       </DialogContent>
     </Dialog>

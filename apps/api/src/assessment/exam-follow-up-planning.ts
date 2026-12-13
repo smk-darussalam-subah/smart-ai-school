@@ -19,14 +19,16 @@ export type MixedFollowUp = z.infer<typeof MixedFollowUpSchema>;
 export type SaveMixedFollowUp = z.infer<typeof SaveMixedFollowUpSchema>;
 
 const directSelection = {
-  slotId: uuid,
+  slotId: uuid.optional(),
+  ownWindow: z.object({ opensAt: z.string().datetime({ offset: true }), room: z.string().trim().min(1).max(80).optional() }).strict().optional(),
   participants: z.array(z.object({ studentId: uuid, version }).strict()).min(1).max(50),
 };
 export const DirectFollowUpSchema = z.discriminatedUnion('choice', [
   z.object({ ...directSelection, choice: z.literal('absence'), packageId: uuid,
     teacherConfirmedUnstarted: z.literal(true).optional(), note: z.string().trim().max(500).optional() }).strict(),
   z.object({ ...directSelection, choice: z.literal('continuation'), confirmed: z.literal(true) }).strict(),
-]).refine(({ participants }) => new Set(participants.map(row => row.studentId)).size === participants.length,
+  z.object({ ...directSelection, choice: z.literal('improvement'), packageId: uuid }).strict(),
+]).refine(({ slotId, ownWindow }) => Boolean(slotId) !== Boolean(ownWindow), 'Pilih satu slot atau tentukan waktu sendiri.').refine(({ participants }) => new Set(participants.map(row => row.studentId)).size === participants.length,
   'Setiap peserta hanya dapat dipilih satu kali.');
 export const PublishDirectFollowUpSchema = z.object({
   plan: DirectFollowUpSchema, version, requestId: uuid,
