@@ -186,6 +186,7 @@ export default async function DashboardPage() {
         date={today}
         generatedAt={new Date().toISOString()}
         data={home}
+        canEditSessionAttendance={authority.can('academic.attendance.create')}
         attendancePeriod={
           activePeriod &&
           authority.can('academic.attendance.read') &&
