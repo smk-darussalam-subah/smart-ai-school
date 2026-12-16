@@ -34,6 +34,7 @@ interface EssayResponse {
 
 interface Props {
   sessionId: string;
+  assessment?: { title: string; context: string };
   questions: EssayQuestion[];
   responses: EssayResponse[];
   onClose: () => void;
@@ -42,6 +43,7 @@ interface Props {
 
 export default function EssayGradingModal({
   sessionId,
+  assessment,
   questions,
   responses,
   onClose,
@@ -115,7 +117,8 @@ export default function EssayGradingModal({
             }}
           >
             <GraduationCap className="mx-auto h-8 w-8 text-[#9bb0a8]" />
-            <DialogTitle>Koreksi esai</DialogTitle>
+            <DialogTitle>{assessment?.title ?? 'Koreksi esai'}</DialogTitle>
+            {assessment && <p className="text-sm text-muted-foreground">{assessment.context}</p>}
             <DialogDescription>Tidak ada jawaban esai yang perlu dinilai.</DialogDescription>
           </DialogContent>
         </Dialog>
@@ -237,11 +240,13 @@ export default function EssayGradingModal({
             primary={{ label: 'Kembali ke koreksi', onClick: closeReceipt }} onClose={closeReceipt} /> : <>
           {/* Header */}
           <div className="flex items-center justify-between pr-10">
-            <DialogTitle ref={editorHeading} tabIndex={-1} className="flex items-center gap-2 text-[15px] font-bold text-[#0f2e25]">
-              <ClipboardPenLine className="h-[18px] w-[18px] text-emerald-600" />
-              Penilaian Esai — Siswa {currentIdx + 1}/{responses.length}
+            <DialogTitle ref={editorHeading} tabIndex={-1} className="flex min-w-0 items-start gap-2 break-words text-base font-bold text-foreground">
+                <ClipboardPenLine className="size-[18px] shrink-0 text-emerald-600" aria-hidden="true" />
+                <span className="min-w-0">{assessment?.title ?? 'Koreksi esai'}</span>
             </DialogTitle>
           </div>
+          {assessment && <p className="mt-1 break-words text-sm text-muted-foreground">{assessment.context}</p>}
+          <p className="mt-1 text-sm font-medium">Koreksi esai · Siswa {currentIdx + 1}/{responses.length}</p>
           <DialogDescription className="sr-only">
             Periksa jawaban dan isi nilai sesuai rubrik.
           </DialogDescription>
