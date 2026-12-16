@@ -10,6 +10,7 @@ export const SessionAttendanceOverviewSchema = z
     from: date.optional(),
     to: date.optional(),
     scope: z.literal('own').optional(),
+    pending: z.literal('attendance').optional(),
     teacherId: z.string().uuid().optional(),
     classId: z.string().uuid().optional(),
     majorCode: z.string().trim().min(1).max(20).optional(),
@@ -18,6 +19,7 @@ export const SessionAttendanceOverviewSchema = z
   .strict()
   .refine((q) => Boolean(q.academicYear) === Boolean(q.semester), 'Pilih periode lengkap.')
   .refine((q) => Boolean(q.from) === Boolean(q.to), 'Pilih kedua batas tanggal.')
+  .refine((q) => !q.pending || q.scope === 'own', 'Tindak lanjut hanya tersedia dalam cakupan sendiri.')
   .refine(
     (q) =>
       !q.from ||

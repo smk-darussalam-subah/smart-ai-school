@@ -126,6 +126,23 @@ async function fetchInitialAssessmentSessions(
   };
 }
 
+async function readOwnedCorrection(
+  token: string,
+  id: string,
+  academicYear: string,
+  semester: number,
+  knownTeacherId?: string,
+) {
+  const teacherId = knownTeacherId ??
+    (await apiFetch<{ teacherId: string }>('/teaching-assignments/me/context', token))?.teacherId;
+  if (!teacherId) return undefined;
+  const result = await apiFetch<AssessmentSessionData>(`/assessment/sessions/${id}`, token);
+  if (!result || result.id !== id || result.teacherId !== teacherId ||
+    result.academicYear !== academicYear || result.semester !== semester ||
+    !['active', 'completed'].includes(result.status) || result.examSchedule?.cancelledAt) return undefined;
+  return result;
+}
+
 export default async function AkademikPage({
   searchParams,
 }: {
@@ -141,6 +158,7 @@ export default async function AkademikPage({
     ? requestedSessionId
     : undefined;
   const openNotifications = oneSearchParam(requestedParams.panel) === 'notifications';
+  const linkedCorrection = oneSearchParam(requestedParams.view) === 'correction' ? initialSessionId : undefined;
   const initialStudentId = oneSearchParam(requestedParams.studentId).trim();
   const requestedAttendanceDate = oneSearchParam(requestedParams.attendanceDate).trim();
   const initialAttendanceDate = validSessionDate(requestedAttendanceDate)
@@ -470,6 +488,9 @@ export default async function AkademikPage({
       thresholdRead.status === 'success' ? readTeacherThresholds(thresholdRead.data) : null;
 
     const schedules = schedulesRes?.data ?? [];
+    const linkedCorrectionSession = linkedCorrection && authority.can('lms.own.manage')
+      ? await readOwnedCorrection(token, linkedCorrection, academicYear, semester)
+      : undefined;
     const { minutes } = wibNow();
     const dow = scheduleDayOfWeek();
     const nowJp = currentJp(minutes, dailySlots);
@@ -532,6 +553,8 @@ export default async function AkademikPage({
         lmsReadUnavailable={!lmsRes}
         todayClasses={todayClasses}
         assessmentSessions={assessmentRes.data}
+        linkedCorrectionId={linkedCorrection}
+        linkedCorrectionSession={linkedCorrectionSession}
         assessmentSessionTotal={assessmentRes.total}
         assessmentSessionPage={assessmentRes.page}
         assessmentSessionLimit={assessmentRes.limit}
@@ -1036,6 +1059,10 @@ export default async function AkademikPage({
     const teachingWorkspace = (
       <AkademikWorkspace
         initialSessionId={initialSessionId}
+        linkedCorrectionId={linkedCorrection}
+        linkedCorrectionSession={linkedCorrection && authority.can('lms.own.manage')
+          ? await readOwnedCorrection(token, linkedCorrection, academicYear, semester, ownTeacherId)
+          : undefined}
         capaianPeriods={(configuredPeriods ?? []).map(period => ({ year: period.academicYear.code, semester: period.number }))}
         capaianViewerId={session?.keycloakId}
         allowGeneralLmsClass={roles.some((role) =>

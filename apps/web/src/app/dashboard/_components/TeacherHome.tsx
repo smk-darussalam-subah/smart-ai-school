@@ -3,6 +3,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import TeachingFollowUpList from './TeachingFollowUpList';
+import { dailyTeachingFollowUps } from '@/lib/teaching-follow-up';
 import {
   ArrowRight,
   BookOpen,
@@ -112,6 +114,7 @@ export default function TeacherHome({
   data,
   canOperate,
   canCheckin,
+  canEditSessionAttendance = false,
   leadership,
   canManageCalendar = false,
   attendancePeriod,
@@ -124,6 +127,7 @@ export default function TeacherHome({
   data: TeacherHomeData;
   canOperate: boolean;
   canCheckin: boolean;
+  canEditSessionAttendance?: boolean;
   leadership: boolean;
   canManageCalendar?: boolean;
   attendancePeriod?: { academicYear: string; semester: number };
@@ -306,9 +310,15 @@ export default function TeacherHome({
 
       {canCheckin && <MyAttendanceCard />}
 
+      <TeachingFollowUpList
+        items={dailyTeachingFollowUps(data, clock, { start: canOperate, attendance: canEditSessionAttendance })}
+        partial={data.sessions.state !== 'ready' || (canEditSessionAttendance && (data.attendance.state !== 'ready' || data.attendance.data.unverified > 0))}
+        preview
+      />
+
       <section aria-labelledby="home-followup-heading">
         <h2 id="home-followup-heading" className="mb-3 text-lg font-bold">
-          Perlu ditindaklanjuti
+          Ringkasan pencatatan
         </h2>
         <div className="grid gap-3 sm:grid-cols-3">
           <article className={panel}>
