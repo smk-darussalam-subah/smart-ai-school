@@ -63,7 +63,7 @@ export default function LearningRecap(props: Props) {
     key: string;
     read: LearningRead<LearningSession[]>;
   } | null>(null);
-  const requestedSection = useSearchParams().get('section') === 'attendance' ? 'attendance' : 'summary';
+  const requestedSection = useSearchParams()?.get('section') === 'attendance' ? 'attendance' : 'summary';
   const [selected, setSelected] = useState<string | null>(props.initialSessionId ?? null),
     [expanded, setExpanded] = useState<Set<string>>(new Set()),
     [detailTab, setDetailTab] = useState(requestedSection);
