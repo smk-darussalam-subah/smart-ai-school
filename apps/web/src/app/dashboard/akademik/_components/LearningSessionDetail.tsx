@@ -51,7 +51,6 @@ export default function LearningDetail({
   const journalAction = own && today && context.capabilities.journal && props.onJournal;
   const attendanceAction =
     own &&
-    today &&
     context.capabilities.attendance &&
     props.onAttendance &&
     ['STARTED', 'COMPLETED'].includes(row.status);

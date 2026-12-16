@@ -13,6 +13,7 @@ import { CURRENT_CONSENT_VERSION } from '@/lib/constants';
 import { BellPatternProvider } from '@/components/providers/BellPatternProvider';
 import type { BellTimingCatalog } from '@/lib/bell-patterns';
 import { AttendanceEngine } from '@/components/attendance/AttendanceEngine';
+import TeachingFollowUpReminder from '@/components/attendance/TeachingFollowUpReminder';
 import { isTerminalSessionError } from '@/lib/auth-session-state';
 import { SessionRecoveryNotice } from '@/components/auth/SessionRecoveryNotice';
 
@@ -94,6 +95,9 @@ export default async function DashboardLayout({ children }: { children: React.Re
           }
         >
           <HeartbeatProvider>
+            {!viewAs && roles.includes('GURU') && session.keycloakId &&
+              (userPermissions.includes('*') || userPermissions.includes('academic.class-session.read')) &&
+              <TeachingFollowUpReminder viewer={session.keycloakId} />}
             <LoginEventRecorder />
             {/* Learner pages own their shell. Render the routed boundary directly
                 so hydration can claim its streaming markers without an extra wrapper. */}

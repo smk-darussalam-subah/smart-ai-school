@@ -33,6 +33,7 @@ import {
   type LearningSession,
 } from '@/lib/learning-recap';
 import { wibTodayISO } from '@/lib/bell-times';
+import { useSearchParams } from 'next/navigation';
 import {
   surface,
   control,
@@ -62,9 +63,10 @@ export default function LearningRecap(props: Props) {
     key: string;
     read: LearningRead<LearningSession[]>;
   } | null>(null);
+  const requestedSection = useSearchParams()?.get('section') === 'attendance' ? 'attendance' : 'summary';
   const [selected, setSelected] = useState<string | null>(props.initialSessionId ?? null),
     [expanded, setExpanded] = useState<Set<string>>(new Set()),
-    [detailTab, setDetailTab] = useState('summary');
+    [detailTab, setDetailTab] = useState(requestedSection);
   const supportingFocus = useRef<{
     sessionId: string;
     action: string;
@@ -104,8 +106,8 @@ export default function LearningRecap(props: Props) {
   const currentDetail = detail?.key === detailKey ? detail.read : null;
   useEffect(() => {
     setSelected(props.initialSessionId ?? null);
-    setDetailTab('summary');
-  }, [props.initialSessionId]);
+    setDetailTab(requestedSection);
+  }, [props.initialSessionId, requestedSection]);
   useEffect(() => {
     let active = true;
     if (!canRead) return;

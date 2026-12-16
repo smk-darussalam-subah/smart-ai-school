@@ -67,6 +67,7 @@ const SessionCompletionSchema = z
     sessionId: z.string().uuid(),
     scheduleId: z.string().uuid().nullable(),
     classId: z.string().uuid(),
+    className: z.string().optional(),
     date: z.string().date(),
     subject: z.string(),
     jpStart: z.number().int().positive(),
@@ -95,6 +96,7 @@ export const JpOverviewSchema = z
     unit: z.literal('student_session_jp'),
     rosterBasis: z.literal('current_roster_and_recorded_history'),
     scope: z.enum(['own', 'authorized']),
+    pending: z.literal('attendance').optional(),
     filters: z.object({
       classId: z.string().uuid().nullable(),
       teacherId: z.string().uuid().nullable(),
@@ -118,10 +120,13 @@ export const JpOverviewSchema = z
       fields.some((k) => data.totals[k] !== data.days.reduce((n, d) => n + d[k], 0)) ||
       (data.sessionCompletion &&
         (data.scope !== 'own' ||
-          data.from !== data.to ||
+          (!data.pending && data.from !== data.to) ||
           new Set(data.sessionCompletion.map((s) => s.sessionId)).size !==
             data.sessionCompletion.length ||
-          data.sessionCompletion.some((s) => s.date !== data.from)))
+          data.sessionCompletion.some((s) => data.pending
+            ? s.date < data.from || s.date > data.observedThrough || s.unknown === 0 || !s.className
+            : s.date !== data.from))) ||
+      (data.pending && !data.sessionCompletion)
     )
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Ringkasan JP tidak konsisten.' });
   });

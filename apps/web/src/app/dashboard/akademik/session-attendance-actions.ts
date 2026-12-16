@@ -171,6 +171,7 @@ export async function saveSessionAttendance(
         ),
       };
     revalidatePath('/dashboard/akademik');
+    revalidatePath('/dashboard/tindak-lanjut');
     return { success: true };
   } catch (error) {
     if (error instanceof Error && error.message === 'NEXT_REDIRECT') throw error;

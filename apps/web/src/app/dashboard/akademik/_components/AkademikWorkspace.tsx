@@ -1,6 +1,7 @@
 'use client';
 
 import { useRouter, useSearchParams } from 'next/navigation';
+import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { learningDate, learningRecordStatus, learningTime } from '@/lib/learning-recap';
 import {
@@ -78,6 +79,8 @@ import type { TeacherSummaryAvailability, TeacherThreshold } from '@/lib/teacher
 
 interface Props {
   initialSessionId?: string;
+  linkedCorrectionId?: string;
+  linkedCorrectionSession?: AssessmentSessionData;
   allowGeneralLmsClass?: boolean;
   grades: GradeItem[];
   attendances: AttendanceItem[];
@@ -137,6 +140,8 @@ const NAV_ALL: { key: Screen; label: string; icon: typeof LayoutDashboard }[] = 
 
 export default function AkademikWorkspace({
   initialSessionId,
+  linkedCorrectionId,
+  linkedCorrectionSession,
   allowGeneralLmsClass = false,
   grades,
   attendances,
@@ -320,10 +325,14 @@ export default function AkademikWorkspace({
       }),
     [selClass, sessionRegistry, subject],
   );
-  const correctionAssessmentCards = useMemo(
-    () => savedAssessmentCards.filter((item) => item.assessmentSessionId),
-    [savedAssessmentCards],
-  );
+  const correctionAssessmentCards = useMemo(() => linkedCorrectionId
+    ? buildAssessmentSessionCards({
+      assessmentSessions: linkedCorrectionSession ? [linkedCorrectionSession] : [],
+      classId: 'all',
+      subject: 'all',
+    })
+    : savedAssessmentCards.filter(item => item.assessmentSessionId),
+  [linkedCorrectionId, linkedCorrectionSession, savedAssessmentCards]);
   const followIds = new Set(sessionRegistry.filter(s => s.type === 'sumatif' && s.purpose !== 'remedial' &&
     (s.gradeTarget === 'uts' || s.gradeTarget === 'uas') && (s.status === 'active' || s.status === 'completed') &&
     s.examSchedule?.publishedAt && !s.examSchedule.cancelledAt && !s.examSchedule.makeupOfSessionId).map(s => s.id));
@@ -1030,6 +1039,10 @@ export default function AkademikWorkspace({
             )}
             {penilaianPanel === 'koreksi' && (
               <div className="space-y-2" aria-busy={sessionLoading}>
+                {linkedCorrectionId && <Link href="/dashboard/akademik?workspace=teaching&view=correction"
+                  className="inline-flex min-h-11 items-center text-sm font-semibold underline underline-offset-4">
+                  Lihat semua sesi koreksi
+                </Link>}
                 {correctionAssessmentCards.length === 0 && sessionLoading ? (
                   <div
                     role="status"
@@ -1054,7 +1067,8 @@ export default function AkademikWorkspace({
                   </div>
                 ) : correctionAssessmentCards.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-[#dfe9e4] p-6 text-center text-[12.5px] font-semibold text-[#9bb0a8]">
-                    Belum ada sesi asesmen aktif/selesai yang bisa dibuka untuk koreksi.
+                    {linkedCorrectionId ? 'Sesi koreksi ini tidak tersedia dalam cakupan Anda.' :
+                      'Belum ada sesi asesmen aktif/selesai yang bisa dibuka untuk koreksi.'}
                   </div>
                 ) : (
                   correctionAssessmentCards.map((item) => (
