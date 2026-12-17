@@ -227,7 +227,7 @@ describe('deployment workflow safety contract', () => {
 
     const validateAt = workflowLines.findIndex((line) => line.trim() === expectedCalls[0]);
     expect(validateAt).toBeGreaterThan(0);
-    const stagingBranch = workflowLines[validateAt - 1];
+    const stagingBranch = workflowLines[validateAt - 1] ?? '';
     expect(stagingBranch.trim()).toBe('if [ "$BRANCH" = "staging" ]; then');
     const indent = stagingBranch.match(/^[ \t]*/)?.[0] ?? '';
     expect(workflowLines[validateAt + 1]).toBe(`${indent}else`);
