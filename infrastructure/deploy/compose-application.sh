@@ -31,6 +31,11 @@ case "$branch" in
 esac
 
 case "$operation" in
+  validate-staging-db)
+    [ "$branch" = 'staging' ] || reject 'operation-branch-mismatch'
+    cd "$DOCKER_ROOT"
+    exec python3 "$ROOT/infrastructure/deploy/staging-db-environment.py" "$env_file" validate
+    ;;
   init-staging)
     [ "$branch" = 'staging' ] || reject 'operation-branch-mismatch'
     command_args=(run --rm db-init-staging)
@@ -58,6 +63,18 @@ esac
 # backup service is impossible through this symbolic interface and real backup
 # commands retain their guard.
 cd "$DOCKER_ROOT"
+if [ "$branch" = 'staging' ]; then
+  # Read and bind exactly the values checked below. Shell exports otherwise
+  # take precedence over Compose's --env-file, including on a manual invocation.
+  set +x
+  staging_urls=$(python3 "$ROOT/infrastructure/deploy/staging-db-environment.py" "$env_file" "$operation")
+  export STAGING_DATABASE_URL="${staging_urls%%$'\n'*}"
+  export STAGING_MIGRATION_DATABASE_URL=''
+  if [ "$operation" = 'migrate' ]; then
+    export STAGING_MIGRATION_DATABASE_URL="${staging_urls#*$'\n'}"
+  fi
+  unset staging_urls
+fi
 printf 'COMPOSE_APPLICATION_SCOPE status=backup-unselected operation=%s branch=%s\n' \
   "$operation" "$branch"
 PG_BACKUP_IMAGE="$UNSELECTED_BACKUP_IMAGE" \

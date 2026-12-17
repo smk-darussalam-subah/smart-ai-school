@@ -221,18 +221,22 @@ jobs:
             COMPOSE_APPLICATION_HELPER="$WORK_DIR/infrastructure/deploy/compose-application.sh"
             test -f "$COMPOSE_APPLICATION_HELPER"
 
-            # ── Patch env-file: tulis DATABASE_URL dengan password URL-encoded ──
-            _PW=$(grep '^POSTGRES_PASSWORD=' "$ENV_FILE" | head -1 | cut -d= -f2-)
-            _USER=$(grep '^POSTGRES_USER=' "$ENV_FILE" | head -1 | cut -d= -f2- || echo 'smk_admin')
-            _DB=$(grep '^POSTGRES_DB=' "$ENV_FILE" | head -1 | cut -d= -f2- || echo 'smk_db')
-            _ENC=$(printf '%s' "$_PW" | python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read(),safe=''),end='')")
-            _URL="postgresql://${_USER}:${_ENC}@postgres:5432/${_DB}"
-            if grep -q '^DATABASE_URL=' "$ENV_FILE" 2>/dev/null; then
-              sed -i "s|^DATABASE_URL=.*|DATABASE_URL=${_URL}|" "$ENV_FILE"
+            if [ "$BRANCH" = "staging" ]; then
+              bash "$COMPOSE_APPLICATION_HELPER" validate-staging-db "$BRANCH" "$ENV_FILE"
             else
-              printf '\nDATABASE_URL=%s\n' "${_URL}" >> "$ENV_FILE"
+              # ── Patch env-file: tulis DATABASE_URL dengan password URL-encoded ──
+              _PW=$(grep '^POSTGRES_PASSWORD=' "$ENV_FILE" | head -1 | cut -d= -f2-)
+              _USER=$(grep '^POSTGRES_USER=' "$ENV_FILE" | head -1 | cut -d= -f2- || echo 'smk_admin')
+              _DB=$(grep '^POSTGRES_DB=' "$ENV_FILE" | head -1 | cut -d= -f2- || echo 'smk_db')
+              _ENC=$(printf '%s' "$_PW" | python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read(),safe=''),end='')")
+              _URL="postgresql://${_USER}:${_ENC}@postgres:5432/${_DB}"
+              if grep -q '^DATABASE_URL=' "$ENV_FILE" 2>/dev/null; then
+                sed -i "s|^DATABASE_URL=.*|DATABASE_URL=${_URL}|" "$ENV_FILE"
+              else
+                printf '\nDATABASE_URL=%s\n' "${_URL}" >> "$ENV_FILE"
+              fi
+              echo "✅ DATABASE_URL → postgresql://${_USER}:***@postgres:5432/${_DB}"
             fi
-            echo "✅ DATABASE_URL → postgresql://${_USER}:***@postgres:5432/${_DB}"
 
             # ── Patch env-file: tulis REDIS_URL dengan password URL-encoded ────
             _RPW=$(grep '^REDIS_PASSWORD=' "$ENV_FILE" | head -1 | cut -d= -f2- || echo '')
@@ -270,16 +274,6 @@ jobs:
             fi
 
             if [ "$BRANCH" = "staging" ]; then
-              # ── Patch .env.staging: tulis STAGING_DATABASE_URL ──────────────
-              # STAGING_DATABASE_URL selalu menunjuk smk_staging_db (bukan smk_db).
-              _STAGING_URL="postgresql://${_USER}:${_ENC}@postgres:5432/smk_staging_db"
-              if grep -q '^STAGING_DATABASE_URL=' "$ENV_FILE" 2>/dev/null; then
-                sed -i "s|^STAGING_DATABASE_URL=.*|STAGING_DATABASE_URL=${_STAGING_URL}|" "$ENV_FILE"
-              else
-                printf '\nSTAGING_DATABASE_URL=%s\n' "${_STAGING_URL}" >> "$ENV_FILE"
-              fi
-              echo "✅ STAGING_DATABASE_URL → postgresql://${_USER}:***@postgres:5432/smk_staging_db"
-
               # Shared ingress dan smk-staging-net adalah infrastructure-owned.
               # Preflight di atas sudah fail-closed bila topology tidak siap.
 
