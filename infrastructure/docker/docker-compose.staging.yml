@@ -103,7 +103,7 @@ services:
 
   api-migrate:
     environment:
-      DATABASE_URL: ${STAGING_DATABASE_URL}
+      DATABASE_URL: ${STAGING_MIGRATION_DATABASE_URL:-}
       GUARD_STAGING_DB: "1"
 
   # ── API STAGING ───────────────────────────────────────────────────────────

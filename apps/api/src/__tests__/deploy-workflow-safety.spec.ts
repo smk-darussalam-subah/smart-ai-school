@@ -210,12 +210,55 @@ describe('deployment workflow safety contract', () => {
     expect(workflow).toContain(
       'COMPOSE_APPLICATION_HELPER="$WORK_DIR/infrastructure/deploy/compose-application.sh"',
     );
-    expect(workflow.match(/bash "\$COMPOSE_APPLICATION_HELPER"/g)).toHaveLength(4);
-    for (const operation of ['init-staging', 'build-app', 'migrate', 'deploy-app']) {
-      expect(workflow).toContain(
-        `bash "$COMPOSE_APPLICATION_HELPER" ${operation} "$BRANCH" "$ENV_FILE"`,
-      );
-    }
+    const invokeHelper = 'bash "$COMPOSE_APPLICATION_HELPER"';
+    const expectedCalls = [
+      'validate-staging-db',
+      'init-staging',
+      'build-app',
+      'migrate',
+      'deploy-app',
+    ].map((operation) => `${invokeHelper} ${operation} "$BRANCH" "$ENV_FILE"`);
+    const workflowLines = workflow.split(/\r?\n/);
+    // Also count inline calls that would not appear as standalone command lines.
+    expect(workflow.split(invokeHelper)).toHaveLength(expectedCalls.length + 1);
+    expect(
+      workflowLines.map((line) => line.trim()).filter((line) => line.startsWith(invokeHelper)),
+    ).toEqual(expectedCalls);
+
+    const validateAt = workflowLines.findIndex((line) => line.trim() === expectedCalls[0]);
+    expect(validateAt).toBeGreaterThan(0);
+    const stagingBranch = workflowLines[validateAt - 1] ?? '';
+    expect(stagingBranch.trim()).toBe('if [ "$BRANCH" = "staging" ]; then');
+    const indent = stagingBranch.match(/^[ \t]*/)?.[0] ?? '';
+    expect(workflowLines[validateAt + 1]).toBe(`${indent}else`);
+    // Match the outer branch, not the nested DATABASE_URL check.
+    const mainEnd = workflowLines.indexOf(`${indent}fi`, validateAt + 2);
+    expect(mainEnd).toBeGreaterThan(validateAt + 2);
+    const mainBranch = workflowLines.slice(validateAt + 2, mainEnd);
+    const readsBootstrapPassword = (line: string) =>
+      line.trimStart().startsWith("_PW=$(grep '^POSTGRES_PASSWORD='");
+    expect(mainBranch.filter(readsBootstrapPassword)).toHaveLength(1);
+    expect(workflowLines.filter(readsBootstrapPassword)).toHaveLength(1);
+
+    const writesEnvFile =
+      /(?:\bsed[ \t]+-i[ \t]+[^\r\n]*[ \t]+|>>?[ \t]*)"\$(?:ENV_FILE|\{ENV_FILE\})"/;
+    const writesDatabaseUrl = (line: string) =>
+      writesEnvFile.test(line) &&
+      (line.includes('^DATABASE_URL=') || line.includes('\\nDATABASE_URL='));
+    const mainDatabaseWrites = mainBranch.filter(writesDatabaseUrl);
+    expect(mainDatabaseWrites).toHaveLength(2);
+    expect(workflowLines.filter(writesDatabaseUrl)).toEqual(mainDatabaseWrites);
+    const writesBeforeValidation = workflowLines
+      .slice(0, validateAt)
+      .filter((line) => !line.trimStart().startsWith('#') && writesEnvFile.test(line));
+    expect(writesBeforeValidation).toEqual([]);
+
+    const redisReplacementAt = workflowLines.findIndex(
+      (line) =>
+        line.trimStart().startsWith('sed -i "s|^REDIS_URL=.*|REDIS_URL=') &&
+        writesEnvFile.test(line),
+    );
+    expect(redisReplacementAt).toBeGreaterThan(validateAt);
     expect(workflow).not.toContain('COMPOSE_ARGS=');
     expect(workflow).not.toContain('BUILD_ARG_API=');
     expect(compose).toContain(
@@ -228,14 +271,16 @@ describe('deployment workflow safety contract', () => {
       encoding: 'utf8',
     });
     expect(result.status).toBe(0);
+    const markers = result.stdout.split(/\r?\n/);
     for (const marker of [
       'APPROVED_OPERATIONS_EXACT_OK',
       'COMMAND_SMUGGLING_MATRIX_REJECTED_OK',
+      'STAGING_DATABASE_INVALID_INPUTS_REJECTED_WITHOUT_DOCKER_OR_SECRET_OUTPUT',
       'DIRECT_BACKUP_GUARD_RETAINED_OK',
-      'REAL_COMPOSE_APPLICATION_MODELS_OK',
-      'COMPOSE_APPLICATION_CONTRACT_PASS cases=5',
+      'REAL_COMPOSE_APPLICATION_MODELS_OK role-routing=verified',
+      'COMPOSE_APPLICATION_CONTRACT_PASS',
     ]) {
-      expect(result.stdout).toContain(marker);
+      expect(markers).toContain(marker);
     }
   });
 
