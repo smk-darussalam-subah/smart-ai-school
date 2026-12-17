@@ -82,6 +82,13 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       { label: 'Beranda', href: '/dashboard', icon: Home },
       {
+        label: 'Tindak Lanjut',
+        href: '/dashboard/tindak-lanjut',
+        icon: ClipboardList,
+        roles: ['GURU', 'WAKA_KURIKULUM', 'KEPALA_SEKOLAH'],
+        permissions: ['academic.class-session.read', 'report.review', 'report.publish'],
+      },
+      {
         label: 'Dasbor Eksekutif',
         href: '/dashboard/executive',
         icon: BarChart3,
@@ -494,13 +501,16 @@ export function Sidebar({
                     aria-current={active ? 'page' : undefined}
                     className={clsx(
                       'relative flex min-h-11 items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 focus-visible:ring-offset-1',
-                      active
+                      item.href === '/dashboard/tindak-lanjut'
+                        ? 'border border-orange-200 bg-orange-50 text-orange-900 hover:bg-orange-100 dark:border-orange-800 dark:bg-orange-950 dark:text-orange-200 dark:hover:bg-orange-900'
+                        : active
                         ? 'bg-emerald-50 text-emerald-800'
                         : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900',
                     )}
                   >
                     {active && (
-                      <span className="absolute left-0 top-1.5 bottom-1.5 w-1 rounded-full bg-smk-emerald" />
+                      <span className={clsx('absolute left-0 top-1.5 bottom-1.5 w-1 rounded-full',
+                        item.href === '/dashboard/tindak-lanjut' ? 'bg-orange-600' : 'bg-smk-emerald')} />
                     )}
                     <Icon className="w-[18px] h-[18px] shrink-0" />
                     {item.label}

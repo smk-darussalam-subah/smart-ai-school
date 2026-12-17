@@ -17,6 +17,9 @@ export async function readSessionAttendanceOverview(
   now = new Date(),
 ) {
   const period = await readAttendancePeriod(db, query);
+  if (query.pending && await db.semesterClosure.findUnique({ where: { semesterId: period.id }, select: { id: true } })) {
+    throw new ConflictException('Semester sudah ditutup. Presensi tidak dapat diubah.');
+  }
   const today = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Jakarta',
     year: 'numeric',
@@ -43,6 +46,10 @@ export async function readSessionAttendanceOverview(
           serviceDate: { gte: new Date(from), lte: new Date(observedTo) },
           status: { in: ['SCHEDULED', 'REASSIGNED', 'STARTED', 'COMPLETED'] },
           supersededAt: null,
+          ...(query.pending ? {
+            startedAt: { not: null },
+            OR: [{ status: 'COMPLETED' }, { status: 'STARTED', scheduledEndAt: { lte: now } }],
+          } : {}),
           ...(query.subject ? { subjectSnapshot: query.subject } : {}),
           ...(query.majorCode ? { class: { majorCode: query.majorCode } } : {}),
         },
@@ -81,6 +88,7 @@ export async function readSessionAttendanceOverview(
     sessionId: string;
     scheduleId: string | null;
     classId: string;
+    className?: string;
     date: string;
     subject: string;
     jpStart: number;
@@ -127,12 +135,14 @@ export async function readSessionAttendanceOverview(
         cell.statuses.push(records.get(studentId + ':' + slot.jp) ?? null);
         physical.set(key, cell);
       }
-    if (query.scope === 'own' && from === to) {
+    if (query.scope === 'own' && (from === to || query.pending)) {
       const expected = roster.size * slots.length;
+      if (query.pending && expected === recorded) continue;
       sessionCompletion.push({
         sessionId: session.id,
         scheduleId: session.scheduleId,
         classId: session.classId,
+        ...(query.pending ? { className: session.classNameSnapshot } : {}),
         date,
         subject: session.subjectSnapshot,
         jpStart: Math.min(...slots.map((s) => s.jp)),
@@ -160,6 +170,7 @@ export async function readSessionAttendanceOverview(
     unit: 'student_session_jp' as const,
     rosterBasis: 'current_roster_and_recorded_history' as const,
     scope: query.scope === 'own' ? ('own' as const) : ('authorized' as const),
+    ...(query.pending ? { pending: query.pending } : {}),
     filters: {
       classId: query.classId ?? null,
       teacherId: query.teacherId ?? null,
@@ -167,6 +178,6 @@ export async function readSessionAttendanceOverview(
       majorCode: query.majorCode ?? null,
     },
     ...summary,
-    ...(query.scope === 'own' && from === to ? { sessionCompletion } : {}),
+    ...(query.scope === 'own' && (from === to || query.pending) ? { sessionCompletion } : {}),
   };
 }

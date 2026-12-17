@@ -333,14 +333,13 @@ describe('academic operational UI contracts', () => {
     expect(reportPage).toContain(
       "canRecover={authority.can('report.recover') && authority.hasRole('SUPER_ADMIN')}",
     );
-    expect(reportPage).toContain("canGenerate={!authority.hasRole('SUPER_ADMIN')");
-    expect(reportPage).not.toContain(
-      "canGenerate={authority.can('report.wali.manage') && authority.hasRole('SUPER_ADMIN'",
-    );
-    expect(reportPage).toContain("canCheck={!authority.hasRole('SUPER_ADMIN')");
-    expect(reportPage).toContain(
-      "canPublish={authority.can('report.publish') && authority.hasRole('SUPER_ADMIN', 'KEPALA_SEKOLAH')}",
-    );
+    expect(reportPage).toMatch(/const canGenerate = !authority\.hasRole\('SUPER_ADMIN'\)\s*&&\s*authority\.can\('report\.wali\.manage'\)\s*&&\s*authority\.hasRole\('GURU'\)\s*&&[^;]*canManageDraft/);
+    expect(reportPage).toMatch(/const canSetPolicy = authority\.hasRole\('WAKA_KURIKULUM'\)\s*&&\s*authority\.can\('report\.review'\)/);
+    expect(reportPage).toMatch(/const canCheck = !authority\.hasRole\('SUPER_ADMIN'\)\s*&&\s*canSetPolicy/);
+    expect(reportPage).toMatch(/const canPublish = authority\.can\('report\.publish'\)\s*&&\s*authority\.hasRole\('SUPER_ADMIN', 'KEPALA_SEKOLAH'\)/);
+    for (const action of ['canGenerate', 'canCheck', 'canPublish']) {
+      expect(reportPage).toContain(`${action}={${action}}`);
+    }
     expect(reportPage).toContain(
       "canDistribute={authority.can('report.distribute') && authority.hasRole('SUPER_ADMIN', 'KEPALA_SEKOLAH', 'TATA_USAHA')}",
     );

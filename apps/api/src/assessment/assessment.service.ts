@@ -1177,6 +1177,37 @@ export class AssessmentService implements OnModuleInit, OnModuleDestroy {
     throw new ForbiddenException('Akses ditolak');
   }
 
+  async getOwnCorrectionQueue(academicYear: string, semester: number, user: AuthUser) {
+    const teacherId = await resolveOwnTeachingRead(this.prisma, user, 'own');
+    if (!teacherId) throw new ForbiddenException('Penugasan guru tidak ditemukan');
+    const pending: Prisma.AssessmentResponseWhereInput = {
+      submittedAt: { not: null },
+      score: null,
+      OR: [{ lateSubmissionStatus: null }, { lateSubmissionStatus: 'accepted' }],
+    };
+    const rows = await this.prisma.assessmentSession.findMany({
+      where: {
+        academicYear, semester, teacherId, purpose: 'regular', program: { is: null }, classId: { not: null },
+        status: { in: ['active', 'completed'] },
+        OR: [{ examSchedule: { is: null } }, { examSchedule: { is: { cancelledAt: null } } }],
+        responses: { some: pending },
+      },
+      select: {
+        id: true, title: true,
+        class: { select: { name: true } },
+        _count: { select: { responses: { where: pending } } },
+      },
+      orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+      take: 21,
+    });
+    return {
+      hasMore: rows.length > 20,
+      sessions: rows.slice(0, 20).map(row => ({
+        id: row.id, title: row.title, className: row.class?.name ?? null, pending: row._count.responses,
+      })),
+    };
+  }
+
   private async page(
     where: Prisma.AssessmentSessionWhereInput,
     skip: number,

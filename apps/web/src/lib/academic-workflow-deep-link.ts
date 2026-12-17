@@ -4,6 +4,7 @@ export const ACADEMIC_WORKFLOW_VIEWS = [
   'module-authoring',
   'question-bank',
   'assessment',
+  'correction',
   'remedial',
   'remedial-status',
   'assessment-overview',
@@ -23,6 +24,7 @@ const PERSONA_VIEWS: Record<AcademicWorkflowPersona, ReadonlySet<AcademicWorkflo
     'module-authoring',
     'question-bank',
     'assessment',
+    'correction',
     'remedial',
     'learning-recap',
     'attendance-recap',
@@ -41,7 +43,7 @@ const PERSONA_VIEWS: Record<AcademicWorkflowPersona, ReadonlySet<AcademicWorkflo
 
 export interface AcademicWorkflowPresentation {
   teacherScreen: 'ringkasan' | 'pembelajaran' | 'penilaian' | 'sesi' | 'kehadiran' | 'capaian';
-  teacherAssessmentPanel: 'nilai' | 'bank' | 'remedial' | 'sesi';
+  teacherAssessmentPanel: 'nilai' | 'bank' | 'remedial' | 'sesi' | 'koreksi';
   leadershipScreen: 'beranda' | 'modul' | 'sumatif' | 'sesi' | 'kehadiran';
   studentScreen: 'beranda' | 'tugas' | 'nilai';
   studentTaskFilter: 'all' | 'assessment' | 'remedial';
@@ -120,6 +122,7 @@ export function academicWorkflowPresentation(
       studentTaskFilter: 'assessment',
     };
   }
+  if (view === 'correction') return { ...DEFAULT_PRESENTATION, teacherScreen: 'penilaian', teacherAssessmentPanel: 'koreksi' };
   if (view === 'remedial') {
     return {
       ...DEFAULT_PRESENTATION,

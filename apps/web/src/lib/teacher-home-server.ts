@@ -16,6 +16,7 @@ export async function loadTeacherHome(
   date: string,
   period: { academicYear: string; semester: number } | null,
   can: (permission: string) => boolean,
+  dailyOnly = false,
 ): Promise<TeacherHomeData> {
   const unavailable = { state: 'error', message: 'Data belum tersedia. Coba muat ulang.' } as const;
   const denied = { state: 'denied', message: 'Akses ini belum tersedia untuk akun Anda.' } as const;
@@ -52,9 +53,9 @@ export async function loadTeacherHome(
     read(
       `/class-activities?scope=own&from=${date}&to=${date}`,
       HomeJournalSchema,
-      can('activity.read'),
+      !dailyOnly && can('activity.read'),
     ),
-    read(`/assessment/sessions?${filter}`, HomeAssessmentsSchema, can('lms.read')),
+    read(`/assessment/sessions?${filter}`, HomeAssessmentsSchema, !dailyOnly && can('lms.read')),
     can('academic.attendance.read') && can('academic.class-session.read')
       ? apiFetchResult<unknown>(
           `/attendance/student-sessions/overview?${filter}&from=${date}&to=${date}`,

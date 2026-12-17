@@ -6,6 +6,7 @@ import { apiFetch } from '@/lib/api';
 import { resolveDashboardAuthority } from '@/lib/dashboard-authority';
 import AcademicDataNotice from '../_components/AcademicDataNotice';
 import RaporHub, { type ReportItem } from './_components/RaporHub';
+import type { AttendanceReadinessEntry, Readiness } from './_components/ReportReadiness';
 import ReportSemesterSettings, { type ReportSemesterPolicy } from './_components/ReportSemesterSettings';
 
 const PAGE_SIZE = 20;
@@ -38,8 +39,13 @@ export default async function RaporPage({ searchParams }: { searchParams: Search
   const query = new URLSearchParams({ page: String(page), limit: String(PAGE_SIZE) });
   if (classId) query.set('classId', classId);
   if (studentId) query.set('studentId', studentId);
-  if (isLearnerReportViewer && selectedYear) query.set('academicYear', selectedYear);
-  if (isLearnerReportViewer && selectedSemester) query.set('semester', selectedSemester);
+  if (selectedYear && selectedSemester) {
+    query.set('academicYear', selectedYear);
+    query.set('semester', selectedSemester);
+  } else if (isLearnerReportViewer) {
+    if (selectedYear) query.set('academicYear', selectedYear);
+    if (selectedSemester) query.set('semester', selectedSemester);
+  }
   if (status) query.set('status', status);
   if (search) query.set('search', search);
   const isOperational = authority.hasRole('SUPER_ADMIN', 'KEPALA_SEKOLAH', 'TATA_USAHA', 'GURU', 'WAKA_KURIKULUM', 'KAPROG');
@@ -53,6 +59,16 @@ export default async function RaporPage({ searchParams }: { searchParams: Search
   ]);
   if (!reports || !semester) return <AcademicDataNotice href="/dashboard/rapor" message="Rapor atau periode aktif belum dapat dimuat." />;
   const canSetPolicy = authority.hasRole('WAKA_KURIKULUM') && authority.can('report.review');
+  const canCheck = !authority.hasRole('SUPER_ADMIN') && canSetPolicy;
+  const canPublish = authority.can('report.publish') && authority.hasRole('SUPER_ADMIN', 'KEPALA_SEKOLAH');
+  const canGenerate = !authority.hasRole('SUPER_ADMIN') && authority.can('report.wali.manage') &&
+    authority.hasRole('GURU') && (classResponse?.data.some(item => item.canManageDraft) ?? false);
+  const attendanceReadiness: AttendanceReadinessEntry | undefined =
+    one(sp.pemeriksaan) === 'presensi' && selectedYear && selectedSemester &&
+    classResponse?.data.some(item => item.id === classId && (canCheck || canPublish || (canGenerate && item.canManageDraft)))
+      ? { classId, year: selectedYear, semester: Number(selectedSemester),
+          data: await apiFetch<Readiness>(`/report-cards/readiness?${new URLSearchParams({ classId, academicYear: selectedYear, semester: selectedSemester })}`, token) }
+      : undefined;
   const policy = canSetPolicy || authority.hasRole('KEPALA_SEKOLAH') && authority.can('report.publish')
     ? await apiFetch<ReportSemesterPolicy>(`/report-semester/policy?academicYear=${encodeURIComponent(semester.academicYear.code)}&semester=${semester.number}`, token)
     : null;
@@ -82,13 +98,15 @@ export default async function RaporPage({ searchParams }: { searchParams: Search
       </section>
     ))}
     <RaporHub
+    key={attendanceReadiness ? `${classId}:${selectedYear}:${selectedSemester}:presensi` : undefined}
     items={reports.data}
     total={reports.total}
     classes={classResponse?.data ?? []}
     query={{ page, limit: PAGE_SIZE, classId, studentId, status, search }}
-    canGenerate={!authority.hasRole('SUPER_ADMIN') && authority.can('report.wali.manage') && authority.hasRole('GURU') && (classResponse?.data.some((item) => item.canManageDraft) ?? false)}
-    canCheck={!authority.hasRole('SUPER_ADMIN') && authority.can('report.review') && authority.hasRole('WAKA_KURIKULUM')}
-    canPublish={authority.can('report.publish') && authority.hasRole('SUPER_ADMIN', 'KEPALA_SEKOLAH')}
+    canGenerate={canGenerate}
+    canCheck={canCheck}
+    canPublish={canPublish}
+    attendanceReadiness={attendanceReadiness}
     canDistribute={authority.can('report.distribute') && authority.hasRole('SUPER_ADMIN', 'KEPALA_SEKOLAH', 'TATA_USAHA')}
     canRecover={authority.can('report.recover') && authority.hasRole('SUPER_ADMIN')}
     isOperational={isOperational}

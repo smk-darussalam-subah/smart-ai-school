@@ -7,7 +7,7 @@ export type HomeRead<T> =
   | { state: 'error' | 'denied'; message: string };
 export interface TeacherHomeData {
   sessions: HomeRead<LearningSession[]>;
-  attendance: HomeRead<{ pending: number; unverified: number }>;
+  attendance: HomeRead<{ pending: number; unverified: number; pendingSessionIds: string[] }>;
   journal: HomeRead<number>;
   assessment: HomeRead<number>;
 }
@@ -57,16 +57,16 @@ export function homeAttendance(
   )
     return { state: 'error', message: 'Status absensi belum dapat diperiksa.' };
   const due = sessions.filter((s) => ['STARTED', 'COMPLETED'].includes(s.status));
-  let pending = 0,
-    unverified = 0;
+  const pendingSessionIds: string[] = [];
+  let unverified = 0;
   for (const row of due) {
     const record = parsed.data.sessionCompletion.find(
       (s) => s.sessionId === row.id && s.classId === row.classId,
     );
     if (!record || record.expected === 0) unverified++;
-    else if (!record.complete) pending++;
+    else if (!record.complete) pendingSessionIds.push(row.id);
   }
-  return { state: 'ready', data: { pending, unverified } };
+  return { state: 'ready', data: { pending: pendingSessionIds.length, unverified, pendingSessionIds } };
 }
 
 export function homeJournalPending(
@@ -88,6 +88,7 @@ export function homeJournalPending(
 
 export function teacherHomeSessionHref(
   session: Pick<LearningSession, 'id' | 'academicYear' | 'semester'>,
+  section?: 'attendance',
 ): string {
   return (
     '/dashboard/akademik?' +
@@ -97,6 +98,7 @@ export function teacherHomeSessionHref(
       academicYear: session.academicYear.code,
       semester: String(session.semester.number),
       sessionId: session.id,
+      ...(section ? { section } : {}),
     })
   );
 }
