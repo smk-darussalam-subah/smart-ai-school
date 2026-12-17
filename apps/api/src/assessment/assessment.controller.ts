@@ -74,6 +74,16 @@ export class AssessmentController {
     return this.service.getOutboxHealth(user);
   }
 
+  @Roles('GURU')
+  @RequirePermission('lms.own.manage')
+  @Get('correction-queue')
+  getCorrectionQueue(@Query() rawQuery: unknown, @CurrentUser() user: AuthUser) {
+    const parsed = ListAssessmentSessionSchema.safeParse(rawQuery);
+    if (!parsed.success || !parsed.data.academicYear || !parsed.data.semester)
+      throw new BadRequestException('Pilih tahun ajaran dan semester.');
+    return this.service.getOwnCorrectionQueue(parsed.data.academicYear, parsed.data.semester, user);
+  }
+
   @Roles('SUPER_ADMIN', 'KEPALA_SEKOLAH', 'GURU', 'SISWA')
   @RequirePermission('lms.read')
   @Get(':id')

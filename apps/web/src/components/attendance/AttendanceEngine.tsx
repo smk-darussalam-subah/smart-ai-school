@@ -166,7 +166,8 @@ export function AttendanceEngine({
       step !== 'IDLE' ||
       coolingDown() ||
       checking.current ||
-      document.hidden
+      document.hidden ||
+      document.querySelector('[role="dialog"], dialog[open]')
     )
       return;
     let cancelled = false;
@@ -179,7 +180,8 @@ export function AttendanceEngine({
       try {
         const coordinates = await locationCapture();
         const result = await gateway.location(coordinates);
-        if (!cancelled && result.status === 'INSIDE') {
+        if (!cancelled && !document.hidden && !document.querySelector('[role="dialog"], dialog[open]') &&
+          result.status === 'INSIDE') {
           input.current = coordinates;
           setLocation(result);
           setContext((current) => (current ? { ...current, policy: result.policy } : current));

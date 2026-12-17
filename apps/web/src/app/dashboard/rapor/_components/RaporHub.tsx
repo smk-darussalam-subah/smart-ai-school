@@ -47,7 +47,7 @@ import ReportPreparationActions from './ReportPreparationActions';
 import ReportSkillSetup from './ReportSkillSetup';
 import { fetchOfficialReportSections, type OfficialReportSections } from '../../akademik/actions';
 import OfficialReportDocument from './OfficialReportDocument';
-import ReportReadiness from './ReportReadiness';
+import ReportReadiness, { type AttendanceReadinessEntry } from './ReportReadiness';
 import ReportDescriptionEditor from './ReportDescriptionEditor';
 
 type ConfirmableAction = 'check' | 'publish' | 'distribute';
@@ -110,6 +110,7 @@ interface Props {
   canDistribute: boolean;
   canRecover: boolean;
   canApproveSchedule?: boolean;
+  attendanceReadiness?: AttendanceReadinessEntry;
   isOperational: boolean;
   canUseDescriptionEditor: boolean;
   learnerShell?: 'student' | 'parent' | null;
@@ -275,7 +276,8 @@ export default function RaporHub(props: Props) {
 
       {(canGenerate || canCheck || canPublish) && <ReportReadiness
         classes={readinessClasses} classId={checkedClass} onClassChange={setReadinessClass}
-        year={defaultAcademicYear} semester={defaultSemester} revision={readinessRevision}
+        year={props.attendanceReadiness?.year ?? defaultAcademicYear} semester={props.attendanceReadiness?.semester ?? defaultSemester}
+        revision={readinessRevision} attendanceEntry={props.attendanceReadiness}
       />}
 
       {canRecover && (

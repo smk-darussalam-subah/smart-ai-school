@@ -29,6 +29,9 @@ export class StudentSessionAttendanceReadService {
         )
           throw new ForbiddenException('Izin membaca kehadiran tidak tersedia.');
         const access = await resolveClassSessionReadScope(tx, this.permissions, user, query);
+        if (query.pending && !(await this.permissions.hasFreshPermission(user.keycloakId, 'academic.attendance.create', tx))) {
+          throw new ForbiddenException('Izin mengisi presensi tidak tersedia.');
+        }
         return readSessionAttendanceOverview(tx, query, access.where);
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 20000 },

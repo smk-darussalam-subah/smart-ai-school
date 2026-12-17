@@ -1,4 +1,9 @@
 import {
+  dailyTeachingFollowUps,
+  followUpRange,
+  summarizeReportFollowUp,
+} from '@/lib/teaching-follow-up';
+import {
   temporaryCredentialsHtml,
   temporaryCredentialSheets,
   uniqueTemporaryCredentials,
@@ -85,7 +90,7 @@ const overview = () => ({
 it('follows actual JP completeness rather than daily attendance', () => {
   expect(homeAttendance([row()], overview(), date)).toEqual({
     state: 'ready',
-    data: { pending: 1, unverified: 0 },
+    data: { pending: 1, unverified: 0, pendingSessionIds: [row().id] },
   });
   const complete = overview();
   complete.totals = {
@@ -103,9 +108,66 @@ it('follows actual JP completeness rather than daily attendance', () => {
   complete.sessionCompletion[0]!.complete = true;
   expect(homeAttendance([row()], complete, date)).toEqual({
     state: 'ready',
-    data: { pending: 0, unverified: 0 },
+    data: { pending: 0, unverified: 0, pendingSessionIds: [] },
   });
 });
+it('reminds only when a session is due and the teacher can start it', () => {
+  const session = { ...row(), status: 'SCHEDULED' as const, canOperate: true, startedAt: null };
+  const start = Date.parse(session.scheduledStartAt);
+  const data = { sessions: { state: 'ready' as const, data: [session] },
+    attendance: homeAttendance([session], overview(), date) };
+  expect(dailyTeachingFollowUps(data, start - 1, { start: true, attendance: true })).toEqual([]);
+  expect(dailyTeachingFollowUps(data, start, { start: true, attendance: true })[0]?.reminder).toBe('start');
+  expect(dailyTeachingFollowUps(data, start, { start: false, attendance: true })).toEqual([]);
+  expect(dailyTeachingFollowUps({ ...data, sessions: { ...data.sessions, data: [{ ...session, canOperate: false }] } },
+    start, { start: true, attendance: true })).toEqual([]);
+});
+
+it('changes the attendance reminder at session close while preserving the same edit destination', () => {
+  const session = row();
+  const end = Date.parse(session.scheduledEndAt);
+  const data = { sessions: { state: 'ready' as const, data: [session] },
+    attendance: homeAttendance([session], overview(), date) };
+  const permissions = { start: true, attendance: true };
+  expect(dailyTeachingFollowUps(data, end - 600_001, permissions)[0]?.reminder).toBeNull();
+  const before = dailyTeachingFollowUps(data, end - 600_000, permissions)[0];
+  const after = dailyTeachingFollowUps(data, end, permissions)[0];
+  expect(before?.reminder).toBe('before-end');
+  expect(after?.reminder).toBe('after-end');
+  expect(after?.id).toBe(before?.id);
+  expect(after?.href).toBe(before?.href);
+  expect(after?.href).toContain('section=attendance');
+  expect(dailyTeachingFollowUps({ ...data, sessions: { ...data.sessions, data: [{ ...session, status: 'COMPLETED' }] } },
+    end - 900_000, permissions)[0]?.reminder).toBe('after-end');
+  expect(dailyTeachingFollowUps({ ...data, sessions: { ...data.sessions, data: [{ ...session, status: 'CANCELLED' }] } },
+    end, permissions)).toEqual([]);
+  expect(dailyTeachingFollowUps({ ...data, attendance: { state: 'denied', message: 'Akses dicabut' } }, end, permissions)).toEqual([]);
+});
+
+it('uses a Monday-to-today week and calendar-month boundaries', () => {
+  expect(followUpRange('2026-12-16', 'weekly')).toEqual({ from: '2026-12-14', to: '2026-12-16' });
+  expect(followUpRange('2026-12-01', 'weekly')).toEqual({ from: '2026-11-30', to: '2026-12-01' });
+  expect(followUpRange('2026-12-16', 'monthly')).toEqual({ from: '2026-12-01', to: '2026-12-16' });
+});
+
+it('moves a verified draft into the next actor stage after the source status changes', () => {
+  const draft = { status: 'draft' as const, findings: [] };
+  expect(summarizeReportFollowUp([draft])).toMatchObject({ review: 1, publish: 0 });
+  expect(summarizeReportFollowUp([{ ...draft, status: 'checked' }])).toMatchObject({ review: 0, publish: 1 });
+  expect(summarizeReportFollowUp([{ ...draft, status: 'checked',
+    findings: [{ severity: 'block', code: 'ATTENDANCE_CHANGED' }] }])).toMatchObject({
+    review: 0, publish: 0, verify: 0, attendance: 1, attendanceChanged: 1,
+  });
+  expect(summarizeReportFollowUp([{ ...draft, status: 'published',
+    findings: [{ severity: 'block', code: 'ATTENDANCE_CHANGED' }] }])).toMatchObject({
+    distribute: 0, verify: 0, attendanceChanged: 1,
+  });
+  expect(summarizeReportFollowUp([{ ...draft, status: 'distributed',
+    findings: [{ severity: 'warning', code: 'ATTENDANCE_CHANGED' }] }])).toMatchObject({
+    distributed: 1, attendanceChanged: 0,
+  });
+});
+
 it('shows start only in the existing ten-minute entry window', () => {
   const scheduled = { ...row(), status: 'SCHEDULED' as const };
   const start = Date.parse(scheduled.scheduledStartAt);

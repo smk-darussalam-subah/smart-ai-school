@@ -98,7 +98,7 @@ export async function fetchLearningContext(
     academicYear: row.academicYear.code,
     semester: String(row.semester.number),
   });
-  const [modules, journals, attendance, assessments, authority] = await Promise.all([
+  const [modules, journals, attendance, assessments, authority, activePeriod] = await Promise.all([
     readRows(
       `/rpp?${period}&teacherId=${row.assignedTeacherId}${own}`,
       token,
@@ -116,6 +116,9 @@ export async function fetchLearningContext(
       SupportingAssessmentSchema,
     ),
     apiFetchResult<{ permissions: string[] }>('/auth/me', token),
+    scope === 'own'
+      ? apiFetchResult<{ number: number; academicYear: { code: string } }>('/school/semesters/active', token)
+      : null,
   ]);
   const filter = <T>(read: LearningRead<T[]>, test: (value: T) => boolean): LearningRead<T[]> =>
     read.state === 'ready' ? { state: 'ready', data: read.data.filter(test) } : read;
@@ -126,7 +129,10 @@ export async function fetchLearningContext(
       context: {
         capabilities: {
           journal: scope === 'own' && granted('activity.manage'),
-          attendance: scope === 'own' && granted('academic.attendance.create'),
+          attendance: scope === 'own' && granted('academic.attendance.create') &&
+            activePeriod?.status === 'success' &&
+            activePeriod.data.number === row.semester.number &&
+            activePeriod.data.academicYear?.code === row.academicYear.code,
           module: scope === 'own' && granted('rpp.own.manage'),
           assessment: scope === 'own' && granted('lms.own.manage'),
         },

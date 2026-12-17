@@ -518,6 +518,15 @@ export default function PenilaianSesiModal({
     ? { label: 'Lanjutkan koreksi', onClick: () => { returnToAnalysis(); loadResults(true); } }
     : showGradebook ?? { label: completionResult?.session.purpose === 'remedial' ? 'Tinjau hasil remedial' : 'Lihat hasil ujian', onClick: returnToAnalysis };
 
+  const assessmentTitle = sessionData?.title || 'Penilaian sesi';
+  const sessionStart = sessionData?.startedAt ?? sessionData?.examSchedule?.opensAt;
+  const sessionDate = sessionStart && Number.isFinite(Date.parse(sessionStart))
+    ? new Intl.DateTimeFormat('id-ID', {
+      dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Jakarta',
+    }).format(new Date(sessionStart)) + ' WIB'
+    : null;
+  const assessmentContext = [session.subject, session.className, sessionDate].filter(Boolean).join(' · ');
+
   return (
     <>
     <Dialog
@@ -566,18 +575,20 @@ export default function PenilaianSesiModal({
         }}
         aria-modal={!lateReviewTarget && !essayGradingOpen && !bankOpen}
         inert={lateReviewTarget || essayGradingOpen || bankOpen ? true : undefined}
-        aria-label="Penilaian sesi"
       >
         <div className="flex items-start justify-between gap-3 pr-10">
-          <div>
-            <DialogTitle className="flex items-center gap-2 text-[15px] font-bold text-[#0f2e25]">
-              <ClipboardPenLine className="h-5 w-5 text-emerald-600" />
-              Penilaian - {session.subject} - {session.className}
+          <div className="min-w-0">
+            <DialogTitle className="flex items-start gap-2 break-words text-base font-bold text-[#0f2e25]">
+              <ClipboardPenLine className="size-5 shrink-0 text-emerald-600" aria-hidden="true" />
+              <span className="min-w-0">{assessmentTitle}</span>
             </DialogTitle>
-            <DialogDescription className="mt-1 text-[11px] font-semibold text-[#6b8079]">
+            <DialogDescription className="mt-1 space-y-1 text-sm text-[#465e55]">
+              <span className="block">{assessmentContext}</span>
+              <span className="block">
               {workingSessionId
                 ? `Sesi ${sessionData ? learningRecordStatus(sessionData.status) : 'sedang dimuat'}`
                 : 'Pilih soal, buat draft, lalu aktifkan untuk siswa.'}
+              </span>
             </DialogDescription>
             {draftDirty && (
               <p role="status" className="mt-1 text-sm font-semibold text-amber-800">
@@ -1238,6 +1249,7 @@ export default function PenilaianSesiModal({
       {essayGradingOpen && workingSessionId && (
         <EssayGradingModal
           sessionId={workingSessionId}
+          assessment={{ title: assessmentTitle, context: assessmentContext }}
           questions={essayQuestions}
           responses={essayResponses}
           onClose={() => {
