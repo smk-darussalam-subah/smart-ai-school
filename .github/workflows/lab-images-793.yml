@@ -18,7 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         phase: [b, c]
-        component: [web, api]
+        component: [web]
     env:
       PHASE: ${{ matrix.phase }}
       COMPONENT: ${{ matrix.component }}
@@ -55,10 +55,13 @@ jobs:
             api_url=http://smk-staging-api:3001
             test "$(grep -Fxc 'RUN npm run build --workspace @smk/web' "$dockerfile")" = 1
             sed -i 's|^RUN npm run build --workspace @smk/web$|ARG NEXT_DEPLOYMENT_ID\nRUN test -n "$NEXT_DEPLOYMENT_ID" \&\& NEXT_DEPLOYMENT_ID="$NEXT_DEPLOYMENT_ID" npm run build --workspace @smk/web|' "$dockerfile"
+            test "$(grep -Fxc 'const nextConfig = {' "$scratch/source/apps/web/next.config.js")" = 1
+            sed -i "/^const nextConfig = {/a\\  generateBuildId: async () => '$deploy_id'," "$scratch/source/apps/web/next.config.js"
             args+=(--build-arg "NEXT_DEPLOYMENT_ID=$deploy_id" --build-arg "API_URL=$api_url")
           fi
           patched_dockerfile=$(sha256sum "$dockerfile" | cut -d' ' -f1)
           tag="diis-pr793-ci:$PHASE-$COMPONENT"
+          lab_source_patch=$(sha256sum "$scratch/source/apps/web/next.config.js" | cut -d' ' -f1)
           docker buildx build --platform linux/amd64 --load --pull \
             --provenance=false --sbom=false --metadata-file "$scratch/metadata.json" \
             --label "org.opencontainers.image.revision=$source" \
@@ -112,8 +115,8 @@ jobs:
           jq -n --arg source "$source" --arg tree "$tree" --arg imageId "$id" --arg manifestDigest "$manifest" \
             --arg compressedSha256 "$payload" --arg encryptedSha256 "$encrypted" --arg profileHash "$config" \
             --arg deploymentId "$deploy_id" --arg tag "$tag" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
-            --arg workflowSha "$GITHUB_SHA" --arg originalDockerfile "$original_dockerfile" --arg patchedDockerfile "$patched_dockerfile" \
-            '{ $source,$tree,$imageId,$manifestDigest,$compressedSha256,$encryptedSha256,$profileHash,$deploymentId,$tag,$run,$attempt,$workflowSha,$originalDockerfile,$patchedDockerfile,platform:"linux/amd64",promotionEligible:false }' \
+            --arg patchedNextConfig "$lab_source_patch" --arg workflowSha "$GITHUB_SHA" --arg originalDockerfile "$original_dockerfile" --arg patchedDockerfile "$patched_dockerfile" \
+            '{ $source,$tree,$imageId,$manifestDigest,$compressedSha256,$encryptedSha256,$profileHash,$deploymentId,$tag,$run,$attempt,$workflowSha,$patchedNextConfig,$originalDockerfile,$patchedDockerfile,platform:"linux/amd64",promotionEligible:false }' \
             > "$output/receipt.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
