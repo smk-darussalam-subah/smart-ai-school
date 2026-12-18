@@ -1,0 +1,128 @@
+name: Lab images DIIS 794
+
+on:
+  push:
+    branches: [codex/diis-lab-modul-ajar-794]
+    paths: ['.github/workflows/lab-images-794.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    if: github.repository == 'smk-darussalam-subah/smart-ai-school'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    name: Lab ${{ matrix.phase }} ${{ matrix.component }}
+    strategy:
+      fail-fast: false
+      matrix:
+        phase: [c]
+        component: [api, web]
+    env:
+      PHASE: ${{ matrix.phase }}
+      COMPONENT: ${{ matrix.component }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build and seal exact source image for disposable lab
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          case "$PHASE" in
+            c) source=5074425f4cf6b9b1588c9e9e0fa6af8f9a2d1bc9; tree=31ca7b25fe956992ee899a24976e5d824a876a62 ;;
+            *) exit 2 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$source"
+          test "$(git rev-parse "$source^{tree}")" = "$tree"
+          scratch=$(mktemp -d)
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir -p "$scratch/source" "$RUNNER_TEMP/diis-lab-release"
+          git archive "$source" | tar -x -C "$scratch/source"
+          printf '\n**/.env*\n**/.npmrc\n**/.netrc\n' >> "$scratch/source/.dockerignore"
+          args=()
+          deploy_id=""
+          api_url=""
+          dockerfile="$scratch/source/apps/$COMPONENT/Dockerfile"
+          original_dockerfile=$(sha256sum "$dockerfile" | cut -d' ' -f1)
+          if [[ "$COMPONENT" == web ]]; then
+            deploy_id="diis-ci-${PHASE}-${source:0:12}"
+            api_url=http://qa-candidate-api:3001
+            test "$(grep -Fxc 'RUN npm run build --workspace @smk/web' "$dockerfile")" = 1
+            sed -i 's|^RUN npm run build --workspace @smk/web$|ARG NEXT_DEPLOYMENT_ID\nRUN test -n "$NEXT_DEPLOYMENT_ID" \&\& NEXT_DEPLOYMENT_ID="$NEXT_DEPLOYMENT_ID" npm run build --workspace @smk/web|' "$dockerfile"
+            test "$(grep -Fxc 'const nextConfig = {' "$scratch/source/apps/web/next.config.js")" = 1
+            sed -i "/^const nextConfig = {/a\\  generateBuildId: async () => '$deploy_id'," "$scratch/source/apps/web/next.config.js"
+            args+=(--build-arg "NEXT_DEPLOYMENT_ID=$deploy_id" --build-arg "API_URL=$api_url")
+          fi
+          patched_dockerfile=$(sha256sum "$dockerfile" | cut -d' ' -f1)
+          tag="diis-pr794-ci:$PHASE-$COMPONENT"
+          lab_source_patch=$(sha256sum "$scratch/source/apps/web/next.config.js" | cut -d' ' -f1)
+          docker buildx build --platform linux/amd64 --load --pull \
+            --provenance=false --sbom=false --metadata-file "$scratch/metadata.json" \
+            --label "org.opencontainers.image.revision=$source" \
+            --label "org.diis.source.tree=$tree" \
+            --label "diis.qa.owner=diis-pr794-ci" \
+            --label "org.diis.lab.deployment-id=$deploy_id" \
+            -t "$tag" -f "$dockerfile" "${args[@]}" "$scratch/source"
+          # Bind the saved payload directly. The local Docker exporter can report
+          # a different representation from the archive produced by image save.
+          docker image save -o "$scratch/image.tar" "$tag"
+          image_config=$(tar -xOf "$scratch/image.tar" manifest.json | jq -er 'if length==1 then .[0].Config else error("expected one image") end')
+          [[ "$image_config" =~ ^(blobs/sha256/)?[a-f0-9]{64}(\.json)?$ ]]
+          id=$(tar -xOf "$scratch/image.tar" "$image_config" | sha256sum | cut -d' ' -f1)
+          id="sha256:$id"
+          manifest=$(jq -r '."containerimage.digest" // ."containerimage.descriptor".digest // empty' "$scratch/metadata.json")
+          [[ -z "$manifest" || "$manifest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          config=$(printf 'API_URL=%s\nNEXT_PUBLIC_VAPID_PUBLIC_KEY=\nNEXT_DEPLOYMENT_ID=%s\n' "$api_url" "$deploy_id" | sha256sum | cut -d' ' -f1)
+          gzip -1 "$scratch/image.tar"
+          output="$RUNNER_TEMP/diis-lab-release"
+          cat > "$scratch/recipient.pem" <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIEEzCCAnugAwIBAgIURdjFopO4Q4PKoEBkBL+jv4vR+pcwDQYJKoZIhvcNAQEL
+          BQAwGTEXMBUGA1UEAwwORElJUy1MQUItUFI3OTQwHhcNMjYxMjE4MTUyNzQ3WhcN
+          MjYxMjIxMTUyNzQ3WjAZMRcwFQYDVQQDDA5ESUlTLUxBQi1QUjc5NDCCAaIwDQYJ
+          KoZIhvcNAQEBBQADggGPADCCAYoCggGBAJXvQUe8FhrPPe01vZHZzYDa49/0uLdy
+          GgIUlbMgpKUiu2PTTe1zOZdXC39Svc62spNnB2WZoJ6/QOvuL7XtYD7HKLrtEBCg
+          8U8Yg9pWJAxfF3bxjxF4jIDiycvZd5hvc21ITzNjt1+bQ0/xq1E1SqTc5F8rCSx5
+          0g9IFrzo37+lFk/5hVDYEHRDPE6u9bCNuSmmytyNu7RJ9Z+D0D/iWYGj3CfSJxR0
+          t8BNPywsAuYIAMb+apxgzcuo4jSUL2wy/jBnAkQEZWeTwELthRKm2eD2Vxf6EtNN
+          Hu6KDbarYMW6BvA1z5qGFtkbK0yGvVm3WehG86qT9vhmSuJlNhasFRROBxq/e460
+          PqGGeCMvMDwU/CEdBJV90rSvmgArrsDDktHuRKg6HWBqEWW6ivgsEsIn5ohMD66r
+          qCWrYInaVisVLcmc3BBY9VNrHUIPNpGZSRHYavEHGwol3DZDR/Bacmg1Eq5I74Y6
+          BmKCZTCeFGjRP/5H/4nksh7rAkRsByS03wIDAQABo1MwUTAdBgNVHQ4EFgQUKcaB
+          9Pm6yup4ajzop9YAMdAPEb0wHwYDVR0jBBgwFoAUKcaB9Pm6yup4ajzop9YAMdAP
+          Eb0wDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAYEAAyBN85IUn7rq
+          9/TsmLVwrGofTjo9G4BiMCH3nbG+Ww8un0wxraHtn4Yk/4fbwjLME2tnFD2mJaWC
+          3e6p81qTP2OEYTjn4wkQyO9ddP0OEA/vztIOMQvuB8S7Ipu/38PmnZsa0np4zFhQ
+          7WI+HlPhxK6JHFMaeW65nYPl09rd/8ZNxN1vy9VI3lALVCgy7nbZoru0BfPCUtHS
+          0Kc/xMoq67WHy+m+75c78wVyDcVuEbr1h5T+NyKVF7SGE/H13iRoJ1ngZ4AF3xI+
+          NRbk+NoJ00hygYcCJHkBuMLbxdWweEt56GDWfk/MsvwqV5RDvP7nTYMhMmraxbfk
+          SM5dCg6hUzPZnUwkuWXe4xrk/WnfioWFb47b3igk7r8Jympvmy4mvUtkSUu6wT/u
+          LB1VqKYLGQfaGHsxqQhTDaMSY5lKnRkoaogckJOmExv+FgwoV3nnnFvKG8MH/1hI
+          yqLgFrYLMon7poQLCZtK2Ex4/lzEFX9spZHpT7JlCVf04+9YLugN
+          -----END CERTIFICATE-----
+          CERT
+          openssl cms -encrypt -binary -stream -aes-256-gcm -outform DER \
+            -in "$scratch/image.tar.gz" -out "$output/image.cms" "$scratch/recipient.pem"
+          payload=$(sha256sum "$scratch/image.tar.gz" | cut -d' ' -f1)
+          encrypted=$(sha256sum "$output/image.cms" | cut -d' ' -f1)
+          jq -n --arg source "$source" --arg tree "$tree" --arg imageId "$id" --arg manifestDigest "$manifest" \
+            --arg compressedSha256 "$payload" --arg encryptedSha256 "$encrypted" --arg profileHash "$config" \
+            --arg deploymentId "$deploy_id" --arg tag "$tag" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg patchedNextConfig "$lab_source_patch" --arg workflowSha "$GITHUB_SHA" --arg originalDockerfile "$original_dockerfile" --arg patchedDockerfile "$patched_dockerfile" \
+            '{ $source,$tree,$imageId,$manifestDigest,$compressedSha256,$encryptedSha256,$profileHash,$deploymentId,$tag,$run,$attempt,$workflowSha,$patchedNextConfig,$originalDockerfile,$patchedDockerfile,platform:"linux/amd64",promotionEligible:false }' \
+            > "$output/receipt.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sealed-lab-${{ matrix.phase }}-${{ matrix.component }}
+          path: |
+            ${{ runner.temp }}/diis-lab-release/image.cms
+            ${{ runner.temp }}/diis-lab-release/receipt.json
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
