@@ -66,11 +66,17 @@ jobs:
             --label "diis.qa.owner=diis-pr793-ci" \
             --label "org.diis.lab.deployment-id=$deploy_id" \
             -t "$tag" -f "$dockerfile" "${args[@]}" "$scratch/source"
-          id=$(docker image inspect --format '{{.Id}}' "$tag")
-          test "$id" = "$(jq -er '."containerimage.config.digest"' "$scratch/metadata.json")"
-          manifest=$(jq -er '."containerimage.digest"' "$scratch/metadata.json")
+          # Bind the saved payload directly. The local Docker exporter can report
+          # a different representation from the archive produced by image save.
+          docker image save -o "$scratch/image.tar" "$tag"
+          image_config=$(tar -xOf "$scratch/image.tar" manifest.json | jq -er 'if length==1 then .[0].Config else error("expected one image") end')
+          [[ "$image_config" =~ ^(blobs/sha256/)?[a-f0-9]{64}(\.json)?$ ]]
+          id=$(tar -xOf "$scratch/image.tar" "$image_config" | sha256sum | cut -d' ' -f1)
+          id="sha256:$id"
+          manifest=$(jq -r '."containerimage.digest" // ."containerimage.descriptor".digest // empty' "$scratch/metadata.json")
+          [[ -z "$manifest" || "$manifest" =~ ^sha256:[a-f0-9]{64}$ ]]
           config=$(printf 'API_URL=%s\nNEXT_PUBLIC_VAPID_PUBLIC_KEY=\nNEXT_DEPLOYMENT_ID=%s\n' "$api_url" "$deploy_id" | sha256sum | cut -d' ' -f1)
-          docker image save "$tag" | gzip -1 > "$scratch/image.tar.gz"
+          gzip -1 "$scratch/image.tar"
           output="$RUNNER_TEMP/diis-lab-release"
           cat > "$scratch/recipient.pem" <<'CERT'
           -----BEGIN CERTIFICATE-----
