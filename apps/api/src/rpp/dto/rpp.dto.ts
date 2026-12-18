@@ -52,6 +52,7 @@ export const ModulAjarBodySchema = z.object({
 export type ModulAjarBody = z.infer<typeof ModulAjarBodySchema>;
 
 export const CreateRppSchema = z.object({
+  requestId: z.string().uuid().optional(),
   subject: z.string().trim().min(2).max(100),
   title: z.string().trim().min(3).max(255),
   content: z.string().trim().max(100_000).nullish(),
@@ -64,8 +65,15 @@ export const CreateRppSchema = z.object({
 });
 export type CreateRppDto = z.infer<typeof CreateRppSchema>;
 
-export const UpdateRppSchema = CreateRppSchema.omit({ submit: true }).partial();
+const RppVersion = z.string().datetime({ precision: 3 });
+
+export const UpdateRppSchema = CreateRppSchema.omit({ submit: true, requestId: true }).partial().extend({
+  expectedUpdatedAt: RppVersion.optional(),
+});
 export type UpdateRppDto = z.infer<typeof UpdateRppSchema>;
+
+export const SubmitRppSchema = z.object({ expectedUpdatedAt: RppVersion.optional() }).default({});
+export type SubmitRppDto = z.infer<typeof SubmitRppSchema>;
 
 export const ReviewRppSchema = z
   .object({

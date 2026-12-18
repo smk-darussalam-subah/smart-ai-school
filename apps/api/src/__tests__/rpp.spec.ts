@@ -12,13 +12,14 @@ import {
   BadRequestException, ConflictException, ForbiddenException,
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
+import { Prisma } from '@prisma/client';
 import { AuthUser } from '@smk/auth';
 import { RppController } from '../rpp/rpp.controller';
 import { RppService } from '../rpp/rpp.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { PermissionsService } from '../permissions/permissions.service';
 import { AcademicPeriodService } from '../academic-period/academic-period.service';
-import { ReviewRppSchema, CreateRppSchema } from '../rpp/dto/rpp.dto';
+import { ReviewRppSchema, CreateRppSchema, SubmitRppSchema, UpdateRppSchema } from '../rpp/dto/rpp.dto';
 
 const GURU: AuthUser = { keycloakId: 'kc-guru', username: 'guru1', roles: ['GURU'] } as AuthUser;
 const KS: AuthUser = { keycloakId: 'kc-ks', username: 'kepsek', roles: ['KEPALA_SEKOLAH'] } as AuthUser;
@@ -87,6 +88,56 @@ describe('RppService', () => {
     service = module.get(RppService);
   });
 
+  describe('versi draf Modul Ajar', () => {
+    const version = new Date('2026-12-18T01:02:03.004Z');
+
+    beforeEach(() => {
+      rppFindFirst.mockResolvedValue({
+        id: 'rpp-1', status: 'draft', subject: 'MTK', classId: 'class-1',
+        academicYear: '2026/2027', semester: 1, updatedAt: version,
+      });
+    });
+
+    it('uses the version in the conditional write and returns a newer token', async () => {
+      const nextVersion = new Date(version.getTime() + 1);
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(version.getTime());
+      try {
+        const apiReadback = { id: 'rpp-1', updatedAt: nextVersion };
+        rppFindUnique.mockResolvedValue(apiReadback);
+        await expect(service.update('rpp-1', {
+          title: 'Judul baru', expectedUpdatedAt: version.toISOString(),
+        }, GURU)).resolves.toBe(apiReadback);
+        expect(rppUpdateMany).toHaveBeenCalledWith({
+          where: { id: 'rpp-1', teacherId: 'teacher-1', status: 'draft', archivedAt: null, updatedAt: version },
+          data: { title: 'Judul baru', updatedAt: nextVersion },
+        });
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('rejects a stale token before touching the draft', async () => {
+      await expect(service.update('rpp-1', {
+        title: 'Judul usang', expectedUpdatedAt: new Date(version.getTime() - 1).toISOString(),
+      }, GURU)).rejects.toMatchObject({ status: 409, response: { code: 'RPP_VERSION_CONFLICT' } });
+      expect(rppUpdateMany).not.toHaveBeenCalled();
+    });
+
+    it('rejects a race after the initial read without adopting another write', async () => {
+      rppUpdateMany.mockResolvedValue({ count: 0 });
+      await expect(service.update('rpp-1', {
+        title: 'Judul usang', expectedUpdatedAt: version.toISOString(),
+      }, GURU)).rejects.toMatchObject({ status: 409, response: { code: 'RPP_VERSION_CONFLICT' } });
+      expect(rppFindUnique).not.toHaveBeenCalled();
+    });
+
+    it('supports existing clients and rejects invalid supplied tokens', () => {
+      expect(UpdateRppSchema.safeParse({ title: 'Modul' }).success).toBe(true);
+      expect(UpdateRppSchema.safeParse({ expectedUpdatedAt: version.toISOString() }).success).toBe(true);
+      expect(UpdateRppSchema.safeParse({ expectedUpdatedAt: 'invalid token' }).success).toBe(false);
+    });
+  });
+
   it('create tanpa content & fileUrl → BadRequest', async () => {
     await expect(service.create({
       subject: 'MTK', title: 'Bab 1', academicYear: '2026/2027', semester: 1, submit: false,
@@ -109,6 +160,52 @@ describe('RppService', () => {
       classId: 'class-1', body: { cp: 'CP X', tp: ['TP 1.1'] },
     }, GURU);
     expect(rppCreate.mock.calls[0][0].data.body).toEqual({ cp: 'CP X', tp: ['TP 1.1'] });
+  });
+
+  describe('retry pembuatan Modul Ajar', () => {
+    const requestId = 'ba6eed99-e3f6-4dd0-8cdc-5f9130e84ef0';
+    const data = {
+      subject: 'MTK', title: 'Modul', body: { cp: 'CP X', tp: ['TP 1'] },
+      classId: 'class-1', academicYear: '2026/2027', semester: 1, submit: false, requestId,
+    };
+    const existing = {
+      id: requestId, teacherId: 'teacher-1', classId: data.classId, subject: data.subject, title: data.title,
+      body: { tp: ['TP 1'], cp: 'CP X' }, content: null, fileUrl: null,
+      academicYear: data.academicYear, semester: 1, status: 'draft',
+    };
+
+    it('uses the request UUID as the primary key of the first create', async () => {
+      await service.create(data, GURU);
+      expect(rppCreate).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ id: requestId, status: 'draft' }),
+      }));
+    });
+
+    it('returns the existing row after an identical create retry', async () => {
+      rppCreate.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError('Duplicate', {
+        code: 'P2002', clientVersion: '5.22.0',
+      }));
+      rppFindFirst.mockResolvedValueOnce(existing);
+      await expect(service.create(data, GURU)).resolves.toEqual(existing);
+      expect(rppFindFirst).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: requestId, teacherId: 'teacher-1', archivedAt: null },
+      }));
+      expect(rppUpdateMany).not.toHaveBeenCalled();
+    });
+
+    it.each([null, { ...existing, body: { cp: 'Bukti telah berubah' } }, { ...existing, status: 'submitted' }])(
+      'does not adopt a missing, changed, or submitted row after a create collision',
+      async (row) => {
+        rppCreate.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError('Duplicate', {
+          code: 'P2002', clientVersion: '5.22.0',
+        }));
+        rppFindFirst.mockResolvedValueOnce(row);
+        await expect(service.create(data, GURU)).rejects.toMatchObject({
+          status: 409, response: { code: 'RPP_VERSION_CONFLICT' },
+        });
+        expect(rppUpdateMany).not.toHaveBeenCalled();
+      },
+    );
   });
 
   it('findAll GURU → teacherId dipaksa milik sendiri DI QUERY (filter teacherId diabaikan)', async () => {
@@ -149,13 +246,50 @@ describe('RppService', () => {
     await expect(service.update('rpp-1', { title: 'X' }, GURU)).rejects.toThrow(ConflictException);
   });
 
-  it('submit: revision → submitted (siklus revisi); approved → 409', async () => {
-    rppFindFirst.mockResolvedValue({ id: 'rpp-1', status: 'revision', content: 'isi', fileUrl: null });
-    await service.submit('rpp-1', GURU);
-    expect(rppUpdateMany.mock.calls[0][0].data.status).toBe('submitted');
+  describe('pengajuan versi Modul Ajar', () => {
+    const updatedAt = new Date('2026-12-18T01:02:03.004Z');
+    const request = { expectedUpdatedAt: updatedAt.toISOString() };
 
-    rppFindFirst.mockResolvedValue({ id: 'rpp-1', status: 'approved', content: 'isi', fileUrl: null });
-    await expect(service.submit('rpp-1', GURU)).rejects.toThrow(ConflictException);
+    beforeEach(() => {
+      rppFindFirst.mockResolvedValue({ id: 'rpp-1', status: 'revision', content: 'isi', fileUrl: null, updatedAt });
+    });
+
+    it('submits the matching revision with an atomic version condition', async () => {
+      await service.submit('rpp-1', request, GURU);
+      expect(rppUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: 'rpp-1', teacherId: 'teacher-1', status: 'revision', archivedAt: null, updatedAt },
+        data: expect.objectContaining({ status: 'submitted' }),
+      }));
+      expect(rppFindUnique).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects approved modules', async () => {
+      rppFindFirst.mockResolvedValue({ id: 'rpp-1', status: 'approved', updatedAt });
+      await expect(service.submit('rpp-1', request, GURU)).rejects.toThrow(ConflictException);
+      expect(rppUpdateMany).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['missing', undefined],
+      ['stale', new Date(updatedAt.getTime() - 1).toISOString()],
+    ])('rejects a %s version without writing', async (_reason, expectedUpdatedAt) => {
+      await expect(service.submit('rpp-1', { expectedUpdatedAt }, GURU))
+        .rejects.toMatchObject({ status: 409, response: { code: 'RPP_VERSION_CONFLICT' } });
+      expect(rppUpdateMany).not.toHaveBeenCalled();
+    });
+
+    it('rejects a change after reading the revision without returning another revision', async () => {
+      rppUpdateMany.mockResolvedValue({ count: 0 });
+      await expect(service.submit('rpp-1', request, GURU))
+        .rejects.toMatchObject({ status: 409, response: { code: 'RPP_VERSION_CONFLICT' } });
+      expect(rppFindUnique).not.toHaveBeenCalled();
+    });
+
+    it('validates submitted version tokens and accepts an empty legacy payload for a typed conflict', () => {
+      expect(SubmitRppSchema.parse(undefined)).toEqual({});
+      expect(SubmitRppSchema.safeParse(request).success).toBe(true);
+      expect(SubmitRppSchema.safeParse({ expectedUpdatedAt: 'invalid token' }).success).toBe(false);
+    });
   });
 
   it('review final hanya dari rekomendasi kurikulum; jejak reviewer terisi', async () => {
