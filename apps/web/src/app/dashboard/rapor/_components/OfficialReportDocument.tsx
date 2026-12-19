@@ -8,12 +8,14 @@ const date = new Intl.DateTimeFormat('id-ID', { day: 'numeric', month: 'long', y
 
 function signingPlaceForDisplay(value?: string | null, issuedDate?: string | null) {
   const place = value?.trim();
-  if (!place || !issuedDate) return place;
+  if (!place || !issuedDate) return { place };
   // Older documents stored "place, date" in the place field.
-  const separator = place.lastIndexOf(',');
-  return separator >= 0 && place.slice(separator + 1).trim() === issuedDate
-    ? place.slice(0, separator).trim()
-    : place;
+  const datedPlace = /^(.*),\s*(\d{1,2}\s+\p{L}+\s+\d{4})$/u.exec(place);
+  if (!datedPlace) return { place };
+  const [, location, legacyDate] = datedPlace;
+  return legacyDate?.replace(/\s+/g, ' ') === issuedDate
+    ? { place: location?.trim() }
+    : { separateSigningPlace: place };
 }
 
 export function schoolLogo(value?: string | null) {
@@ -46,7 +48,7 @@ export default function OfficialReportDocument({ data, studentId }: { data: Offi
   const official = data.snapshotStatus === 'distributed' || data.snapshotStatus === 'published';
   const issuedAt = official && approval.approvedAt && Number.isFinite(Date.parse(approval.approvedAt)) ? approval.approvedAt : null;
   const issuedDate = issuedAt ? date.format(new Date(issuedAt)) : null;
-  const signingPlace = signingPlaceForDisplay(document?.signingPlace, issuedDate);
+  const { place: signingPlace, separateSigningPlace } = signingPlaceForDisplay(document?.signingPlace, issuedDate);
   const identities = [
     ['Nama peserta didik', identity.studentName], ['Rombel', approval.className],
     ['NIS', identity.nis], ['NISN', document?.nisn],
@@ -119,6 +121,7 @@ export default function OfficialReportDocument({ data, studentId }: { data: Offi
     <footer className={styles.sign} aria-label="Tanda tangan rapor">
       {official && <p className={styles.issuedDate}>
         {issuedAt ? <>
+          {separateSigningPlace && <span>{separateSigningPlace} · </span>}
           Tanggal terbit: {signingPlace && <span>{signingPlace}, </span>}
           <time dateTime={issuedAt}>{issuedDate}</time>
         </> : <>{signingPlace && <span>{signingPlace} · </span>}Tanggal terbit belum tercatat</>}
