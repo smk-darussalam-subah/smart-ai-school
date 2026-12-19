@@ -5,6 +5,17 @@ import { reportAverage } from './report-score';
 
 const number = new Intl.NumberFormat('id-ID', { maximumFractionDigits: 1 });
 const date = new Intl.DateTimeFormat('id-ID', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Asia/Jakarta' });
+
+function signingPlaceForDisplay(value?: string | null, issuedDate?: string | null) {
+  const place = value?.trim();
+  if (!place || !issuedDate) return place;
+  // Older documents stored "place, date" in the place field.
+  const separator = place.lastIndexOf(',');
+  return separator >= 0 && place.slice(separator + 1).trim() === issuedDate
+    ? place.slice(0, separator).trim()
+    : place;
+}
+
 export function schoolLogo(value?: string | null) {
   if (!value) return null;
   if (/^\/(?![\\/])[\w./%-]+$/.test(value)) return value;
@@ -34,6 +45,8 @@ export default function OfficialReportDocument({ data, studentId }: { data: Offi
   const average = reportAverage(grades.map(grade => grade.score));
   const official = data.snapshotStatus === 'distributed' || data.snapshotStatus === 'published';
   const issuedAt = official && approval.approvedAt && Number.isFinite(Date.parse(approval.approvedAt)) ? approval.approvedAt : null;
+  const issuedDate = issuedAt ? date.format(new Date(issuedAt)) : null;
+  const signingPlace = signingPlaceForDisplay(document?.signingPlace, issuedDate);
   const identities = [
     ['Nama peserta didik', identity.studentName], ['Rombel', approval.className],
     ['NIS', identity.nis], ['NISN', document?.nisn],
@@ -105,8 +118,10 @@ export default function OfficialReportDocument({ data, studentId }: { data: Offi
     {data.notes && <section className={styles.section}><h3>Catatan Wali Kelas</h3><p className={styles.notes}>{data.notes}</p></section>}
     <footer className={styles.sign} aria-label="Tanda tangan rapor">
       {official && <p className={styles.issuedDate}>
-        {document?.signingPlace && <span>{document.signingPlace} · </span>}
-        {issuedAt ? <time dateTime={issuedAt}>Tanggal terbit {date.format(new Date(issuedAt))}</time> : 'Tanggal terbit belum tercatat'}
+        {issuedAt ? <>
+          Tanggal terbit: {signingPlace && <span>{signingPlace}, </span>}
+          <time dateTime={issuedAt}>{issuedDate}</time>
+        </> : <>{signingPlace && <span>{signingPlace} · </span>}Tanggal terbit belum tercatat</>}
       </p>}
       <div className={styles.signers}>
         <div><span>Orang Tua/Wali</span><strong>{document?.parentName || 'Belum tersedia'}</strong></div>
