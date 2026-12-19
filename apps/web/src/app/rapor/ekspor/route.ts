@@ -19,6 +19,8 @@ const active = new Set<string>();
 let admission: Promise<unknown> = Promise.resolve();
 let cleanup: ReturnType<typeof setInterval> | undefined;
 const headers = { 'Cache-Control': 'private, no-store' };
+// Re-render stored PDF parts and ZIPs when the printed document format changes.
+const reportExportFormatVersion = 2;
 const status = (job: ReportExportJob, id: string) => ({ id, state: job.state, complete: job.complete, total: job.total });
 const reply = (message: string, status: number) => Response.json({ message }, { status, headers });
 
@@ -43,7 +45,7 @@ async function authorize(request: NextRequest) {
   const token = session.accessToken;
   const load = () => apiFetchResult<Roster>('/report-cards/export/roster', token, { classId, academicYear: year, semester });
   const hash = (roster: Roster) => createHash('sha256')
-    .update(JSON.stringify([actorId, classId, year, semester, roster.reports])).digest('hex');
+    .update(JSON.stringify([reportExportFormatVersion, actorId, classId, year, semester, roster.reports])).digest('hex');
   const roster = await load();
   if (roster.status !== 'success') return { error: reply('Ekspor belum tersedia. Periksa izin dan kelengkapan rombel.',
     roster.httpStatus ?? 503) } as const;
