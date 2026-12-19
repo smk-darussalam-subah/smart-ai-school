@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""Own staging application admission, image pairing and rollback. Shared ingress is read-only."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+STATE = Path.home() / ".local/state/diis-staging-pair"
+GATE = STATE / "gate"
+ACTIVE = GATE / "active"
+JOURNAL = STATE / "journal.json"
+PREVIOUS = STATE / "previous.json"
+GATE_CONTAINER = "smk-staging-pair-gate"
+NETWORK = "smk-staging-net"
+SHA = re.compile(r"[0-9a-f]{40}")
+KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,35}-[ab]")
+IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
+SERVICES = ("api", "web")
+
+
+class RolloutError(Exception):
+    pass
+
+
+OPERATION_ERRORS = (RolloutError, OSError, ValueError, KeyError, subprocess.TimeoutExpired)
+
+
+def require(value, reason):
+    if not value:
+        raise RolloutError(reason)
+
+
+def command(*args, env=None, timeout=75):
+    # Child output is captured because Compose can include resolved credentials.
+    result = subprocess.run(args, env=env, cwd=ROOT / "infrastructure/docker",
+                            capture_output=True, text=True, timeout=timeout)
+    require(result.returncode == 0, f"command-failed-{args[0]}-{result.returncode}")
+    return result.stdout.strip()
+
+
+def inspect(*args):
+    return json.loads(command("docker", *args))[0]
+
+
+def hash_bytes(value):
+    return hashlib.sha256(value).hexdigest()
+
+
+def sync(directory):
+    with contextlib.ExitStack() as stack:
+        fd = os.open(directory, os.O_DIRECTORY)
+        stack.callback(os.close, fd)
+        os.fsync(fd)
+
+
+def atomic_json(path, value):
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".tmp-pair-")
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump(value, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        sync(path.parent)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        raise RolloutError("invalid-staging-state") from error
+
+
+def release(revision, key, slot):
+    require(SHA.fullmatch(revision) and KEY.fullmatch(key)
+            and slot in {"a", "b"} and key.endswith("-" + slot), "invalid-release-identity")
+    return {"revision": revision, "key": key, "slot": slot}
+
+
+def validate_record(pair, *, pinned=True):
+    release(pair["revision"], pair["key"], pair["slot"])
+    require(all(IMAGE.fullmatch(pair["images"].get(component, "")) for component in (*SERVICES, "migrate")),
+            "invalid-pair-image-receipt")
+    if pinned:
+        require(all(re.fullmatch(r"[0-9a-f]{64}", pair.get("containers", {}).get(component, ""))
+                    for component in SERVICES), "invalid-pair-container-receipt")
+
+def project(pair):
+    return f"smk-staging-pair-{pair['slot']}"
+
+
+def name(pair, service):
+    return f"{project(pair)}-{service}"
+
+
+def route(pair, service):
+    return f"smk-staging-pair-{pair['key']}-{service}"
+
+
+def asset(pair, service):
+    return f"diis-staging-pair-{service}:{pair['key']}"
+
+
+def gateway():
+    require(STATE.is_dir() and STATE.resolve() == STATE
+            and STATE.stat().st_uid == os.geteuid() and not STATE.stat().st_mode & 0o077
+            and GATE.is_dir() and GATE.resolve() == GATE and GATE.stat().st_uid == os.geteuid(),
+            "staging-gate-state-not-provisioned")
+    obj = inspect("container", "inspect", GATE_CONTAINER)
+    require(obj["State"]["Running"] and obj["Config"]["Labels"].get("org.diis.staging.gate") == "1",
+            "staging-gate-not-running")
+    networks = obj["NetworkSettings"]["Networks"]
+    require(set(networks) == {NETWORK} and {"smk-staging-api", "smk-staging-web"}
+            <= set(networks[NETWORK]["Aliases"]), "staging-gate-network-mismatch")
+    require(any(m["Type"] == "bind" and m["Source"] == str(GATE) and not m["RW"]
+                and m["Destination"] == "/var/lib/diis-staging-pair" for m in obj["Mounts"]),
+            "staging-gate-state-not-read-only")
+    config = ROOT / "infrastructure/deploy/staging-pair-gate.conf"
+    active_config = command("docker", "exec", GATE_CONTAINER, "cat", "/etc/nginx/nginx.conf")
+    require(hash_bytes(active_config.encode()) == hash_bytes(config.read_text().strip().encode()),
+            "staging-gate-config-drift")
+    # Their DNS names belong to the gateway after explicit staging-only commissioning.
+    found = command("docker", "ps", "--format", "{{.Names}}")
+    require(not {"smk-staging-api", "smk-staging-web"}.intersection(found.splitlines()),
+            "legacy-staging-listeners-still-active")
+
+
+def active_pair():
+    path = Path(os.readlink(ACTIVE)) if ACTIVE.is_symlink() else Path()
+    require(len(path.parts) == 2 and path.parts[0] == "releases" and KEY.fullmatch(path.name),
+            "active-pair-missing")
+    pair = read_json(STATE / f"{path.name}.json")
+    require(pair["key"] == path.name, "active-pair-record-mismatch")
+    validate_record(pair)
+    return pair
+
+
+def image_ids(pair):
+    images = {}
+    for service in (*SERVICES, "migrate"):
+        obj = inspect("image", "inspect", asset(pair, service))
+        require(IMAGE.fullmatch(obj["Id"]), "invalid-image-digest")
+        if service != "migrate":
+            labels = obj["Config"]["Labels"] or {}
+            require(labels.get("org.diis.staging.release") == pair["key"]
+                    and labels.get("org.opencontainers.image.revision") == pair["revision"],
+                    "built-image-source-mismatch")
+        images[service] = obj["Id"]
+    return images
+
+
+def service_info(pair, service, require_running=True):
+    obj = inspect("container", "inspect", name(pair, service))
+    nets = obj["NetworkSettings"]["Networks"]
+    require(obj["Image"] == pair["images"][service]
+            and obj["Config"]["Labels"].get("com.docker.compose.project") == project(pair)
+            and route(pair, service) in nets[NETWORK]["Aliases"]
+            and not any((obj["HostConfig"]["PortBindings"] or {}).values()), "pair-container-binding-mismatch")
+    if "containers" in pair:
+        require(obj["Id"] == pair["containers"][service], "pair-container-id-drift")
+    if require_running:
+        require(obj["State"]["Running"], "pair-container-not-running")
+    return obj
+
+
+def wait_service(container, code):
+    for _ in range(35):
+        probe = subprocess.run(["docker", "exec", container, "node", "-e", code],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        if probe.returncode == 0:
+            return
+        time.sleep(2)
+    raise RolloutError("pair-health-timeout")
+
+
+API_HEALTH = """fetch('http://127.0.0.1:3001/health',{signal:AbortSignal.timeout(2500)})
+.then(async r=>process.exit(r.ok&&(await r.json()).info?.database?.status==='up'?0:1))
+.catch(()=>process.exit(1))"""
+
+
+def verify_pair(pair):
+    containers = {service: service_info(pair, service)["Id"] for service in SERVICES}
+    wait_service(name(pair, "api"), API_HEALTH)
+    url = f"http://{route(pair, 'api')}:3001"
+    require(command("docker", "exec", name(pair, "web"), "printenv", "API_URL") == url,
+            "web-api-pair-url-mismatch")
+    key = json.dumps(pair["key"])
+    wait_service(name(pair, "web"), f"""fetch('http://127.0.0.1:3000/login',{{signal:AbortSignal.timeout(2500)}})
+.then(async r=>process.exit(r.ok&&(await r.text()).includes('data-dpl-id="'+{key}+'"')?0:1))
+.catch(()=>process.exit(1))""")
+    return containers
+
+
+def hold():
+    ACTIVE.unlink(missing_ok=True)
+    sync(GATE)
+
+
+def admit(pair):
+    verify_pair(pair)
+    folder = GATE / "releases" / pair["key"]
+    folder.mkdir(mode=0o755, exist_ok=True)
+    folder.chmod(0o755)
+    for marker in (folder / pair["slot"], folder / ("version-" + pair["key"])):
+        marker.touch(mode=0o644)
+        marker.chmod(0o644)
+    sync(folder)
+    atomic_json(STATE / f"{pair['key']}.json", pair)
+    # The gateway never sees a half-written selection. Interrupted transitions remain held.
+    temporary = GATE / f".active-{os.getpid()}"
+    try:
+        temporary.symlink_to(f"releases/{pair['key']}")
+        os.replace(temporary, ACTIVE)
+        sync(GATE)
+    finally:
+        temporary.unlink(missing_ok=True)
+    print(f"STAGING_PAIR_ACTIVE release={pair['key']} slot={pair['slot']}", flush=True)
+
+
+def compose(pair, operation, *args):
+    env = os.environ | {
+        "DIIS_STAGING_SLOT": pair["slot"], "DIIS_STAGING_RELEASE": pair["key"],
+        "DIIS_STAGING_REVISION": pair["revision"],
+        "PG_BACKUP_IMAGE": "registry.invalid/diis/backup-unselected:never",
+    }
+    urls = command("python3", str(ROOT / "infrastructure/deploy/staging-db-environment.py"),
+                   ".env.staging", operation).splitlines()
+    require(len(urls) == (2 if operation == "migrate" else 1), "staging-db-binding")
+    env.update(STAGING_DATABASE_URL=urls[0], STAGING_MIGRATION_DATABASE_URL=urls[1] if len(urls) == 2 else "")
+    command("docker", "compose", "-p", project(pair), "-f", "docker-compose.yml",
+            "-f", "docker-compose.staging.yml", "-f", "docker-compose.staging-pair.yml",
+            "--env-file", ".env.staging", *args, env=env, timeout=1000 if operation == "build" else 150)
+
+
+def stop_pair(pair, partial=False):
+    # Stop Web before API so actions admitted before the fence still meet their original API.
+    running = set(command("docker", "ps", "--format", "{{.Names}}").splitlines())
+    for service in reversed(SERVICES):
+        if partial and name(pair, service) not in running:
+            continue
+        obj = service_info(pair, service, require_running=False)
+        if obj["State"]["Running"]:
+            command("docker", "stop", "--time", "30", obj["Id"], timeout=40)
+
+
+def discard_replaced_previous(candidate):
+    if not PREVIOUS.exists():
+        return
+    retained = read_json(PREVIOUS)
+    if retained["slot"] != candidate["slot"]:
+        return
+    validate_record(retained)
+    # A failed deploy can replace just one container of the prior rollback pair.
+    # Only discard it when a successful Docker inventory confirms the replacement.
+    try:
+        inventory = command("docker", "ps", "--all", "--no-trunc", "--format", "{{.Names}} {{.ID}}")
+    except (RolloutError, OSError, subprocess.TimeoutExpired):
+        print(f"STAGING_PAIR_PREVIOUS_CHECK_DEFERRED release={retained['key']}", flush=True)
+        return
+    expected = {f"{name(retained, service)} {retained['containers'][service]}" for service in SERVICES}
+    if not expected.issubset(inventory.splitlines()):
+        PREVIOUS.unlink()
+        print(f"STAGING_PAIR_PREVIOUS_INVALIDATED release={retained['key']}", flush=True)
+
+
+def rollback_target(pair):
+    try:
+        validate_record(pair)
+        return [service_info(pair, service, require_running=False) for service in SERVICES]
+    except OPERATION_ERRORS:
+        raise RolloutError("rollback-target-unavailable") from None
+
+
+def switch_pair(target, outgoing, containers):
+    hold()
+    stop_pair(outgoing, partial=True)
+    for obj in containers:
+        if not obj["State"]["Running"]:
+            command("docker", "start", obj["Id"])
+    admit(target)
+
+
+def finish_recovery():
+    JOURNAL.unlink()
+    sync(STATE)
+
+
+def restore(previous, candidate):
+    containers = rollback_target(previous)
+    validate_record(candidate, pinned="containers" in candidate)
+    switch_pair(previous, candidate, containers)
+    discard_replaced_previous(candidate)
+    finish_recovery()
+
+
+def rollback(target, current, *, restore_active=False):
+    validate_record(current)
+    if not restore_active:
+        containers = rollback_target(target)
+        journal = {"previous": target, "candidate": current, "manual": True}
+        if not JOURNAL.exists():
+            atomic_json(JOURNAL, journal)
+        try:
+            switch_pair(target, current, containers)
+        except OPERATION_ERRORS:
+            # During recovery, retry the formerly active pair even if the
+            # process stops before it can bring that pair back.
+            atomic_json(JOURNAL, journal | {"restoreActive": True})
+        else:
+            atomic_json(PREVIOUS, current)
+            finish_recovery()
+            return
+    try:
+        switch_pair(current, target, rollback_target(current))
+        # The interrupted rollback may already have written its inverse receipt.
+        atomic_json(PREVIOUS, target)
+    except OPERATION_ERRORS:
+        raise RolloutError("rollback-active-pair-recovery-required") from None
+    finish_recovery()
+    if not restore_active:
+        raise RolloutError("rollback-failed-active-pair-restored") from None
+
+
+def assert_same_migrations(previous, revision):
+    old = command("git", "rev-parse", previous["revision"] + ":packages/database/prisma/migrations")
+    new = command("git", "rev-parse", revision + ":packages/database/prisma/migrations")
+    require(old == new, "migration-change-needs-a-compatible-rollback")
+
+
+def rollout(revision, run, attempt, postcheck):
+    require(re.fullmatch(r"[1-9][0-9]{0,14}", run) and re.fullmatch(r"[1-9][0-9]{0,3}", attempt),
+            "invalid-run-identity")
+    require(command("git", "rev-parse", "HEAD") == revision, "checkout-sha-mismatch")
+    previous = active_pair()
+    verify_pair(previous)
+    assert_same_migrations(previous, revision)
+    slot = "b" if previous["slot"] == "a" else "a"
+    candidate = release(revision, f"{revision[:12]}-{run}-{attempt}-{slot}", slot)
+    require(not (STATE / f"{candidate['key']}.json").exists()
+            and not (GATE / "releases" / candidate["key"]).exists(), "staging-release-already-used")
+    running = set(command("docker", "ps", "--format", "{{.Names}}").splitlines())
+    require(not any(name(candidate, service) in running for service in SERVICES), "inactive-pair-is-running")
+    compose(candidate, "build", "build", "--no-cache", "api", "web", "api-migrate")
+    candidate["images"] = image_ids(candidate)
+    atomic_json(JOURNAL, {"previous": previous, "candidate": candidate})
+    try:
+        hold()
+        stop_pair(previous)
+        # Refuse to apply a pending migration in an image whose rollback is expected to be app-only.
+        compose(candidate, "migrate", "--profile", "migrate", "run", "--rm", "--no-deps",
+                "--entrypoint", "sh", "api-migrate", "-ceu",
+                "cd /app/packages/database; exec /app/node_modules/.bin/prisma migrate status")
+        require(image_ids(candidate) == candidate["images"], "candidate-image-drift")
+        compose(candidate, "deploy", "up", "-d", "--no-deps", "--no-build", "--pull", "never", "api")
+        service_info(candidate, "api")
+        wait_service(name(candidate, "api"), API_HEALTH)
+        require(image_ids(candidate) == candidate["images"], "candidate-image-drift")
+        compose(candidate, "deploy", "up", "-d", "--no-deps", "--no-build", "--pull", "never", "web")
+        candidate["containers"] = verify_pair(candidate)
+        atomic_json(JOURNAL, {"previous": previous, "candidate": candidate})
+        admit(candidate)
+        command("bash", str(ROOT / "infrastructure/deploy/diis-shared-ingress.sh"),
+                "post-staging", *postcheck, timeout=110)
+    except BaseException:
+        restore(previous, candidate)
+        raise
+    atomic_json(PREVIOUS, previous)
+    JOURNAL.unlink()
+    sync(STATE)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parsers = parser.add_subparsers(dest="mode", required=True)
+    parsers.add_parser("preflight")
+    deploy = parsers.add_parser("rollout")
+    for value in ("revision", "run", "attempt", "authority_sha", "authority_tree", "authority_digest", "authority_file"):
+        deploy.add_argument(value)
+    parsers.add_parser("recover")
+    parsers.add_parser("rollback")
+    initialize = parsers.add_parser("register")
+    for value in ("revision", "key", "slot"):
+        initialize.add_argument(value)
+    args = parser.parse_args()
+    gateway()
+    with (STATE / "pair.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.mode == "recover":
+            if not JOURNAL.exists():
+                print("STAGING_PAIR_RECOVERY_NOT_REQUIRED", flush=True)
+                return
+            journal = read_json(JOURNAL)
+            if journal.get("manual") is True:
+                rollback(journal["previous"], journal["candidate"], restore_active=journal.get("restoreActive") is True)
+            else:
+                restore(journal["previous"], journal["candidate"])
+            return
+        require(not JOURNAL.exists(), "interrupted-rollout-requires-recovery")
+        if args.mode == "register":
+            require(not ACTIVE.is_symlink() and not ACTIVE.exists() and not PREVIOUS.exists(), "staging-gate-already-initialized")
+            pair = release(args.revision, args.key, args.slot)
+            pair["images"] = image_ids(pair)
+            pair["containers"] = verify_pair(pair)
+            admit(pair)
+        elif args.mode == "preflight":
+            verify_pair(active_pair())
+        elif args.mode == "rollout":
+            rollout(args.revision, args.run, args.attempt, (
+                args.authority_sha, args.authority_tree, args.authority_digest, args.authority_file,
+            ))
+        else:
+            current = active_pair()
+            require(PREVIOUS.is_file(), "rollback-target-unavailable")
+            previous = read_json(PREVIOUS)
+            assert_same_migrations(previous, current["revision"])
+            rollback(previous, current)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except OPERATION_ERRORS as error:
+        reason = str(error) if isinstance(error, RolloutError) else type(error).__name__
+        raise SystemExit(f"STAGING_PAIR_BLOCKED reason={reason}") from None
