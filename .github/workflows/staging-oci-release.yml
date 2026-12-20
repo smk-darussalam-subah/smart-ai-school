@@ -90,11 +90,12 @@ jobs:
       REQUESTED_BUILD: ${{ github.run_id }}
       APPROVAL_SHA: ${{ vars.DIIS_STAGING_OCI_PUBLICATION_APPROVAL_SHA256 }}
       PUBLICATION_APPROVAL: ${{ vars.DIIS_STAGING_OCI_PUBLICATION_APPROVAL_JSON }}
-      STAGING_ARCHIVES: ${{ runner.temp }}/diis-staging-oci
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Set staging archive directory
+        run: printf "STAGING_ARCHIVES=%s/diis-staging-oci\n" "${RUNNER_TEMP:?}" >> "${GITHUB_ENV:?}"
       - name: Validate staging approval and source run before downloading
         run: python3 -B infrastructure/deploy/staging-oci-publication.py preflight
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
