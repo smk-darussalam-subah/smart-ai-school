@@ -101,6 +101,7 @@ class StagingPairTests(unittest.TestCase):
                 "atomic_json": journal, "hold": hold, "restore": restore, "admit": admit,
                 "stop_pair": lambda _: events.append(("stop-old",)), "service_info": lambda *_: {},
                 "wait_service": lambda *_: events.append(("api-ready",)),
+                "retain_web": lambda _: None, "prune_retained_web": lambda _: None,
             }.items():
                 stack.enter_context(patch.object(pair, symbol, side_effect=implementation))
             if fail_at:
@@ -184,6 +185,9 @@ class StagingPairRollbackTests(unittest.TestCase):
             return self.revision
         if args[:2] == ("git", "rev-parse"):
             return "same-migration-tree"
+        if args[:4] == ("docker", "ps", "--all", "--filter"):
+            return "\n".join(obj["Config"]["Labels"]["org.diis.staging.retained"]
+                             for obj in self.registry.values() if "org.diis.staging.retained" in obj["Config"]["Labels"])
         if args[:3] == ("docker", "ps", "--all"):
             return "\n".join(f"{name} {obj['Id']}" for name, obj in self.registry.items())
         if args[:2] == ("docker", "ps"):
@@ -192,6 +196,9 @@ class StagingPairRollbackTests(unittest.TestCase):
             if args[3] not in self.registry:
                 raise pair.RolloutError("fixture-container-missing")
             return json.dumps([self.registry[args[3]]])
+        if args[:3] == ("docker", "image", "inspect"):
+            key = args[3].rsplit(":", 1)[-1]
+            return json.dumps([{"Id": self.images({"key": key})["web"]}])
         if args[:2] == ("docker", "exec"):
             return self.registry[args[2]]["api_url"]
         if args[:2] in {("docker", "stop"), ("docker", "start")}:
@@ -201,11 +208,28 @@ class StagingPairRollbackTests(unittest.TestCase):
                 raise self.start_failures[name]
             obj["State"]["Running"] = args[1] == "start"
             return ""
+        if args[:3] == ("docker", "rm", "--force"):
+            name = next(n for n, obj in self.registry.items() if obj["Id"] == args[3])
+            self.assertTrue(name.startswith("smk-staging-retained-"))
+            del self.registry[name]
+            return ""
         if args[0] == "bash" and args[2] == "post-staging":
             return ""
         raise AssertionError(args)
 
-    def compose(self, record, operation, *args):
+    def compose(self, record, operation, *args, retained=False):
+        if retained:
+            self.assertEqual(args, ("up", "-d", "--no-deps", "--no-build", "--pull", "never", "web"))
+            project = pair.retained_project(record["key"])
+            container = project + "-web"
+            self.registry[container] = {
+                "Id": self.pin(container), "Image": record["images"]["web"], "State": {"Running": True},
+                "Config": {"Labels": {"com.docker.compose.project": project, "com.docker.compose.service": "web",
+                                      "org.diis.staging.retained": record["key"]}},
+                "NetworkSettings": {"Networks": {pair.NETWORK: {"Aliases": [container]}}},
+                "HostConfig": {"PortBindings": {}}, "api_url": pair.RETAINED_API_URL,
+            }
+            return
         if operation != "build":
             self.assertFalse(pair.ACTIVE.exists())
         if operation == "migrate" and self.failure == "before-slot-reuse":
@@ -234,9 +258,18 @@ class StagingPairRollbackTests(unittest.TestCase):
 
     def assert_serves(self, record):
         self.assertEqual(pair.active_pair(), record)
-        self.assertEqual(self.command("docker", "ps").splitlines(),
-                         [pair.name(record, service) for service in pair.SERVICES])
+        live_pair = [name for name in self.command("docker", "ps").splitlines()
+                     if not name.startswith("smk-staging-retained-")]
+        self.assertEqual(live_pair, [pair.name(record, service) for service in pair.SERVICES])
         self.assertFalse(pair.JOURNAL.exists())
+
+    def assert_retained(self, *records):
+        keys = {record["key"] for record in records}
+        self.assertEqual({item.name for item in (pair.GATE / "retained").iterdir()}, keys)
+        self.assertEqual({name for name in self.registry if name.startswith("smk-staging-retained-")},
+                         {pair.retained_project(key) + "-web" for key in keys})
+        for record in records:
+            self.assertEqual(pair.retained_web_info(record["key"])["Image"], record["images"]["web"])
 
     def test_failed_third_release_invalidates_replaced_pair_and_keeps_b_serving(self):
         self.failure = "web-start"
@@ -271,14 +304,48 @@ class StagingPairRollbackTests(unittest.TestCase):
         self.assert_serves(self.a)
 
     def test_successful_third_release_can_roll_back_and_reactivate(self):
+        self.assert_retained(self.a)
         c = self.rollout("c", "12346")
         self.assert_serves(c)
+        self.assert_retained(self.a, self.b)
         self.assertEqual(pair.read_json(pair.PREVIOUS), self.b)
         self.cli("rollback")
         self.assert_serves(self.b)
+        self.assert_retained(self.a, c)
         self.assertEqual(pair.read_json(pair.PREVIOUS), c)
         self.cli("rollback")
         self.assert_serves(c)
+        self.assert_retained(self.a, self.b)
+
+    def test_retention_keeps_only_two_retired_web_builds(self):
+        c = self.rollout("c", "12346")
+        d = self.rollout("d", "12347")
+        self.assert_serves(d)
+        self.assert_retained(self.b, c)
+
+    def test_retained_web_readiness_failure_stops_before_taking_active_pair_offline(self):
+        self.unhealthy.add(pair.retained_project(self.b["key"]) + "-web")
+        self.container_actions.clear()
+        with self.assertRaisesRegex(pair.RolloutError, "pair-health-timeout"):
+            self.rollout("c", "12346")
+        self.assertEqual(self.container_actions, [])
+        self.assert_serves(self.b)
+        self.assertFalse((pair.GATE / "retained" / self.b["key"]).exists())
+
+    def test_manual_rollback_proceeds_when_the_outgoing_retained_web_cannot_start(self):
+        self.unhealthy.add(pair.retained_project(self.b["key"]) + "-web")
+        self.cli("rollback")
+        self.assert_serves(self.a)
+        self.assertEqual(pair.read_json(pair.PREVIOUS), self.b)
+        self.assert_retained()
+
+    def test_manual_rollback_restores_the_original_pair_when_reader_and_target_fail(self):
+        self.unhealthy.update({pair.retained_project(self.b["key"]) + "-web", pair.name(self.a, "web")})
+        with self.assertRaisesRegex(pair.RolloutError, "rollback-failed-active-pair-restored"):
+            self.cli("rollback")
+        self.assert_serves(self.b)
+        self.assertEqual(pair.read_json(pair.PREVIOUS), self.a)
+        self.assert_retained(self.a)
 
     def test_recover_with_a_missing_target_leaves_healthy_admission_and_journal_intact(self):
         journal = {"previous": self.a, "candidate": self.b, "manual": True}

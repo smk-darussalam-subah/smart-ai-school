@@ -24,6 +24,8 @@ SHA = re.compile(r"[0-9a-f]{40}")
 KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,35}-[ab]")
 IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
 SERVICES = ("api", "web")
+RETAINED_WEB_LIMIT = 2
+RETAINED_API_URL = f"http://{GATE_CONTAINER}:3002"
 
 
 class RolloutError(Exception):
@@ -111,6 +113,10 @@ def asset(pair, service):
     return f"diis-staging-pair-{service}:{pair['key']}"
 
 
+def retained_project(key):
+    return f"smk-staging-retained-{key}"
+
+
 def gateway():
     require(STATE.is_dir() and STATE.resolve() == STATE
             and STATE.stat().st_uid == os.geteuid() and not STATE.stat().st_mode & 0o077
@@ -188,16 +194,18 @@ API_HEALTH = """fetch('http://127.0.0.1:3001/health',{signal:AbortSignal.timeout
 .catch(()=>process.exit(1))"""
 
 
+def verify_web(container, release_key, api_url):
+    require(command("docker", "exec", container, "printenv", "API_URL") == api_url, "web-api-url-mismatch")
+    key = json.dumps(release_key)
+    wait_service(container, f"""fetch('http://127.0.0.1:3000/login',{{signal:AbortSignal.timeout(2500)}})
+.then(async r=>process.exit(r.ok&&(await r.text()).includes('data-dpl-id="'+{key}+'"')?0:1))
+.catch(()=>process.exit(1))""")
+
+
 def verify_pair(pair):
     containers = {service: service_info(pair, service)["Id"] for service in SERVICES}
     wait_service(name(pair, "api"), API_HEALTH)
-    url = f"http://{route(pair, 'api')}:3001"
-    require(command("docker", "exec", name(pair, "web"), "printenv", "API_URL") == url,
-            "web-api-pair-url-mismatch")
-    key = json.dumps(pair["key"])
-    wait_service(name(pair, "web"), f"""fetch('http://127.0.0.1:3000/login',{{signal:AbortSignal.timeout(2500)}})
-.then(async r=>process.exit(r.ok&&(await r.text()).includes('data-dpl-id="'+{key}+'"')?0:1))
-.catch(()=>process.exit(1))""")
+    verify_web(name(pair, "web"), pair["key"], f"http://{route(pair, 'api')}:3001")
     return containers
 
 
@@ -227,7 +235,7 @@ def admit(pair):
     print(f"STAGING_PAIR_ACTIVE release={pair['key']} slot={pair['slot']}", flush=True)
 
 
-def compose(pair, operation, *args):
+def compose(pair, operation, *args, retained=False):
     env = os.environ | {
         "DIIS_STAGING_SLOT": pair["slot"], "DIIS_STAGING_RELEASE": pair["key"],
         "DIIS_STAGING_REVISION": pair["revision"],
@@ -237,9 +245,68 @@ def compose(pair, operation, *args):
                    ".env.staging", operation).splitlines()
     require(len(urls) == (2 if operation == "migrate" else 1), "staging-db-binding")
     env.update(STAGING_DATABASE_URL=urls[0], STAGING_MIGRATION_DATABASE_URL=urls[1] if len(urls) == 2 else "")
-    command("docker", "compose", "-p", project(pair), "-f", "docker-compose.yml",
-            "-f", "docker-compose.staging.yml", "-f", "docker-compose.staging-pair.yml",
+    project_name = retained_project(pair["key"]) if retained else project(pair)
+    overlay = ("-f", "docker-compose.staging-retained-web.yml") if retained else ()
+    command("docker", "compose", "-p", project_name, "-f", "docker-compose.yml",
+            "-f", "docker-compose.staging.yml", "-f", "docker-compose.staging-pair.yml", *overlay,
             "--env-file", ".env.staging", *args, env=env, timeout=1000 if operation == "build" else 150)
+
+
+def retained_web_info(key):
+    project_name = retained_project(key)
+    container = project_name + "-web"
+    obj = inspect("container", "inspect", container)
+    labels = obj["Config"]["Labels"]
+    nets = obj["NetworkSettings"]["Networks"]
+    require(labels.get("org.diis.staging.retained") == key
+            and labels.get("com.docker.compose.project") == project_name
+            and labels.get("com.docker.compose.service") == "web"
+            and set(nets) == {NETWORK} and container in nets[NETWORK]["Aliases"]
+            and not any((obj["HostConfig"]["PortBindings"] or {}).values()), "retained-web-binding-mismatch")
+    return obj
+
+
+def retain_web(pair):
+    key = pair["key"]
+    try:
+        require(inspect("image", "inspect", asset(pair, "web"))["Id"] == pair["images"]["web"],
+                "retained-web-image-drift")
+        compose(pair, "deploy", "up", "-d", "--no-deps", "--no-build", "--pull", "never", "web", retained=True)
+        obj = retained_web_info(key)
+        require(obj["Image"] == pair["images"]["web"] and obj["State"]["Running"], "retained-web-image-drift")
+        verify_web(retained_project(key) + "-web", key, RETAINED_API_URL)
+    except OPERATION_ERRORS:
+        prune_retained_web(pair)
+        raise
+    folder = GATE / "retained"
+    folder.mkdir(mode=0o755, exist_ok=True)
+    folder.chmod(0o755)
+    (folder / key).touch(mode=0o644)
+    sync(folder)
+    sync(GATE)
+
+
+def prune_retained_web(active):
+    # Evict the reader after withdrawing its route. Never remove pair containers or volumes here.
+    try:
+        folder = GATE / "retained"
+        markers = [p for p in folder.iterdir() if KEY.fullmatch(p.name) and p.is_file()] if folder.exists() else []
+        retired = sorted((p for p in markers if p.name != active["key"]),
+                         key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+        keep = {p.name for p in retired[:RETAINED_WEB_LIMIT]}
+        for marker in markers:
+            if marker.name not in keep:
+                marker.unlink()
+        if folder.exists():
+            sync(folder)
+        inventory = command("docker", "ps", "--all", "--filter", "label=org.diis.staging.retained",
+                            "--format", '{{.Label "org.diis.staging.retained"}}')
+        for key in set(inventory.splitlines()) - keep:
+            if KEY.fullmatch(key):
+                obj = retained_web_info(key)
+                command("docker", "rm", "--force", obj["Id"], timeout=40)
+    except OPERATION_ERRORS:
+        print("STAGING_PAIR_RETAINED_WEB_CLEANUP_DEFERRED", flush=True)
 
 
 def stop_pair(pair, partial=False):
@@ -301,6 +368,7 @@ def restore(previous, candidate):
     switch_pair(previous, candidate, containers)
     discard_replaced_previous(candidate)
     finish_recovery()
+    prune_retained_web(previous)
 
 
 def rollback(target, current, *, restore_active=False):
@@ -309,6 +377,11 @@ def rollback(target, current, *, restore_active=False):
         containers = rollback_target(target)
         journal = {"previous": target, "candidate": current, "manual": True}
         if not JOURNAL.exists():
+            try:
+                retain_web(current)
+            except OPERATION_ERRORS:
+                # A retained reader is optional during incident recovery.
+                print(f"STAGING_PAIR_ROLLBACK_RETENTION_UNAVAILABLE release={current['key']}", flush=True)
             atomic_json(JOURNAL, journal)
         try:
             switch_pair(target, current, containers)
@@ -319,6 +392,7 @@ def rollback(target, current, *, restore_active=False):
         else:
             atomic_json(PREVIOUS, current)
             finish_recovery()
+            prune_retained_web(target)
             return
     try:
         switch_pair(current, target, rollback_target(current))
@@ -327,6 +401,7 @@ def rollback(target, current, *, restore_active=False):
     except OPERATION_ERRORS:
         raise RolloutError("rollback-active-pair-recovery-required") from None
     finish_recovery()
+    prune_retained_web(current)
     if not restore_active:
         raise RolloutError("rollback-failed-active-pair-restored") from None
 
@@ -352,6 +427,7 @@ def rollout(revision, run, attempt, postcheck):
     require(not any(name(candidate, service) in running for service in SERVICES), "inactive-pair-is-running")
     compose(candidate, "build", "build", "--no-cache", "api", "web", "api-migrate")
     candidate["images"] = image_ids(candidate)
+    retain_web(previous)
     atomic_json(JOURNAL, {"previous": previous, "candidate": candidate})
     try:
         hold()
@@ -375,8 +451,8 @@ def rollout(revision, run, attempt, postcheck):
         restore(previous, candidate)
         raise
     atomic_json(PREVIOUS, previous)
-    JOURNAL.unlink()
-    sync(STATE)
+    finish_recovery()
+    prune_retained_web(candidate)
 
 
 def main():

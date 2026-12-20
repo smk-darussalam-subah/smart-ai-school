@@ -1,0 +1,14 @@
+# Starts only the retained Web service with --no-deps. The API is reached through the read gate.
+services:
+  web:
+    container_name: smk-staging-retained-${DIIS_STAGING_RELEASE:?missing staging release}-web
+    labels:
+      org.diis.staging.retained: ${DIIS_STAGING_RELEASE:?missing staging release}
+    environment:
+      API_URL: http://smk-staging-pair-gate:3002
+    ports: !reset []
+    volumes: !reset []
+    networks: !override
+      smk-staging-net:
+        aliases:
+          - smk-staging-retained-${DIIS_STAGING_RELEASE:?missing staging release}-web
