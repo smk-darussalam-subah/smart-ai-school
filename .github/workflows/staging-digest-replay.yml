@@ -1,0 +1,43 @@
+name: Staging digest isolated replay
+on:
+  push:
+    branches: [ci/diis-staging-digest-20261220]
+    paths:
+      - '.github/workflows/staging-digest-replay.yml'
+      - 'infrastructure/deploy/tests/staging-digest-replay.py'
+      - 'infrastructure/deploy/staging-pair-rollout.py'
+permissions:
+  contents: read
+  actions: read
+  attestations: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BUILD_RUN: '50648490565'
+      BUILD_WORKFLOW_HEAD: bb4b5c202cc342f7886ff80ca7dc9c2d28820f08
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Download four CI images
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: '50648490565'
+          pattern: 'staging-*'
+          path: ${{ runner.temp }}/staging-digest-input
+      - name: Verify attestations and replay real images in a private runner registry
+        run: |
+          set -euo pipefail
+          command -v skopeo >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq skopeo)
+          python3 -B infrastructure/deploy/tests/staging-digest-replay.py \
+            "$RUNNER_TEMP/staging-digest-input" "$RUNNER_TEMP/staging-digest-evidence"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: exact-digest-rollout-lab
+          path: ${{ runner.temp }}/staging-digest-evidence/
+          if-no-files-found: warn
