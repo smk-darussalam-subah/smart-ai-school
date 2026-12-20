@@ -16,7 +16,7 @@ import { ZodPipe } from '../common/pipes/zod-validation.pipe';
 import { RppService } from './rpp.service';
 import {
   CreateRppDto, CreateRppSchema, ListRppQuerySchema,
-  ReviewRppDto, ReviewRppSchema, UpdateRppDto, UpdateRppSchema,
+  ReviewRppDto, ReviewRppSchema, SubmitRppDto, SubmitRppSchema, UpdateRppDto, UpdateRppSchema,
 } from './dto/rpp.dto';
 
 @Controller('rpp')
@@ -61,8 +61,12 @@ export class RppController {
   @Roles('GURU')
   @RequirePermission('rpp.own.manage')
   @Patch(':id/submit')
-  submit(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser) {
-    return this.service.submit(id, user);
+  submit(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body(ZodPipe(SubmitRppSchema)) dto: SubmitRppDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.service.submit(id, dto, user);
   }
 
   @Roles('KEPALA_SEKOLAH', 'WAKA_KURIKULUM' as UserRole, 'KAPROG' as UserRole)

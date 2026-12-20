@@ -223,6 +223,9 @@ jobs:
 
             if [ "$BRANCH" = "staging" ]; then
               bash "$COMPOSE_APPLICATION_HELPER" validate-staging-db "$BRANCH" "$ENV_FILE"
+              STAGING_PAIR_ROLLOUT="$WORK_DIR/infrastructure/deploy/staging-pair-rollout.py"
+              test -f "$STAGING_PAIR_ROLLOUT"
+              python3 "$STAGING_PAIR_ROLLOUT" preflight
             else
               # ── Patch env-file: tulis DATABASE_URL dengan password URL-encoded ──
               _PW=$(grep '^POSTGRES_PASSWORD=' "$ENV_FILE" | head -1 | cut -d= -f2-)
@@ -343,6 +346,14 @@ jobs:
             unset _MEDIA_SECRET
             echo "Private class-activity media storage ready (${BRANCH} isolated)"
 
+            if [ "$BRANCH" = "staging" ]; then
+              python3 "$STAGING_PAIR_ROLLOUT" rollout "$EXPECTED_SHA" "$RUN_ID" "$RUN_ATTEMPT" \
+                "$AUTHORITATIVE_MAIN_SHA" "$AUTHORITATIVE_MAIN_TREE" \
+                "$AUTHORITY_CONFIG_SHA" "$NGINX_AUTHORITY_CONFIG"
+              echo "✅ Deploy berhasil! Branch: staging"
+              exit 0
+            fi
+
             # ── Build image (api, web, api-migrate) ──────────────────────────
             # api-migrate harus ikut di-build agar migration files selalu up-to-date.
             # The adapter owns the exact branch-specific API_URL build argument.
@@ -384,10 +395,6 @@ jobs:
               INGRESS_ROLLOUT_HANDOFF=1
               bash "$INGRESS_SCRIPT" rollout-production "$NGINX_CONFIG_SHA" "$NGINX_ROLLBACK_CONFIG"
               INGRESS_ROLLOUT_HANDOFF=0
-            else
-              bash "$INGRESS_SCRIPT" post-staging \
-                "$AUTHORITATIVE_MAIN_SHA" "$AUTHORITATIVE_MAIN_TREE" \
-                "$AUTHORITY_CONFIG_SHA" "$NGINX_AUTHORITY_CONFIG"
             fi
 
             echo "✅ Deploy berhasil! Branch: ${BRANCH} → ${API_CONTAINER} / ${WEB_CONTAINER}"
