@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Own staging application admission, image pairing and rollback. Shared ingress is read-only."""
+"""Own versioned application admission, image pairing and rollback."""
 import argparse
 import contextlib
 import fcntl
@@ -11,7 +11,12 @@ import re
 import subprocess
 import tempfile
 import time
+from urllib.parse import urlsplit
 
+ENVIRONMENT = "staging"
+STACK = "smk-staging"
+MEMBER_LABEL = "org.diis.staging"
+LEGACY_NAMES = {"smk-staging-api", "smk-staging-web"}
 ROOT = Path(__file__).resolve().parents[2]
 STATE = Path.home() / ".local/state/diis-staging-pair"
 GATE = STATE / "gate"
@@ -24,6 +29,29 @@ SHA = re.compile(r"[0-9a-f]{40}")
 KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,35}-[ab]")
 IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
 SERVICES = ("api", "web")
+
+
+def use_production():
+    global ENVIRONMENT, STACK, MEMBER_LABEL, LEGACY_NAMES, STATE, GATE, ACTIVE
+    global JOURNAL, PREVIOUS, GATE_CONTAINER, NETWORK, KEY, RETAINED_API_URL
+    ENVIRONMENT = "production"
+    STACK = "smk-production"
+    MEMBER_LABEL = "org.diis.production"
+    LEGACY_NAMES = {"smk-api", "smk-web"}
+    STATE = Path.home() / ".local/state/diis-production-pair"
+    GATE = STATE / "gate"
+    ACTIVE = GATE / "active"
+    JOURNAL = STATE / "journal.json"
+    PREVIOUS = STATE / "previous.json"
+    GATE_CONTAINER = "smk-production-pair-gate"
+    NETWORK = "smk-network"
+    KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,35}-[abl]")
+    RETAINED_API_URL = f"http://{GATE_CONTAINER}:3002"
+
+
+def legacy(pair):
+    return ENVIRONMENT == "production" and pair["slot"] == "l"
+
 RETAINED_WEB_LIMIT = 2
 RETAINED_API_URL = f"http://{GATE_CONTAINER}:3002"
 
@@ -85,20 +113,21 @@ def read_json(path):
 
 def release(revision, key, slot):
     require(SHA.fullmatch(revision) and KEY.fullmatch(key)
-            and slot in {"a", "b"} and key.endswith("-" + slot), "invalid-release-identity")
+            and slot in ({"a", "b", "l"} if ENVIRONMENT == "production" else {"a", "b"})
+            and key.endswith("-" + slot), "invalid-release-identity")
     return {"revision": revision, "key": key, "slot": slot}
 
 
 def validate_record(pair, *, pinned=True):
     release(pair["revision"], pair["key"], pair["slot"])
-    require(all(IMAGE.fullmatch(pair["images"].get(component, "")) for component in (*SERVICES, "migrate")),
+    require(all(IMAGE.fullmatch(pair["images"].get(component, "")) for component in (SERVICES if legacy(pair) else (*SERVICES, "migrate"))),
             "invalid-pair-image-receipt")
     if pinned:
         require(all(re.fullmatch(r"[0-9a-f]{64}", pair.get("containers", {}).get(component, ""))
                     for component in SERVICES), "invalid-pair-container-receipt")
 
 def project(pair):
-    return f"smk-staging-pair-{pair['slot']}"
+    return f"{STACK}-pair-{pair['slot']}"
 
 
 def name(pair, service):
@@ -106,15 +135,19 @@ def name(pair, service):
 
 
 def route(pair, service):
-    return f"smk-staging-pair-{pair['key']}-{service}"
+    return f"{STACK}-pair-{pair['key']}-{service}"
 
 
 def asset(pair, service):
-    return f"diis-staging-pair-{service}:{pair['key']}"
+    return f"diis-{ENVIRONMENT}-pair-{service}:{pair['key']}"
 
 
 def retained_project(key):
-    return f"smk-staging-retained-{key}"
+    return f"{STACK}-retained-{key}"
+
+
+def gate_mount_target():
+    return f"/var/lib/diis-{ENVIRONMENT}-pair"
 
 
 def gateway():
@@ -123,22 +156,25 @@ def gateway():
             and GATE.is_dir() and GATE.resolve() == GATE and GATE.stat().st_uid == os.geteuid(),
             "staging-gate-state-not-provisioned")
     obj = inspect("container", "inspect", GATE_CONTAINER)
-    require(obj["State"]["Running"] and obj["Config"]["Labels"].get("org.diis.staging.gate") == "1",
+    require(obj["State"]["Running"] and obj["Config"]["Labels"].get(f"{MEMBER_LABEL}.gate") == "1",
             "staging-gate-not-running")
     networks = obj["NetworkSettings"]["Networks"]
-    require(set(networks) == {NETWORK} and {"smk-staging-api", "smk-staging-web"}
+    require(set(networks) == {NETWORK} and LEGACY_NAMES
             <= set(networks[NETWORK]["Aliases"]), "staging-gate-network-mismatch")
     require(any(m["Type"] == "bind" and m["Source"] == str(GATE) and not m["RW"]
-                and m["Destination"] == "/var/lib/diis-staging-pair" for m in obj["Mounts"]),
+                and m["Destination"] == gate_mount_target() for m in obj["Mounts"]),
             "staging-gate-state-not-read-only")
-    config = ROOT / "infrastructure/deploy/staging-pair-gate.conf"
+    config = ROOT / "infrastructure/deploy" / f"{ENVIRONMENT}-pair-gate.conf"
     active_config = command("docker", "exec", GATE_CONTAINER, "cat", "/etc/nginx/nginx.conf")
     require(hash_bytes(active_config.encode()) == hash_bytes(config.read_text().strip().encode()),
             "staging-gate-config-drift")
     # Their DNS names belong to the gateway after explicit staging-only commissioning.
     found = command("docker", "ps", "--format", "{{.Names}}")
-    require(not {"smk-staging-api", "smk-staging-web"}.intersection(found.splitlines()),
-            "legacy-staging-listeners-still-active")
+    require(not LEGACY_NAMES.intersection(found.splitlines()), "legacy-listeners-still-active")
+    if ENVIRONMENT == "production":
+        require(obj["HostConfig"]["RestartPolicy"]["Name"] == "unless-stopped"
+                and not any((obj["HostConfig"]["PortBindings"] or {}).values()),
+                "invalid-production-gate-containment")
 
 
 def active_pair():
@@ -153,12 +189,12 @@ def active_pair():
 
 def image_ids(pair):
     images = {}
-    for service in (*SERVICES, "migrate"):
+    for service in (SERVICES if legacy(pair) else (*SERVICES, "migrate")):
         obj = inspect("image", "inspect", asset(pair, service))
         require(IMAGE.fullmatch(obj["Id"]), "invalid-image-digest")
-        if service != "migrate":
+        if service != "migrate" and not legacy(pair):
             labels = obj["Config"]["Labels"] or {}
-            require(labels.get("org.diis.staging.release") == pair["key"]
+            require(labels.get(f"{MEMBER_LABEL}.release") == pair["key"]
                     and labels.get("org.opencontainers.image.revision") == pair["revision"],
                     "built-image-source-mismatch")
         images[service] = obj["Id"]
@@ -196,16 +232,19 @@ API_HEALTH = """fetch('http://127.0.0.1:3001/health',{signal:AbortSignal.timeout
 
 def verify_web(container, release_key, api_url):
     require(command("docker", "exec", container, "printenv", "API_URL") == api_url, "web-api-url-mismatch")
-    key = json.dumps(release_key)
+    marker_check = ("!text.includes('data-dpl-id=')" if release_key is None
+                    else f"text.includes('data-dpl-id=\"'+{json.dumps(release_key)}+'\"')")
     wait_service(container, f"""fetch('http://127.0.0.1:3000/login',{{signal:AbortSignal.timeout(2500)}})
-.then(async r=>process.exit(r.ok&&(await r.text()).includes('data-dpl-id="'+{key}+'"')?0:1))
+.then(async r=>process.exit(r.ok&&((text)=>{marker_check})(await r.text())?0:1))
 .catch(()=>process.exit(1))""")
 
 
 def verify_pair(pair):
     containers = {service: service_info(pair, service)["Id"] for service in SERVICES}
     wait_service(name(pair, "api"), API_HEALTH)
-    verify_web(name(pair, "web"), pair["key"], f"http://{route(pair, 'api')}:3001")
+    if ENVIRONMENT == "production":
+        check_production_database(name(pair, "api"))
+    verify_web(name(pair, "web"), None if legacy(pair) else pair["key"], f"http://{route(pair, 'api')}:3001")
     return containers
 
 
@@ -232,10 +271,12 @@ def admit(pair):
         sync(GATE)
     finally:
         temporary.unlink(missing_ok=True)
-    print(f"STAGING_PAIR_ACTIVE release={pair['key']} slot={pair['slot']}", flush=True)
+    print(f"{ENVIRONMENT.upper()}_PAIR_ACTIVE release={pair['key']} slot={pair['slot']}", flush=True)
 
 
 def compose(pair, operation, *args, retained=False):
+    if ENVIRONMENT == "production":
+        return production_compose(pair, operation, *args, retained=retained)
     env = os.environ | {
         "DIIS_STAGING_SLOT": pair["slot"], "DIIS_STAGING_RELEASE": pair["key"],
         "DIIS_STAGING_REVISION": pair["revision"],
@@ -252,13 +293,46 @@ def compose(pair, operation, *args, retained=False):
             "--env-file", ".env.staging", *args, env=env, timeout=1000 if operation == "build" else 150)
 
 
+def production_database(value):
+    target = urlsplit(value)
+    require(target.scheme in {"postgres", "postgresql"} and target.hostname == "postgres"
+            and target.port == 5432 and target.path == "/smk_db" and target.username and target.password,
+            "invalid-production-database-target")
+
+
+def check_production_database(container):
+    production_database(command("docker", "exec", container, "printenv", "DATABASE_URL"))
+
+
+def production_compose(pair, operation, *args, retained=False):
+    env = os.environ | {
+        "DIIS_PRODUCTION_SLOT": pair["slot"], "DIIS_PRODUCTION_RELEASE": pair["key"],
+        "DIIS_PRODUCTION_REVISION": pair["revision"],
+        "DIIS_PRODUCTION_RETAINED_LEGACY_ALIAS": ("smk-production-retained-legacy-web" if legacy(pair)
+                                                  else retained_project(pair["key"]) + "-web"),
+        "PG_BACKUP_IMAGE": "registry.invalid/diis/backup-unselected:never",
+    }
+    # Lock the deployment's DATABASE_URL to the local production env file.
+    values = (ROOT / "infrastructure/docker/.env").read_text().splitlines()
+    db_values = [line.removeprefix("DATABASE_URL=") for line in values if line.startswith("DATABASE_URL=")]
+    require(len(db_values) == 1, "production-database-url-missing-or-duplicated")
+    production_database(db_values[0])
+    env["DATABASE_URL"] = db_values[0]
+    env["GUARD_STAGING_DB"] = "0"
+    project_name = retained_project(pair["key"]) if retained else project(pair)
+    overlay = ("-f", "docker-compose.production-retained-web.yml") if retained else ()
+    command("docker", "compose", "-p", project_name, "-f", "docker-compose.yml",
+            "-f", "docker-compose.production-pair.yml", *overlay,
+            "--env-file", ".env", *args, env=env, timeout=1000 if operation == "build" else 150)
+
+
 def retained_web_info(key):
     project_name = retained_project(key)
     container = project_name + "-web"
     obj = inspect("container", "inspect", container)
     labels = obj["Config"]["Labels"]
     nets = obj["NetworkSettings"]["Networks"]
-    require(labels.get("org.diis.staging.retained") == key
+    require(labels.get(f"{MEMBER_LABEL}.retained") == key
             and labels.get("com.docker.compose.project") == project_name
             and labels.get("com.docker.compose.service") == "web"
             and set(nets) == {NETWORK} and container in nets[NETWORK]["Aliases"]
@@ -274,7 +348,7 @@ def retain_web(pair):
         compose(pair, "deploy", "up", "-d", "--no-deps", "--no-build", "--pull", "never", "web", retained=True)
         obj = retained_web_info(key)
         require(obj["Image"] == pair["images"]["web"] and obj["State"]["Running"], "retained-web-image-drift")
-        verify_web(retained_project(key) + "-web", key, RETAINED_API_URL)
+        verify_web(retained_project(key) + "-web", None if legacy(pair) else key, RETAINED_API_URL)
     except OPERATION_ERRORS:
         prune_retained_web(pair)
         raise
@@ -282,6 +356,8 @@ def retain_web(pair):
     folder.mkdir(mode=0o755, exist_ok=True)
     folder.chmod(0o755)
     (folder / key).touch(mode=0o644)
+    if legacy(pair):
+        (folder / "legacy").touch(mode=0o644)
     sync(folder)
     sync(GATE)
 
@@ -298,9 +374,11 @@ def prune_retained_web(active):
             if marker.name not in keep:
                 marker.unlink()
         if folder.exists():
+            if ENVIRONMENT == "production" and not any(key.endswith("-l") for key in keep):
+                (folder / "legacy").unlink(missing_ok=True)
             sync(folder)
-        inventory = command("docker", "ps", "--all", "--filter", "label=org.diis.staging.retained",
-                            "--format", '{{.Label "org.diis.staging.retained"}}')
+        inventory = command("docker", "ps", "--all", "--filter", f"label={MEMBER_LABEL}.retained",
+                            "--format", '{{.Label "' + MEMBER_LABEL + '.retained"}}')
         for key in set(inventory.splitlines()) - keep:
             if KEY.fullmatch(key):
                 obj = retained_web_info(key)
@@ -445,8 +523,9 @@ def rollout(revision, run, attempt, postcheck):
         candidate["containers"] = verify_pair(candidate)
         atomic_json(JOURNAL, {"previous": previous, "candidate": candidate})
         admit(candidate)
+        ingress_operation = "rollout-production" if ENVIRONMENT == "production" else "post-staging"
         command("bash", str(ROOT / "infrastructure/deploy/diis-shared-ingress.sh"),
-                "post-staging", *postcheck, timeout=110)
+                ingress_operation, *postcheck, timeout=160 if ENVIRONMENT == "production" else 110)
     except BaseException:
         restore(previous, candidate)
         raise
@@ -455,19 +534,50 @@ def rollout(revision, run, attempt, postcheck):
     prune_retained_web(candidate)
 
 
+@contextlib.contextmanager
+def production_host_lock():
+    path = Path.home() / ".local/state/diis-deploy/deploy.lock"
+    expected = path.stat()
+    try:
+        inherited = os.fstat(9)
+    except OSError:
+        inherited = None
+    if inherited and (inherited.st_dev, inherited.st_ino) == (expected.st_dev, expected.st_ino):
+        # The official SSH workflow holds the same descriptor while running us.
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    else:
+        with path.open("r") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+
+
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--production", action="store_true")
     parsers = parser.add_subparsers(dest="mode", required=True)
     parsers.add_parser("preflight")
     deploy = parsers.add_parser("rollout")
-    for value in ("revision", "run", "attempt", "authority_sha", "authority_tree", "authority_digest", "authority_file"):
+    for value in ("revision", "run", "attempt"):
         deploy.add_argument(value)
+    deploy.add_argument("ingress_arguments", nargs="+")
     parsers.add_parser("recover")
     parsers.add_parser("rollback")
+    parsers.add_parser("active-api")
     initialize = parsers.add_parser("register")
     for value in ("revision", "key", "slot"):
         initialize.add_argument(value)
     args = parser.parse_args()
+    if args.production:
+        use_production()
+    require(args.mode != "rollout" or len(args.ingress_arguments) == (2 if args.production else 4),
+            "invalid-ingress-argument-count")
+    host_lock = production_host_lock() if args.production and args.mode != "active-api" else contextlib.nullcontext()
+    with host_lock:
+        run_locked(args)
+
+
+def run_locked(args):
     gateway()
     with (STATE / "pair.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -481,7 +591,8 @@ def main():
             else:
                 restore(journal["previous"], journal["candidate"])
             return
-        require(not JOURNAL.exists(), "interrupted-rollout-requires-recovery")
+        require(not JOURNAL.exists() and not (STATE / "bootstrap.json").exists(),
+                "interrupted-rollout-requires-recovery")
         if args.mode == "register":
             require(not ACTIVE.is_symlink() and not ACTIVE.exists() and not PREVIOUS.exists(), "staging-gate-already-initialized")
             pair = release(args.revision, args.key, args.slot)
@@ -490,10 +601,11 @@ def main():
             admit(pair)
         elif args.mode == "preflight":
             verify_pair(active_pair())
+        elif args.mode == "active-api":
+            current = active_pair()
+            print(service_info(current, "api")["Id"])
         elif args.mode == "rollout":
-            rollout(args.revision, args.run, args.attempt, (
-                args.authority_sha, args.authority_tree, args.authority_digest, args.authority_file,
-            ))
+            rollout(args.revision, args.run, args.attempt, args.ingress_arguments)
         else:
             current = active_pair()
             require(PREVIOUS.is_file(), "rollback-target-unavailable")

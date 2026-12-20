@@ -3,6 +3,8 @@ import contextlib
 import hashlib
 import importlib.util
 import json
+import os
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -444,6 +446,188 @@ class StagingPairRollbackTests(unittest.TestCase):
             self.cli("recover")
         self.assert_serves(self.b)
         self.assertEqual(pair.read_json(pair.PREVIOUS), self.a)
+
+
+
+
+class ProductionPairTests(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        config = {
+            "ENVIRONMENT", "STACK", "MEMBER_LABEL", "LEGACY_NAMES", "STATE", "GATE", "ACTIVE",
+            "JOURNAL", "PREVIOUS", "GATE_CONTAINER", "NETWORK", "KEY", "RETAINED_API_URL",
+        }
+        stack.enter_context(patch.multiple(pair, **{key: getattr(pair, key) for key in config}))
+        pair.use_production()
+
+    def test_production_gate_mount_matches_the_bootstrap_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            gate = state / "gate"
+            gate.mkdir()
+            config = Path(__file__).parents[1] / "production-pair-gate.conf"
+            obj = {
+                "State": {"Running": True},
+                "Config": {"Labels": {"org.diis.production.gate": "1"}},
+                "NetworkSettings": {"Networks": {"smk-network": {"Aliases": ["smk-api", "smk-web"]}}},
+                "Mounts": [{"Type": "bind", "Source": str(gate), "RW": False,
+                            "Destination": "/var/lib/diis-production-pair"}],
+                "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"}, "PortBindings": {}},
+            }
+            with patch.multiple(pair, STATE=state, GATE=gate, inspect=lambda *_: obj,
+                                command=lambda *cmd: "" if cmd[1] == "ps" else config.read_text().strip()):
+                pair.gateway()
+                obj["Mounts"][0]["Destination"] = "/var/lib/diis-staging-pair"
+                with self.assertRaisesRegex(pair.RolloutError, "gate-state-not-read-only"):
+                    pair.gateway()
+
+    def test_workflow_retry_binds_rollback_to_active_ingress(self):
+        root = Path(__file__).resolve().parents[3]
+        source = (root / ".github/workflows/deploy.yml").read_text()
+        marker = "              docker exec smk-nginx cat /etc/nginx/nginx.conf"
+        start = source.index(marker)
+        end = source.index("            fi\n            git merge --ff-only", start)
+        interval = source[start:end]
+        body = "set -euo pipefail\ndocker() { printf '%s\\n' \"$RUNTIME_BODY\"; }\n"
+        body += "git() { printf '%s\\n' \"$PARENT_BODY\"; }\n" + interval
+        with tempfile.TemporaryDirectory() as directory:
+            working = Path(directory)
+            path = working / "infrastructure/nginx/nginx.conf"
+            path.parent.mkdir(parents=True)
+            snapshot = working / "rollback.conf"
+            for current, live, previous, rc, marker in (
+                ("old", "old", "parent", 0, "checkout"),
+                ("new", "old", "approved", 0, "retry-parent"),
+                ("new", "drifted", "approved", 1, "unbound-ingress-rollback-source"),
+                ("old", "unbound", "different", 1, "unbound-ingress-rollback-source"),
+            ):
+                with self.subTest(current=current, live=live, previous=previous):
+                    path.write_text(current + "\n")
+                    env = os.environ | {"EXPECTED_SHA": "approved", "PRODUCTION_HOST_BEFORE": previous,
+                                         "NGINX_ROLLBACK_CONFIG": str(snapshot), "RUNTIME_BODY": live,
+                                         "PARENT_BODY": "old"}
+                    result = subprocess.run(["bash", "-c", body], cwd=working, env=env,
+                                            capture_output=True, text=True, timeout=12)
+                    self.assertEqual(result.returncode, rc, result.stderr)
+                    self.assertIn(marker, result.stdout)
+                    self.assertEqual(snapshot.read_text(), live + "\n")
+                    self.assertEqual(path.read_text(), current + "\n")
+
+    def test_production_database_scope(self):
+        pair.production_database("postgresql://fixture:fixture@postgres:5432/smk_db")
+        for url in ("postgresql://fixture:fixture@postgres:5432/smk_staging_db",
+                    "postgresql://fixture:fixture@elsewhere:5432/smk_db",
+                    "postgresql://fixture@postgres:5432/smk_db"):
+            with self.subTest(url=url), self.assertRaisesRegex(pair.RolloutError, "database-target"):
+                pair.production_database(url)
+
+    def test_legacy_pair_has_two_immutable_images_only_in_production(self):
+        record = pair.release("a" * 40, "legacy-aaaaaaaaaaaa-l", "l")
+        record["images"] = {service: "sha256:" + "a" * 64 for service in pair.SERVICES}
+        record["containers"] = {service: "b" * 64 for service in pair.SERVICES}
+        pair.validate_record(record)
+        self.assertTrue(pair.legacy(record))
+        self.assertEqual(pair.route(record, "api"), "smk-production-pair-legacy-aaaaaaaaaaaa-l-api")
+        with patch.object(pair, "ENVIRONMENT", "staging"), self.assertRaises(pair.RolloutError):
+            pair.validate_record(record)
+
+    def test_production_rollout_reuses_partial_restore_path_after_ingress_failure(self):
+        before = pair.release("a" * 40, "legacy-aaaaaaaaaaaa-l", "l")
+        events = []
+        bundle = {"api": "new-api", "web": "new-web", "migrate": "new-migrate"}
+
+        def command(*args, **_):
+            if args[0] == "git":
+                return "b" * 40 if args[-1] == "HEAD" else "ledger"
+            if args[0] == "docker":
+                return ""
+            self.assertEqual(args[2:], ("rollout-production", "nginx-digest", "rollback-file"))
+            events.append("ingress-failure")
+            raise pair.RolloutError("fixture-ingress-failed")
+
+        def restore(previous, candidate):
+            self.assertEqual(previous, before)
+            self.assertEqual(candidate["images"], bundle)
+            self.assertEqual(candidate["slot"], "a")
+            events.append("restored")
+
+        with tempfile.TemporaryDirectory() as path:
+            private = Path(path)
+            with patch.multiple(
+                pair, STATE=private, GATE=private, JOURNAL=private / "journal.json",
+                active_pair=lambda: before, command=command, compose=lambda *_: None,
+                verify_pair=lambda _: {}, image_ids=lambda _: bundle,
+                retain_web=lambda _: None, hold=lambda: events.append("hold"),
+                stop_pair=lambda _: None, service_info=lambda *_: {}, wait_service=lambda *_: None,
+                admit=lambda _: events.append("admit"), restore=restore,
+            ):
+                with self.assertRaisesRegex(pair.RolloutError, "fixture-ingress-failed"):
+                    pair.rollout("b" * 40, "12345", "1", ("nginx-digest", "rollback-file"))
+        self.assertEqual(events, ["hold", "admit", "ingress-failure", "restored"])
+
+    def test_legacy_web_health_rejects_unexpected_deployment_id(self):
+        with patch.object(pair, "command", return_value="http://legacy:3001"), patch.object(pair, "wait_service") as wait:
+            pair.verify_web("legacy-web", None, "http://legacy:3001")
+        self.assertIn("!text.includes", wait.call_args.args[1])
+
+
+
+
+class ProductionBootstrapRecoveryTests(unittest.TestCase):
+    @staticmethod
+    def load_bootstrap():
+        path = Path(__file__).parents[1] / "production-pair-bootstrap.py"
+        spec = importlib.util.spec_from_file_location("production_bootstrap", path)
+        bootstrap = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bootstrap)
+        return bootstrap
+
+    def exercise_recovery(self, foreign_gate):
+        boot = self.load_bootstrap()
+        with tempfile.TemporaryDirectory() as private:
+            private = Path(private)
+            target = private / "bootstrap.json"
+            target.touch()
+            receipt = {"pair": {"key": "legacy-aaaaaaaaaaaa-l"}, "gate": "gate", "containers": {},
+                       "legacy": {"api": {"id": "legacy-api", "image": "api-image"},
+                                  "web": {"id": "legacy-web", "image": "web-image"}}}
+            gate = {"Id": "gate", "Config": {"Labels": {boot.LABEL: "foreign" if foreign_gate else receipt["pair"]["key"]}}}
+            original = {
+                f"smk-{name}": {"Id": record["id"], "Image": record["image"], "State": {"Running": False}}
+                for name, record in receipt["legacy"].items()
+            }
+            events = []
+
+            def named(name):
+                return gate if name == boot.pair.GATE_CONTAINER else original[name]
+
+            def command(*args, **_):
+                events.append((args[1], args[-1]))
+
+            with patch.multiple(boot, JOURNAL=target, named=named, check_http=lambda: events.append(("health", "legacy")),
+                                seed_identity=lambda _record, service, _pin: {"Id": f"seed-{service}"}):
+                with patch.multiple(boot.pair, STATE=private, command=command,
+                                    hold=lambda: events.append(("hold", "admission"))):
+                    if foreign_gate:
+                        with self.assertRaisesRegex(boot.pair.RolloutError, "gate-ownership"):
+                            boot.recover(receipt)
+                        self.assertTrue(target.exists())
+                        self.assertEqual(events, [("hold", "admission")])
+                    else:
+                        boot.recover(receipt)
+                        self.assertFalse(target.exists())
+                        self.assertEqual(json.loads((private / "bootstrap-recovered.json").read_text()), receipt)
+                        self.assertEqual(events, [
+                            ("hold", "admission"), ("rm", "gate"), ("rm", "seed-web"), ("rm", "seed-api"),
+                            ("start", "legacy-api"), ("start", "legacy-web"), ("health", "legacy"),
+                        ])
+
+    def test_bootstrap_recovers_pinned_legacy_after_failed_first_cutover(self):
+        self.exercise_recovery(False)
+
+    def test_bootstrap_does_not_delete_unowned_gate_or_open_legacy_while_unresolved(self):
+        self.exercise_recovery(True)
 
 
 if __name__ == "__main__":

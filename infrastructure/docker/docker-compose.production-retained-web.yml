@@ -1,0 +1,15 @@
+# Starts only the retained Web service with --no-deps. The API is reached through the read gate.
+services:
+  web:
+    container_name: smk-production-retained-${DIIS_PRODUCTION_RELEASE:?missing production release}-web
+    labels:
+      org.diis.production.retained: ${DIIS_PRODUCTION_RELEASE:?missing production release}
+    environment:
+      API_URL: http://smk-production-pair-gate:3002
+    ports: !reset []
+    volumes: !reset []
+    networks: !override
+      smk-network:
+        aliases:
+          - smk-production-retained-${DIIS_PRODUCTION_RELEASE:?missing production release}-web
+          - ${DIIS_PRODUCTION_RETAINED_LEGACY_ALIAS:?missing retained production alias}
