@@ -80,6 +80,7 @@ export interface RppItem {
   class: { id: string; name: string } | null;
   status: string; // draft | submitted | approved | revision
   reviewNote: string | null;
+  updatedAt?: string;
   academicYear: string;
   semester: number;
   submittedAt: string | null;

@@ -123,7 +123,13 @@ describe('deployment workflow safety contract', () => {
 
   it('keeps staging deploy read-only toward the shared production ingress', () => {
     expect(workflow).toContain('bash "$INGRESS_SCRIPT" preflight-staging');
-    expect(workflow).toContain('bash "$INGRESS_SCRIPT" post-staging');
+    const stagingRollout = readFileSync(
+      path.join(path.dirname(ingressScriptPath), 'staging-pair-rollout.py'),
+      'utf8',
+    );
+    expect(workflow).toContain('python3 "$STAGING_PAIR_ROLLOUT" preflight');
+    expect(workflow).toContain('python3 "$STAGING_PAIR_ROLLOUT" rollout "$EXPECTED_SHA"');
+    expect(stagingRollout).toContain('"post-staging", *postcheck');
     expect(workflow).not.toContain(
       'cp "$WORK_DIR/infrastructure/nginx/nginx.conf" "$PROD_NGINX_DIR/nginx.conf"',
     );
@@ -189,10 +195,29 @@ describe('deployment workflow safety contract', () => {
     const appDeploy = workflow.indexOf(
       'bash "$COMPOSE_APPLICATION_HELPER" deploy-app "$BRANCH" "$ENV_FILE"',
     );
-    const postcheck = workflow.indexOf('bash "$INGRESS_SCRIPT" post-staging');
+    const pairPreflight = workflow.indexOf('python3 "$STAGING_PAIR_ROLLOUT" preflight');
+    const pairDeploy = workflow.indexOf('python3 "$STAGING_PAIR_ROLLOUT" rollout');
     expect(preflight).toBeGreaterThan(-1);
-    expect(preflight).toBeLessThan(imageBuild);
-    expect(postcheck).toBeGreaterThan(appDeploy);
+    expect(pairPreflight).toBeGreaterThan(preflight);
+    expect(pairDeploy).toBeGreaterThan(pairPreflight);
+    expect(pairDeploy).toBeLessThan(imageBuild);
+    expect(appDeploy).toBeGreaterThan(imageBuild);
+    const stagingBranch = workflow.slice(pairDeploy, imageBuild);
+    expect(stagingBranch).toContain('exit 0');
+    expect(stagingBranch).not.toContain('deploy-app');
+  });
+
+  it('checks the staging pair admission and rollback state machine on Linux', () => {
+    const controllerTest = path.join(
+      repositoryRoot,
+      'infrastructure/deploy/tests/staging-pair-rollout-test.py',
+    );
+    expect(existsSync(controllerTest)).toBe(true);
+    if (process.platform === 'linux') {
+      const result = spawnSync('python3', ['-B', controllerTest], { encoding: 'utf8' });
+      expect(result.status).toBe(0);
+      expect(result.stderr).toContain('OK');
+    }
   });
 
   it('keeps application deploy independent from the uncommissioned backup image', () => {
@@ -230,11 +255,12 @@ describe('deployment workflow safety contract', () => {
     const stagingBranch = workflowLines[validateAt - 1] ?? '';
     expect(stagingBranch.trim()).toBe('if [ "$BRANCH" = "staging" ]; then');
     const indent = stagingBranch.match(/^[ \t]*/)?.[0] ?? '';
-    expect(workflowLines[validateAt + 1]).toBe(`${indent}else`);
+    const mainStart = workflowLines.indexOf(`${indent}else`, validateAt + 1);
+    expect(mainStart).toBeGreaterThan(validateAt);
     // Match the outer branch, not the nested DATABASE_URL check.
-    const mainEnd = workflowLines.indexOf(`${indent}fi`, validateAt + 2);
-    expect(mainEnd).toBeGreaterThan(validateAt + 2);
-    const mainBranch = workflowLines.slice(validateAt + 2, mainEnd);
+    const mainEnd = workflowLines.indexOf(`${indent}fi`, mainStart + 1);
+    expect(mainEnd).toBeGreaterThan(mainStart);
+    const mainBranch = workflowLines.slice(mainStart + 1, mainEnd);
     const readsBootstrapPassword = (line: string) =>
       line.trimStart().startsWith("_PW=$(grep '^POSTGRES_PASSWORD='");
     expect(mainBranch.filter(readsBootstrapPassword)).toHaveLength(1);

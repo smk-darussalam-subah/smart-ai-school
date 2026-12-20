@@ -12,6 +12,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
+import { isDeepStrictEqual } from 'node:util';
 import { Prisma } from '@prisma/client';
 import { AuthUser } from '@smk/auth';
 import { PrismaService } from '../prisma/prisma.service';
@@ -25,7 +26,7 @@ import {
   kaprogClassWhere,
   resolveActiveKaprogMajorScope,
 } from '../common/helpers/appointment-scope.helper';
-import { CreateRppDto, ListRppQueryDto, ReviewRppDto, UpdateRppDto } from './dto/rpp.dto';
+import { CreateRppDto, ListRppQueryDto, ReviewRppDto, SubmitRppDto, UpdateRppDto } from './dto/rpp.dto';
 
 // W3-4: One-step consistent policy dengan role-aware audit trail.
 // - WAKA_KURIKULUM: dapat melakukan Review (catatan + minta revisi) dan Approval
@@ -34,6 +35,10 @@ import { CreateRppDto, ListRppQueryDto, ReviewRppDto, UpdateRppDto } from './dto
 // SUPER_ADMIN remains a read/archive recovery role, not a pedagogical reviewer.
 const REVIEWER_ROLES = ['SUPER_ADMIN', 'KEPALA_SEKOLAH', 'WAKA_KURIKULUM', 'KAPROG'] as const;
 const EDITABLE_STATUSES = ['draft', 'revision'] as const;
+
+function versionConflict(message = 'Modul Ajar sudah berubah. Buka versi terbaru dari daftar sebelum melanjutkan.') {
+  return new ConflictException({ code: 'RPP_VERSION_CONFLICT', message });
+}
 
 const RPP_SELECT = {
   id: true,
@@ -195,28 +200,48 @@ export class RppService {
     // classId + subject + academicYear. Mencegah guru membuat Modul Ajar
     // untuk kelas/mapel yang bukan assignmennya dengan menebak UUID kelas.
     await this.assertTeachingAssignment(teacherId, dto.classId, dto.subject, dto.academicYear);
-    return this.writeTransaction(async (tx) => {
-      await this.academicPeriod.assertWritablePeriodWithCutoverLock(tx, {
-        academicYear: dto.academicYear,
-        semester: dto.semester,
-      });
-      return tx.rpp.create({
-        data: {
-          teacherId,
-          classId: dto.classId ?? null,
-          subject: dto.subject,
-          title: dto.title,
-          content: dto.content ?? null,
-          body: dto.body ? (dto.body as Prisma.InputJsonValue) : Prisma.DbNull,
-          fileUrl: dto.fileUrl ?? null,
+    const fields = {
+      teacherId,
+      classId: dto.classId ?? null,
+      subject: dto.subject,
+      title: dto.title,
+      content: dto.content ?? null,
+      fileUrl: dto.fileUrl ?? null,
+      academicYear: dto.academicYear,
+      semester: dto.semester,
+      status: dto.submit ? 'submitted' as const : 'draft' as const,
+    };
+    try {
+      return await this.writeTransaction(async (tx) => {
+        await this.academicPeriod.assertWritablePeriodWithCutoverLock(tx, {
           academicYear: dto.academicYear,
           semester: dto.semester,
-          status: dto.submit ? 'submitted' : 'draft',
-          submittedAt: dto.submit ? new Date() : null,
-        },
+        });
+        return tx.rpp.create({
+          data: {
+            ...fields,
+            id: dto.requestId,
+            body: dto.body ? (dto.body as Prisma.InputJsonValue) : Prisma.DbNull,
+            submittedAt: dto.submit ? new Date() : null,
+          },
+          select: RPP_SELECT,
+        });
+      });
+    } catch (error) {
+      if (!dto.requestId || !(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') {
+        throw error;
+      }
+      // The primary key serializes concurrent creates. Read after the failed transaction has rolled back.
+      const saved = await this.prisma.rpp.findFirst({
+        where: { id: dto.requestId, teacherId, archivedAt: null },
         select: RPP_SELECT,
       });
-    });
+      if (!saved || !Object.entries(fields).every(([key, value]) => saved[key as keyof typeof fields] === value)
+        || !isDeepStrictEqual(saved.body, dto.body ?? null)) {
+        throw versionConflict('Simpan ulang tidak cocok dengan draf tersimpan. Periksa daftar Modul Ajar sebelum melanjutkan.');
+      }
+      return saved;
+    }
   }
 
   /** Edit hanya milik sendiri + status draft/revision. */
@@ -231,18 +256,23 @@ export class RppService {
         subject: true,
         academicYear: true,
         semester: true,
+        updatedAt: true,
       },
     });
     if (!existing) throw new NotFoundException('RPP tidak ditemukan');
     if (!(EDITABLE_STATUSES as readonly string[]).includes(existing.status)) {
       throw new ConflictException(`RPP berstatus '${existing.status}' tidak bisa diedit`);
     }
+    const version = existing.updatedAt;
+    if (dto.expectedUpdatedAt && Date.parse(dto.expectedUpdatedAt) !== version.getTime()) {
+      throw versionConflict();
+    }
     // W3-6: jika update mengubah classId/subject/academicYear, validasi assignment baru.
     const newClassId = dto.classId !== undefined ? dto.classId : existing.classId;
     const newSubject = dto.subject !== undefined ? dto.subject : existing.subject;
     const newYear = dto.academicYear !== undefined ? dto.academicYear : existing.academicYear;
     await this.assertTeachingAssignment(teacherId, newClassId, newSubject, newYear);
-    const changed = await this.writeTransaction(async (tx) => {
+    return this.writeTransaction(async (tx) => {
       await this.academicPeriod.assertWritablePeriodWithCutoverLock(tx, {
         academicYear: existing.academicYear,
         semester: existing.semester,
@@ -254,9 +284,11 @@ export class RppService {
           semester: nextSemester,
         });
       }
-      return tx.rpp.updateMany({
-        where: { id, teacherId, status: existing.status, archivedAt: null },
+      const changed = await tx.rpp.updateMany({
+        where: { id, teacherId, status: existing.status, archivedAt: null, updatedAt: version },
         data: {
+          // A successful write must advance the token even within the same millisecond.
+          updatedAt: new Date(Math.max(Date.now(), version.getTime() + 1)),
           ...(dto.subject !== undefined ? { subject: dto.subject } : {}),
           ...(dto.title !== undefined ? { title: dto.title } : {}),
           ...(dto.content !== undefined ? { content: dto.content } : {}),
@@ -269,17 +301,15 @@ export class RppService {
           ...(dto.semester !== undefined ? { semester: dto.semester } : {}),
         },
       });
+      if (changed.count !== 1) throw versionConflict();
+      const updated = await tx.rpp.findUnique({ where: { id }, select: RPP_SELECT });
+      if (!updated) throw new NotFoundException('RPP tidak ditemukan setelah diperbarui');
+      return updated;
     });
-    if (changed.count !== 1) {
-      throw new ConflictException('Status Modul Ajar berubah. Muat ulang sebelum menyimpan edit.');
-    }
-    const updated = await this.prisma.rpp.findUnique({ where: { id }, select: RPP_SELECT });
-    if (!updated) throw new NotFoundException('RPP tidak ditemukan setelah diperbarui');
-    return updated;
   }
 
   /** draft|revision → submitted (milik sendiri). */
-  async submit(id: string, user: AuthUser) {
+  async submit(id: string, dto: SubmitRppDto, user: AuthUser) {
     const teacherId = await this.resolveTeacherId(user.keycloakId);
     const existing = await this.prisma.rpp.findFirst({
       where: { id, teacherId },
@@ -291,25 +321,32 @@ export class RppService {
         fileUrl: true,
         academicYear: true,
         semester: true,
+        updatedAt: true,
       },
     });
     if (!existing) throw new NotFoundException('RPP tidak ditemukan');
     if (!(EDITABLE_STATUSES as readonly string[]).includes(existing.status)) {
       throw new ConflictException(`RPP berstatus '${existing.status}' tidak bisa di-submit`);
     }
+    const version = existing.updatedAt;
+    if (!dto.expectedUpdatedAt) {
+      throw versionConflict('Versi draf belum tersedia. Buka kembali Modul Ajar dari daftar sebelum mengajukan.');
+    }
+    if (Date.parse(dto.expectedUpdatedAt) !== version.getTime()) throw versionConflict();
     if (!existing.content && !existing.fileUrl && !existing.body) {
       throw new BadRequestException('Modul Ajar kosong — isi struktur/teks atau lampiran dulu');
     }
-    const changed = await this.writeTransaction(async (tx) => {
+    return this.writeTransaction(async (tx) => {
       await this.academicPeriod.assertWritablePeriodWithCutoverLock(tx, {
         academicYear: existing.academicYear,
         semester: existing.semester,
       });
-      return tx.rpp.updateMany({
-        where: { id, teacherId, status: existing.status, archivedAt: null },
+      const changed = await tx.rpp.updateMany({
+        where: { id, teacherId, status: existing.status, archivedAt: null, updatedAt: version },
         data: {
           status: 'submitted',
           submittedAt: new Date(),
+          updatedAt: new Date(Math.max(Date.now(), version.getTime() + 1)),
           curriculumReviewerId: null,
           curriculumReviewerName: null,
           curriculumReviewNote: null,
@@ -320,13 +357,11 @@ export class RppService {
           finalApprovedAt: null,
         },
       });
+      if (changed.count !== 1) throw versionConflict();
+      const submitted = await tx.rpp.findUnique({ where: { id }, select: RPP_SELECT });
+      if (!submitted) throw new NotFoundException('RPP tidak ditemukan setelah diajukan');
+      return submitted;
     });
-    if (changed.count !== 1) {
-      throw new ConflictException('Status Modul Ajar berubah. Muat ulang sebelum mengajukan.');
-    }
-    const submitted = await this.prisma.rpp.findUnique({ where: { id }, select: RPP_SELECT });
-    if (!submitted) throw new NotFoundException('RPP tidak ditemukan setelah diajukan');
-    return submitted;
   }
 
   /** submitted -> curriculum_reviewed -> approved; revision wajib bercatatan. */

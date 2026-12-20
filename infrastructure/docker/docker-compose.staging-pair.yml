@@ -1,0 +1,38 @@
+# Applied only by the guarded staging application rollout.
+services:
+  api:
+    container_name: smk-staging-pair-${DIIS_STAGING_SLOT:?missing staging slot}-api
+    image: diis-staging-pair-api:${DIIS_STAGING_RELEASE:?missing staging release}
+    build:
+      labels:
+        org.diis.staging.release: ${DIIS_STAGING_RELEASE:?missing staging release}
+        org.opencontainers.image.revision: ${DIIS_STAGING_REVISION:?missing staging revision}
+    ports: !reset []
+    networks: !override
+      smk-network:
+        aliases:
+          - smk-staging-pair-${DIIS_STAGING_RELEASE:?missing staging release}-api
+      smk-staging-net:
+        aliases:
+          - smk-staging-pair-${DIIS_STAGING_SLOT:?missing staging slot}-api
+          - smk-staging-pair-${DIIS_STAGING_RELEASE:?missing staging release}-api
+  web:
+    container_name: smk-staging-pair-${DIIS_STAGING_SLOT:?missing staging slot}-web
+    image: diis-staging-pair-web:${DIIS_STAGING_RELEASE:?missing staging release}
+    build:
+      args:
+        API_URL: http://smk-staging-pair-${DIIS_STAGING_RELEASE:?missing staging release}-api:3001
+        NEXT_DEPLOYMENT_ID: ${DIIS_STAGING_RELEASE:?missing staging release}
+      labels:
+        org.diis.staging.release: ${DIIS_STAGING_RELEASE:?missing staging release}
+        org.opencontainers.image.revision: ${DIIS_STAGING_REVISION:?missing staging revision}
+    environment:
+      API_URL: http://smk-staging-pair-${DIIS_STAGING_RELEASE:?missing staging release}-api:3001
+    ports: !reset []
+    networks: !override
+      smk-staging-net:
+        aliases:
+          - smk-staging-pair-${DIIS_STAGING_SLOT:?missing staging slot}-web
+          - smk-staging-pair-${DIIS_STAGING_RELEASE:?missing staging release}-web
+  api-migrate:
+    image: diis-staging-pair-migrate:${DIIS_STAGING_RELEASE:?missing staging release}
