@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-API_CONTAINER="${DIIS_API_CONTAINER:-smk-api}"
+API_CONTAINER="${DIIS_API_CONTAINER:-}"
 ENDPOINT_PATH="${DIIS_APPOINTMENT_ENDPOINT_PATH:-/api/v1/appointments/activate-due}"
 REQUEST_TIMEOUT_MS="${DIIS_APPOINTMENT_REQUEST_TIMEOUT_MS:-30000}"
 MAX_ATTEMPTS="${DIIS_APPOINTMENT_MAX_ATTEMPTS:-3}"
@@ -14,11 +14,6 @@ log() {
 if ! command -v docker >/dev/null 2>&1; then
   log "appointment activation failed: docker command not found"
   exit 127
-fi
-
-if ! docker inspect --format '{{.State.Running}}' "$API_CONTAINER" 2>/dev/null | grep -qx 'true'; then
-  log "appointment activation failed: API container is not running"
-  exit 1
 fi
 
 case "$REQUEST_TIMEOUT_MS" in
@@ -57,11 +52,49 @@ if (( 10#$RETRY_DELAY_SECONDS > 300 )); then
   exit 2
 fi
 
-run_once() {
+resolve_api_container() {
+  local active release slot candidate
+  if [[ -n "$API_CONTAINER" && "$API_CONTAINER" != smk-api ]]; then
+    docker inspect --format '{{if .State.Running}}{{.Id}}{{end}}' "$API_CONTAINER" 2>/dev/null
+    return
+  fi
+  local state=/home/appuser/.local/state/diis-production-pair
+  if [[ ! -d "$state" ]] ||
+      [[ -f "$state/bootstrap-recovered.json" && ! -e "$state/bootstrap.json" &&
+         ! -e "$state/bootstrapped.json" && ! -e "$state/gate/active" ]]; then
+    docker inspect --format '{{if .State.Running}}{{.Id}}{{end}}' smk-api 2>/dev/null
+    return
+  fi
+  active=$(readlink "$state/gate/active") || return 1
+  [[ "$active" =~ ^releases/([a-z0-9][a-z0-9-]{0,35}-([abl]))$ ]] || return 1
+  release=${BASH_REMATCH[1]}
+  slot=${BASH_REMATCH[2]}
+  candidate=$(docker inspect --format '{{if .State.Running}}{{.Id}} {{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}} {{index .Config.Labels "org.diis.production.release"}}{{end}}' \
+    "smk-production-pair-$slot-api") || return 1
+  local ident project service label
+  read -r ident project service label <<< "$candidate"
+  [[ "$ident" =~ ^[0-9a-f]{64}$ && "$project" == "smk-production-pair-$slot" && "$service" == api ]] || return 1
+  [[ "$label" == "$release" || ( "$slot" == l && -z "$label" ) ]] || return 1
+  [[ "$(readlink "$state/gate/active")" == "$active" ]] || return 1
+  printf '%s\n' "$ident"
+}
+
+run_once() (
+  local target
+  if [[ -z "$API_CONTAINER" || "$API_CONTAINER" == smk-api ]]; then
+    if [[ -e /home/appuser/.local/state/diis-deploy/deploy.lock ]]; then
+      exec 7</home/appuser/.local/state/diis-deploy/deploy.lock
+      flock --shared --nonblock 7 || return 1
+    elif [[ -d /home/appuser/.local/state/diis-production-pair ]]; then
+      return 1
+    fi
+  fi
+  target=$(resolve_api_container) || return 1
+  [[ "$target" =~ ^[0-9a-f]{64}$ ]] || return 1
   docker exec \
     -e DIIS_APPOINTMENT_ENDPOINT_PATH="$ENDPOINT_PATH" \
     -e DIIS_APPOINTMENT_REQUEST_TIMEOUT_MS="$REQUEST_TIMEOUT_MS" \
-    "$API_CONTAINER" \
+    "$target" \
     node -e '
 const http = require("node:http");
 
@@ -155,7 +188,7 @@ req.on("error", (error) => {
 });
 req.end();
 '
-}
+)
 
 attempt=1
 last_status=1

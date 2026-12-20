@@ -123,7 +123,14 @@ describe('deployment workflow safety contract', () => {
 
   it('keeps staging deploy read-only toward the shared production ingress', () => {
     expect(workflow).toContain('bash "$INGRESS_SCRIPT" preflight-staging');
-    expect(workflow).toContain('bash "$INGRESS_SCRIPT" post-staging');
+    const stagingRollout = readFileSync(
+      path.join(path.dirname(ingressScriptPath), 'staging-pair-rollout.py'),
+      'utf8',
+    );
+    expect(workflow).toContain('python3 "$STAGING_PAIR_ROLLOUT" preflight');
+    expect(workflow).toContain('python3 "$STAGING_PAIR_ROLLOUT" rollout "$EXPECTED_SHA"');
+    expect(stagingRollout).toContain('"rollout-production" if ENVIRONMENT == "production" else "post-staging"');
+    expect(stagingRollout).toContain('ingress_operation, *postcheck');
     expect(workflow).not.toContain(
       'cp "$WORK_DIR/infrastructure/nginx/nginx.conf" "$PROD_NGINX_DIR/nginx.conf"',
     );
@@ -183,16 +190,33 @@ describe('deployment workflow safety contract', () => {
     }
 
     const preflight = workflow.indexOf('bash "$INGRESS_SCRIPT" preflight-staging');
-    const imageBuild = workflow.indexOf(
-      'bash "$COMPOSE_APPLICATION_HELPER" build-app "$BRANCH" "$ENV_FILE"',
-    );
-    const appDeploy = workflow.indexOf(
-      'bash "$COMPOSE_APPLICATION_HELPER" deploy-app "$BRANCH" "$ENV_FILE"',
-    );
-    const postcheck = workflow.indexOf('bash "$INGRESS_SCRIPT" post-staging');
+    const pairPreflight = workflow.indexOf('python3 "$STAGING_PAIR_ROLLOUT" preflight');
+    const pairDeploy = workflow.indexOf('python3 "$STAGING_PAIR_ROLLOUT" rollout');
+    const productionPreflight = workflow.indexOf('python3 -B "$PRODUCTION_PAIR_ROLLOUT" --production preflight');
+    const productionDeploy = workflow.indexOf('python3 -B "$PRODUCTION_PAIR_ROLLOUT" --production rollout');
+    const bootstrap = workflow.indexOf('python3 -B "$PRODUCTION_PAIR_BOOTSTRAP" "$PRODUCTION_PREVIOUS_SHA"');
     expect(preflight).toBeGreaterThan(-1);
-    expect(preflight).toBeLessThan(imageBuild);
-    expect(postcheck).toBeGreaterThan(appDeploy);
+    expect(pairPreflight).toBeGreaterThan(preflight);
+    expect(pairDeploy).toBeGreaterThan(pairPreflight);
+    expect(productionPreflight).toBeGreaterThan(pairPreflight);
+    expect(bootstrap).toBeGreaterThan(pairDeploy);
+    expect(productionDeploy).toBeGreaterThan(bootstrap);
+    expect(workflow.slice(pairDeploy, bootstrap)).toContain('exit 0');
+    expect(workflow).not.toContain('deploy-app "$BRANCH"');
+    expect(workflow).toContain('reason=appointment-worker-handoff-unverified');
+  });
+
+  it('checks the staging pair admission and rollback state machine on Linux', () => {
+    const controllerTest = path.join(
+      repositoryRoot,
+      'infrastructure/deploy/tests/staging-pair-rollout-test.py',
+    );
+    expect(existsSync(controllerTest)).toBe(true);
+    if (process.platform === 'linux') {
+      const result = spawnSync('python3', ['-B', controllerTest], { encoding: 'utf8' });
+      expect(result.status).toBe(0);
+      expect(result.stderr).toContain('OK');
+    }
   });
 
   it('keeps application deploy independent from the uncommissioned backup image', () => {
@@ -210,12 +234,53 @@ describe('deployment workflow safety contract', () => {
     expect(workflow).toContain(
       'COMPOSE_APPLICATION_HELPER="$WORK_DIR/infrastructure/deploy/compose-application.sh"',
     );
-    expect(workflow.match(/bash "\$COMPOSE_APPLICATION_HELPER"/g)).toHaveLength(4);
-    for (const operation of ['init-staging', 'build-app', 'migrate', 'deploy-app']) {
-      expect(workflow).toContain(
-        `bash "$COMPOSE_APPLICATION_HELPER" ${operation} "$BRANCH" "$ENV_FILE"`,
-      );
-    }
+    const invokeHelper = 'bash "$COMPOSE_APPLICATION_HELPER"';
+    const expectedCalls = [
+      'validate-staging-db',
+      'init-staging',
+    ].map((operation) => `${invokeHelper} ${operation} "$BRANCH" "$ENV_FILE"`);
+    const workflowLines = workflow.split(/\r?\n/);
+    // Also count inline calls that would not appear as standalone command lines.
+    expect(workflow.split(invokeHelper)).toHaveLength(expectedCalls.length + 1);
+    expect(
+      workflowLines.map((line) => line.trim()).filter((line) => line.startsWith(invokeHelper)),
+    ).toEqual(expectedCalls);
+
+    const validateAt = workflowLines.findIndex((line) => line.trim() === expectedCalls[0]);
+    expect(validateAt).toBeGreaterThan(0);
+    const stagingBranch = workflowLines[validateAt - 1] ?? '';
+    expect(stagingBranch.trim()).toBe('if [ "$BRANCH" = "staging" ]; then');
+    const indent = stagingBranch.match(/^[ \t]*/)?.[0] ?? '';
+    const mainStart = workflowLines.indexOf(`${indent}else`, validateAt + 1);
+    expect(mainStart).toBeGreaterThan(validateAt);
+    // Match the outer branch, not the nested DATABASE_URL check.
+    const mainEnd = workflowLines.indexOf(`${indent}fi`, mainStart + 1);
+    expect(mainEnd).toBeGreaterThan(mainStart);
+    const mainBranch = workflowLines.slice(mainStart + 1, mainEnd);
+    const readsBootstrapPassword = (line: string) =>
+      line.trimStart().startsWith("_PW=$(grep '^POSTGRES_PASSWORD='");
+    expect(mainBranch.filter(readsBootstrapPassword)).toHaveLength(1);
+    expect(workflowLines.filter(readsBootstrapPassword)).toHaveLength(1);
+
+    const writesEnvFile =
+      /(?:\bsed[ \t]+-i[ \t]+[^\r\n]*[ \t]+|>>?[ \t]*)"\$(?:ENV_FILE|\{ENV_FILE\})"/;
+    const writesDatabaseUrl = (line: string) =>
+      writesEnvFile.test(line) &&
+      (line.includes('^DATABASE_URL=') || line.includes('\\nDATABASE_URL='));
+    const mainDatabaseWrites = mainBranch.filter(writesDatabaseUrl);
+    expect(mainDatabaseWrites).toHaveLength(2);
+    expect(workflowLines.filter(writesDatabaseUrl)).toEqual(mainDatabaseWrites);
+    const writesBeforeValidation = workflowLines
+      .slice(0, validateAt)
+      .filter((line) => !line.trimStart().startsWith('#') && writesEnvFile.test(line));
+    expect(writesBeforeValidation).toEqual([]);
+
+    const redisReplacementAt = workflowLines.findIndex(
+      (line) =>
+        line.trimStart().startsWith('sed -i "s|^REDIS_URL=.*|REDIS_URL=') &&
+        writesEnvFile.test(line),
+    );
+    expect(redisReplacementAt).toBeGreaterThan(validateAt);
     expect(workflow).not.toContain('COMPOSE_ARGS=');
     expect(workflow).not.toContain('BUILD_ARG_API=');
     expect(compose).toContain(
@@ -228,14 +293,16 @@ describe('deployment workflow safety contract', () => {
       encoding: 'utf8',
     });
     expect(result.status).toBe(0);
+    const markers = result.stdout.split(/\r?\n/);
     for (const marker of [
       'APPROVED_OPERATIONS_EXACT_OK',
       'COMMAND_SMUGGLING_MATRIX_REJECTED_OK',
+      'STAGING_DATABASE_INVALID_INPUTS_REJECTED_WITHOUT_DOCKER_OR_SECRET_OUTPUT',
       'DIRECT_BACKUP_GUARD_RETAINED_OK',
-      'REAL_COMPOSE_APPLICATION_MODELS_OK',
-      'COMPOSE_APPLICATION_CONTRACT_PASS cases=5',
+      'REAL_COMPOSE_APPLICATION_MODELS_OK role-routing=verified',
+      'COMPOSE_APPLICATION_CONTRACT_PASS',
     ]) {
-      expect(result.stdout).toContain(marker);
+      expect(markers).toContain(marker);
     }
   });
 
@@ -244,7 +311,7 @@ describe('deployment workflow safety contract', () => {
       'bash "$INGRESS_SCRIPT" preflight-production "$NGINX_CONFIG_SHA" "$NGINX_ROLLBACK_CONFIG"',
     );
     expect(workflow).toContain(
-      'bash "$INGRESS_SCRIPT" rollout-production "$NGINX_CONFIG_SHA" "$NGINX_ROLLBACK_CONFIG"',
+      'python3 -B "$PRODUCTION_PAIR_ROLLOUT" --production rollout',
     );
     expect(ingressScript).toContain('candidate-nginx-config-invalid');
     expect(ingressScript).toContain('nginx-recreate-exhausted');

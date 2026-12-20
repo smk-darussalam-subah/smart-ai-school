@@ -3,6 +3,7 @@
 import copy
 import importlib.util
 from pathlib import Path
+import shutil
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -14,11 +15,19 @@ SPEC = importlib.util.spec_from_file_location('standard_deploy_compose_handoff',
 HANDOFF = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(HANDOFF)
 
+# Audit the historical receipt at the last reviewed source that contains it.
+# The live deployment contract is exercised separately against this checkout.
+REVIEWED_HANDOFF = 'ec854c730b578b2b6e95df3f2e0fcfa1f673f3b9'
+
+
+def reviewed_read(root, path):
+    return HANDOFF.git_blob(root, REVIEWED_HANDOFF, path)
+
 
 def packet():
-    evidence = HANDOFF.parse(HANDOFF.read(ROOT, HANDOFF.EVIDENCE), 'evidence-json')
-    report = HANDOFF.read(ROOT, HANDOFF.REPORT)
-    sources = {path: HANDOFF.read(ROOT, path) for path in HANDOFF.SOURCE}
+    evidence = HANDOFF.parse(reviewed_read(ROOT, HANDOFF.EVIDENCE), 'evidence-json')
+    report = reviewed_read(ROOT, HANDOFF.REPORT)
+    sources = {path: reviewed_read(ROOT, path) for path in HANDOFF.SOURCE}
     changes = HANDOFF.expected_changes(ROOT, evidence['sourceManifest'])
     return evidence, report, sources, changes
 
@@ -42,7 +51,8 @@ class Contract(unittest.TestCase):
         self.assertIs(subprocess.check_output, original)
         self.assertEqual(observed, [['git', 'show', 'abc:docs/audits/historical.md']])
 
-    def test_actual_handoff_and_predecessor_chain(self):
+    @patch.object(HANDOFF, 'read', side_effect=reviewed_read)
+    def test_actual_handoff_and_predecessor_chain(self, _read):
         self.assertEqual(HANDOFF.validate_package(), {
             'sourceFiles': 8,
             'pathCount': 10,
@@ -69,7 +79,8 @@ class Contract(unittest.TestCase):
                     workflow,
                 )
 
-    def test_unrelated_future_path_only_blocks_exact_packaging_gate(self):
+    @patch.object(HANDOFF, 'read', side_effect=reviewed_read)
+    def test_unrelated_future_path_only_blocks_exact_packaging_gate(self, _read):
         expected = set(HANDOFF.SOURCE) | {HANDOFF.REPORT, HANDOFF.EVIDENCE}
         original = HANDOFF.workspace_paths
         HANDOFF.workspace_paths = lambda _root: expected | {'docs/future-change.md'}
@@ -111,6 +122,12 @@ class Contract(unittest.TestCase):
         bad_changes['.github/workflows/deploy.yml']['status'] = 'added'
         with self.assertRaisesRegex(HANDOFF.ValidationError, 'change-binding'):
             HANDOFF.validate_packet(evidence, report, sources, bad_changes)
+
+    def test_live_staging_compose_contract(self):
+        contract = ROOT / 'infrastructure/deploy/tests/compose-application-contract.sh'
+        bash = shutil.which('bash')
+        self.assertIsNotNone(bash)
+        subprocess.run([bash, str(contract)], cwd=ROOT, check=True, timeout=120)
 
     def test_duplicate_json_key_is_rejected(self):
         with self.assertRaisesRegex(HANDOFF.ValidationError, 'evidence-json'):
