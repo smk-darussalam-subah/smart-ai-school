@@ -2,7 +2,7 @@
 
 The staging workflow uses the pair controller. The existing shared ingress keeps
 its staging upstream names and does not load the staging pair gate configuration.
-The production workflow keeps its application and ingress steps.
+The [production profile](PRODUCTION-PAIR-ROLLOUT.md) uses a separate gate and state directory.
 
 ## Commissioning contract
 
