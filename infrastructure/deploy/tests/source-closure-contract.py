@@ -1116,17 +1116,26 @@ class Publisher(unittest.TestCase):
 
     def test_publication_workflow_requires_registry_roundtrip_receipt(self):
         workflow = (ROOT/'.github/workflows/backup-image.yml').read_text()
+        legacy, staging = workflow.split('\n  publish-staging-oci:\n', 1)
         for required in ('repo-digests.json', 'imagetools inspect --raw',
                          'docker pull --platform linux/amd64', '--registry-roundtrip',
                          'verify-published-backup-image.py verify',
                          'REGISTRY_PUBLICATION_AMBIGUOUS retry=prohibited',
                          'diis-backup-publication-receipt', 'if-no-files-found: error'):
-            self.assertIn(required, workflow)
+            self.assertIn(required, legacy)
         self.assertNotIn("docker image inspect --format '{{json .RepoDigests}}' \"$tag\"\n",
                          workflow)
-        uses = re.findall(r'^\s*- uses: ([^\s]+)$', workflow, re.MULTILINE)
+        uses = re.findall(r'^\s*- uses: ([^\s]+)$', legacy, re.MULTILINE)
         self.assertEqual(len(uses), 5)
         self.assertTrue(all(re.fullmatch(r'[^@]+@[a-f0-9]{40}', item) for item in uses))
+        staging_uses = re.findall(r'^\s*- uses: ([^\s]+)$', staging, re.MULTILINE)
+        self.assertEqual([item.split('@', 1)[0] for item in staging_uses],
+                         ['actions/checkout', 'actions/download-artifact', 'actions/upload-artifact'])
+        self.assertTrue(all(re.fullmatch(r'[^@]+@[a-f0-9]{40}', item) for item in staging_uses))
+        self.assertIn("github.ref == 'refs/heads/staging' && inputs.source_sha == github.sha", staging)
+        self.assertIn('environment: staging-image-publication', staging)
+        self.assertLess(staging.index('staging-oci-publication.py preflight'),
+                        staging.index('actions/download-artifact@'))
         self.assertIn('\n  workflow_dispatch:', workflow)
         self.assertIn("  push:\n    tags:\n      - 'w10d-backup-build-*'", workflow)
         self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.operation == 'publish'", workflow)
