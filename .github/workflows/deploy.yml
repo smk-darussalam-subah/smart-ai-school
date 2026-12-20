@@ -6,6 +6,11 @@ on:
       - staging
       - main
   workflow_dispatch:
+    inputs:
+      staging_digest_receipt_sha256:
+        description: SHA-256 of the reviewed staging image receipt installed on the host
+        type: string
+        required: false
 
 concurrency:
   group: diis-shared-host-deployment
@@ -36,6 +41,9 @@ jobs:
     needs: validate-deployment-context
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
 
     environment:
       name: ${{ github.ref_name == 'main' && 'production' || 'staging' }}
@@ -56,6 +64,9 @@ jobs:
           DIIS_VAPID_PUBLIC_KEY: ${{ secrets.VAPID_PUBLIC_KEY }}
           DIIS_VAPID_PRIVATE_KEY: ${{ secrets.VAPID_PRIVATE_KEY }}
           DIIS_VAPID_SUBJECT: ${{ secrets.VAPID_SUBJECT || 'mailto:admin@smkdarussalamsubah.sch.id' }}
+          DIIS_STAGING_DIGEST_RECEIPT_SHA256: ${{ inputs.staging_digest_receipt_sha256 }}
+          DIIS_STAGING_PULL_ACTOR: ${{ github.actor }}
+          DIIS_STAGING_PULL_TOKEN: ${{ github.ref == 'refs/heads/staging' && inputs.staging_digest_receipt_sha256 && github.token || '' }}
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: appuser
@@ -64,7 +75,7 @@ jobs:
           # Staging uses a no-cache monorepo build; keep the SSH command alive
           # long enough to finish the build, migration, health-check, and post-check.
           command_timeout: 20m
-          envs: DIIS_GITHUB_REF,DIIS_DEPLOY_BRANCH,DIIS_EXPECTED_SHA,DIIS_RUN_ID,DIIS_RUN_ATTEMPT,DIIS_VAPID_PUBLIC_KEY,DIIS_VAPID_PRIVATE_KEY,DIIS_VAPID_SUBJECT
+          envs: DIIS_GITHUB_REF,DIIS_DEPLOY_BRANCH,DIIS_EXPECTED_SHA,DIIS_RUN_ID,DIIS_RUN_ATTEMPT,DIIS_VAPID_PUBLIC_KEY,DIIS_VAPID_PRIVATE_KEY,DIIS_VAPID_SUBJECT,DIIS_STAGING_DIGEST_RECEIPT_SHA256,DIIS_STAGING_PULL_ACTOR,DIIS_STAGING_PULL_TOKEN
           script: |
             set -euo pipefail
 
@@ -76,6 +87,15 @@ jobs:
             [[ "${DIIS_RUN_ID:?}" =~ ^[1-9][0-9]*$ ]] || exit 64
             [[ "${DIIS_RUN_ATTEMPT:?}" =~ ^[1-9][0-9]*$ ]] || exit 64
             BRANCH="$DIIS_DEPLOY_BRANCH"
+            staging_receipt_args=()
+            if [ -n "${DIIS_STAGING_DIGEST_RECEIPT_SHA256:-}" ]; then
+              [ "$BRANCH" = "staging" ] || exit 64
+              [[ "$DIIS_STAGING_DIGEST_RECEIPT_SHA256" =~ ^[0-9a-f]{64}$ ]] || exit 64
+              receipt="$HOME/.local/state/diis-deploy/staging-digest/$DIIS_STAGING_DIGEST_RECEIPT_SHA256.json"
+              [ -f "$receipt" ] && [ ! -L "$receipt" ] || exit 64
+              [ "$(stat -c '%a %u' -- "$receipt")" = "600 $(id -u)" ] || exit 64
+              staging_receipt_args=(--image-receipt "$receipt" --image-receipt-sha256 "$DIIS_STAGING_DIGEST_RECEIPT_SHA256")
+            fi
             EXPECTED_SHA="$DIIS_EXPECTED_SHA"
             RUN_ID="$DIIS_RUN_ID"
             RUN_ATTEMPT="$DIIS_RUN_ATTEMPT"
@@ -106,6 +126,7 @@ jobs:
             NGINX_ROLLBACK_CONFIG=""
             NGINX_AUTHORITY_CONFIG=""
             INGRESS_ROLLOUT_HANDOFF=0
+            STAGING_PULL_DOCKER_CONFIG=""
 
             preserve_unconsumed_rollback() {
               local recovery_dir recovery_path digest_line digest
@@ -121,6 +142,10 @@ jobs:
             }
 
             cleanup_deploy_temp() {
+              if [ -n "$STAGING_PULL_DOCKER_CONFIG" ]; then
+                rm -f -- "$STAGING_PULL_DOCKER_CONFIG/config.json"
+                rmdir -- "$STAGING_PULL_DOCKER_CONFIG" || true
+              fi
               if [ -n "$NGINX_AUTHORITY_CONFIG" ] && [ -f "$NGINX_AUTHORITY_CONFIG" ]; then
                 rm -f "$NGINX_AUTHORITY_CONFIG"
               fi
@@ -387,9 +412,16 @@ jobs:
             echo "Private class-activity media storage ready (${BRANCH} isolated)"
 
             if [ "$BRANCH" = "staging" ]; then
+              if [ "${#staging_receipt_args[@]}" -gt 0 ]; then
+                STAGING_PULL_DOCKER_CONFIG=$(mktemp -d "$DEPLOY_LOCK_DIR/staging-pull.XXXXXX")
+                export DOCKER_CONFIG="$STAGING_PULL_DOCKER_CONFIG"
+                printf '%s' "${DIIS_STAGING_PULL_TOKEN:?missing package reader}" | \
+                  docker login ghcr.io --username "${DIIS_STAGING_PULL_ACTOR:?missing package reader identity}" --password-stdin >/dev/null
+                unset DIIS_STAGING_PULL_TOKEN
+              fi
               python3 "$STAGING_PAIR_ROLLOUT" rollout "$EXPECTED_SHA" "$RUN_ID" "$RUN_ATTEMPT" \
                 "$AUTHORITATIVE_MAIN_SHA" "$AUTHORITATIVE_MAIN_TREE" \
-                "$AUTHORITY_CONFIG_SHA" "$NGINX_AUTHORITY_CONFIG"
+                "$AUTHORITY_CONFIG_SHA" "$NGINX_AUTHORITY_CONFIG" "${staging_receipt_args[@]}"
               echo "✅ Deploy berhasil! Branch: staging"
               exit 0
             fi
