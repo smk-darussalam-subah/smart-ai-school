@@ -11,14 +11,10 @@ on:
         description: SHA-256 of the reviewed staging image receipt installed on the host
         type: string
         required: false
-      staging_publish_build_run:
-        description: Staging OCI build run to publish under the protected image environment
-        type: string
-        required: false
-      staging_publish_approval_sha256:
-        description: SHA-256 of the approved private-publication packet
-        type: string
-        required: false
+
+concurrency:
+  group: diis-shared-host-deployment
+  cancel-in-progress: false
 
 jobs:
   validate-deployment-context:
@@ -35,14 +31,7 @@ jobs:
           DIIS_EXPECTED_SHA: ${{ github.sha }}
           DIIS_RUN_ID: ${{ github.run_id }}
           DIIS_RUN_ATTEMPT: ${{ github.run_attempt }}
-          DIIS_PUBLISH_BUILD: ${{ inputs.staging_publish_build_run }}
-          DIIS_PUBLISH_APPROVAL: ${{ inputs.staging_publish_approval_sha256 }}
-          DIIS_STAGING_DIGEST_RECEIPT_SHA256: ${{ inputs.staging_digest_receipt_sha256 }}
         run: |
-          if [ -n "$DIIS_PUBLISH_BUILD$DIIS_PUBLISH_APPROVAL" ]; then
-            [ "$DIIS_DEPLOY_BRANCH" = "staging" ] && [ -z "$DIIS_STAGING_DIGEST_RECEIPT_SHA256" ] || exit 64
-            [[ "$DIIS_PUBLISH_BUILD" =~ ^[1-9][0-9]*$ && "$DIIS_PUBLISH_APPROVAL" =~ ^[0-9a-f]{64}$ ]] || exit 64
-          fi
           bash infrastructure/deploy/validate-deploy-context.sh \
             "$DIIS_GITHUB_REF" "$DIIS_DEPLOY_BRANCH" "$DIIS_EXPECTED_SHA" \
             "$DIIS_RUN_ID" "$DIIS_RUN_ATTEMPT"
@@ -50,11 +39,8 @@ jobs:
   deploy:
     name: Deploy to ${{ github.ref_name == 'main' && 'Production' || 'Staging' }}
     needs: validate-deployment-context
-    if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging') && !inputs.staging_publish_build_run && !inputs.staging_publish_approval_sha256
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging'
     runs-on: ubuntu-latest
-    concurrency:
-      group: diis-shared-host-deployment
-      cancel-in-progress: false
     permissions:
       contents: read
       packages: read
@@ -467,47 +453,3 @@ jobs:
         run: |
           echo "Deploy GAGAL untuk branch ${DIIS_DEPLOY_BRANCH}"
           # TODO: Tambahkan alert ke WA admin via n8n webhook
-
-  publish-staging-oci:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/staging' && inputs.staging_publish_build_run && inputs.staging_publish_approval_sha256 && !inputs.staging_digest_receipt_sha256
-    needs: validate-deployment-context
-    runs-on: ubuntu-24.04
-    concurrency:
-      group: diis-staging-image-publication
-      cancel-in-progress: false
-    timeout-minutes: 25
-    environment: staging-image-publication
-    permissions:
-      contents: read
-      actions: read
-      attestations: read
-      packages: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      REQUESTED_BUILD: ${{ inputs.staging_publish_build_run }}
-      APPROVAL_SHA: ${{ inputs.staging_publish_approval_sha256 }}
-      PUBLICATION_APPROVAL: ${{ vars.DIIS_STAGING_OCI_PUBLICATION_APPROVAL_JSON }}
-      STAGING_ARCHIVES: ${{ runner.temp }}/diis-staging-oci
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - name: Validate staging approval and source run before downloading
-        run: python3 -B infrastructure/deploy/staging-oci-publication.py preflight
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.staging_publish_build_run }}
-          pattern: 'staging-*-*'
-          path: ${{ env.STAGING_ARCHIVES }}
-      - name: Publish only verified archives to private packages
-        run: |
-          set -euo pipefail
-          command -v skopeo >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq skopeo)
-          python3 -B infrastructure/deploy/staging-oci-publication.py publish
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: diis-staging-digest-receipts
-          path: ${{ env.STAGING_ARCHIVES }}/pull-receipt-*.json
-          if-no-files-found: error
-          retention-days: 7

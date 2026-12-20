@@ -54,14 +54,17 @@ class PublicationPacketTests(unittest.TestCase):
 
     def test_publication_job_is_staging_only_and_separate_from_host_deploy(self):
         root = Path(__file__).resolve().parents[3]
-        workflow = (root / ".github/workflows/deploy.yml").read_text(encoding="utf-8")
-        deploy, publication = workflow.split("\n  publish-staging-oci:\n", 1)
-        self.assertIn("!inputs.staging_publish_build_run && !inputs.staging_publish_approval_sha256", deploy)
+        deploy = (root / ".github/workflows/deploy.yml").read_text(encoding="utf-8")
+        workflow = (root / ".github/workflows/staging-oci-release.yml").read_text(encoding="utf-8")
+        build, publication = workflow.split("\n  publish-staging-oci:\n", 1)
+        self.assertNotIn("publish-staging-oci", deploy)
         self.assertIn("group: diis-shared-host-deployment", deploy)
+        self.assertNotIn("packages: write", build)
+        self.assertNotIn("packages: write", deploy)
         self.assertIn("group: diis-staging-image-publication", publication)
         self.assertIn("github.ref == 'refs/heads/staging'", publication)
         self.assertIn("environment: staging-image-publication", publication)
-        self.assertIn("!inputs.staging_digest_receipt_sha256", publication)
+        self.assertIn("needs: build", publication)
         actions = re.findall(r"^\s*- uses: (\S+)$", publication, re.MULTILINE)
         self.assertEqual([action.split("@")[0] for action in actions],
                          ["actions/checkout", "actions/download-artifact", "actions/upload-artifact"])

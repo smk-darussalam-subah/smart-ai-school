@@ -70,9 +70,15 @@ def preflight():
     require(metadata.request(f"repos/{REPO}/branches/staging")["commit"]["sha"] == source,
             "staging-publication-tip-changed")
     run = metadata.request(f"repos/{REPO}/actions/runs/{build_id}")
-    require(str(run["id"]) == build_id and run["head_sha"] == source and run["head_branch"] == "staging" and
-            run["path"].split("@", 1)[0] == WORKFLOW and run["conclusion"] == "success" and
+    attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+    require(str(run["id"]) == build_id == os.environ["GITHUB_RUN_ID"] and
+            str(run["run_attempt"]) == attempt and run["head_sha"] == source and run["head_branch"] == "staging" and
+            run["path"].split("@", 1)[0] == WORKFLOW and
             run["repository"]["full_name"] == REPO, "staging-publication-build-run")
+    jobs = metadata.request(f"repos/{REPO}/actions/runs/{build_id}/attempts/{attempt}/jobs?per_page=100")
+    successful = {job["name"] for job in jobs["jobs"] if job["conclusion"] == "success"}
+    require({f"build ({part}, {slot})" for slot in SLOTS for part in COMPONENTS} <= successful,
+            "staging-publication-build-incomplete")
     name = "staging-image-publication"
     gate = metadata.request(f"repos/{REPO}/environments/{name}")
     branches = metadata.request(f"repos/{REPO}/environments/{name}/deployment-branch-policies")
