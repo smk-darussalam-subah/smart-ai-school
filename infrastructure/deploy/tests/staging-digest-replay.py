@@ -113,7 +113,7 @@ def main(inputs, output):
     api_env = {"NODE_ENV": "production", "API_PORT": "3001", "REDIS_URL": "redis://redis:6379",
                "REDIS_QUEUE_NAMESPACE": "ci_digest_lab", "KEYCLOAK_URL": "http://keycloak.invalid:8080",
                "KEYCLOAK_REALM": "qa", "KEYCLOAK_CLIENT_ID": "diis-api", "KEYCLOAK_CLIENT_SECRET": "synthetic-ci-lab",
-               "AI_PROVIDER": "ollama", "GUARD_STAGING_DB": "1", "WEB_URL": "http://qa.invalid"}
+               "AI_PROVIDER": "ollama", "GUARD_STAGING_DB": "1", "WEB_URL": "https://qa.invalid"}
     migrate_url = f"postgresql://diis_staging_migrator:{stage_secret}@postgres:5432/{DB}"
     runtime_url = f"postgresql://diis_staging_runtime:{stage_secret}@postgres:5432/{DB}"
     db_api = "node:20-alpine"
@@ -171,8 +171,8 @@ def main(inputs, output):
         assert operation == "deploy" and "--no-build" in args and service in app.SERVICES
         is_seed = record["key"] == seed
         environment = (dict(api_env, DATABASE_URL=runtime_url) if service == "api"
-                       else {"NEXTAUTH_URL":"http://qa.invalid", "NEXTAUTH_SECRET":web_secret,
-                             "KEYCLOAK_ISSUER":"http://keycloak.invalid/realms/qa", "KEYCLOAK_CLIENT_ID":"diis-web",
+                       else {"NEXTAUTH_URL":"https://qa.invalid", "NEXTAUTH_SECRET":web_secret,
+                             "KEYCLOAK_ISSUER":"https://keycloak.invalid/realms/qa", "KEYCLOAK_CLIENT_ID":"diis-web",
                              "KEYCLOAK_CLIENT_SECRET":"synthetic-ci-lab", "HOSTNAME":"0.0.0.0",
                              "API_URL": app.RETAINED_API_URL if retained else f"http://{app.route(record, 'api')}:3001",
                              "NEXT_PUBLIC_VAPID_PUBLIC_KEY":"synthetic-public-lab-key"})
