@@ -1,0 +1,82 @@
+name: Staging digest candidate
+on:
+  push:
+    branches: [ci/diis-staging-digest-20261220]
+    paths:
+      - '.github/workflows/staging-digest-candidate.yml'
+      - 'infrastructure/deploy/staging-oci-receipt.py'
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+concurrency:
+  group: diis-staging-digest-candidate
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 34
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [api, web]
+        slot: [b, a]
+    env:
+      DIIS_STAGING_SOURCE: 4086030663deca55787ffcaced62f100798d65d9
+      DIIS_STAGING_TREE: baf266ada05f0ee66b4e414577cb245d3ce3f572
+      DIIS_PUBLIC_VAPID_SHA: 05ff9070395c59f6f52ad3271c232f391e69234752fd7627d59c2254b1d864a0
+      DIIS_IMAGE_COMPONENT: ${{ matrix.component }}
+      DIIS_RELEASE_SLOT: ${{ matrix.slot }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: automation
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.DIIS_STAGING_SOURCE }}
+          persist-credentials: false
+          path: source
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - name: Build exact staging image and bind OCI content
+        env:
+          STAGING_PUBLIC_VAPID: ${{ secrets.VAPID_PUBLIC_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "$DIIS_STAGING_SOURCE"
+          test "$(git -C source rev-parse HEAD^{tree})" = "$DIIS_STAGING_TREE"
+          test -z "$(git -C source status --porcelain --untracked-files=all)"
+          release="${DIIS_STAGING_SOURCE:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$DIIS_RELEASE_SLOT"
+          [[ "$release" =~ ^[a-z0-9][a-z0-9-]{0,35}-[ab]$ ]]
+          mkdir -p "$RUNNER_TEMP/digest"
+          args=()
+          if [[ "$DIIS_IMAGE_COMPONENT" == web ]]; then
+            [[ "$STAGING_PUBLIC_VAPID" =~ ^[A-Za-z0-9_-]{87}$ ]]
+            test "$(printf '%s' "$STAGING_PUBLIC_VAPID" | sha256sum | cut -d' ' -f1)" = "$DIIS_PUBLIC_VAPID_SHA"
+            args+=(--build-arg "NEXT_PUBLIC_VAPID_PUBLIC_KEY=$STAGING_PUBLIC_VAPID"
+                   --build-arg "NEXT_DEPLOYMENT_ID=$release"
+                   --build-arg "API_URL=http://smk-staging-pair-$release-api:3001")
+          fi
+          docker buildx build --platform linux/amd64 --provenance=mode=min --sbom=true \
+            --label "org.opencontainers.image.revision=$DIIS_STAGING_SOURCE" \
+            --label "org.diis.staging.release=$release" \
+            --label "org.diis.staging.component=$DIIS_IMAGE_COMPONENT" \
+            --file "source/apps/$DIIS_IMAGE_COMPONENT/Dockerfile" \
+            --output "type=oci,dest=$RUNNER_TEMP/digest/image.oci.tar" \
+            --metadata-file "$RUNNER_TEMP/digest/buildx.json" "${args[@]}" source
+          python3 automation/infrastructure/deploy/staging-oci-receipt.py \
+            "$RUNNER_TEMP/digest" "$release"
+      - name: Attest OCI archive and receipt
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        with:
+          subject-path: |
+            ${{ runner.temp }}/digest/image.oci.tar
+            ${{ runner.temp }}/digest/receipt.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: staging-${{ matrix.slot }}-${{ matrix.component }}
+          path: ${{ runner.temp }}/digest/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
