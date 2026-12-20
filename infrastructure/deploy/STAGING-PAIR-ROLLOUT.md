@@ -64,6 +64,24 @@ different migration tree needs its own compatible migration and recovery plan.
 The controller does not apply migrations as part of an application-only
 rollback contract.
 
-Old tabs can retain entered Modul Ajar data while their version is unavailable.
-This design does not keep both API workers running or provide old-build RSC or
-static asset retention in staging. Those remain separate acceptance checks.
+## Versioned reads during rollout
+
+Before closing admission, the controller starts and verifies a copy of the
+outgoing Web image with no published ports. The gate routes tagged
+`/_next/static/` requests and RSC navigations to the matching Web build. Plain
+document requests use the active pair. The read path is available for the two
+most recently retired releases, including a healthy release replaced by an
+explicit rollback. Resume a tab outside that window using the update flow.
+Scheduled rollout requires the outgoing reader to be healthy before cutover.
+During manual rollback, the controller logs unavailable retention and still
+attempts to recover the target pair.
+
+The retained Web uses the private gate on port 3002 for authenticated API
+reads. The gate forwards only GET and HEAD to the active API. While admission
+is closed, the read gate returns 503. Public Server Actions, RPP writes and
+other version-tagged writes still require the active release ID. No API worker
+is started for a retained Web.
+
+Allow headroom for two retained Web containers and one transient copy during
+a transition. The controller removes evicted routes before removing their
+containers and keeps Docker images and volumes available for recovery.
