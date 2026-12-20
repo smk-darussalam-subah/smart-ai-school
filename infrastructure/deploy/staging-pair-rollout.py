@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -29,6 +30,9 @@ SHA = re.compile(r"[0-9a-f]{40}")
 KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,35}-[ab]")
 IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
 SERVICES = ("api", "web")
+STAGING_PULL_PACKAGES = {"api": "diis-api", "web": "diis-web"}
+STAGING_PULL_REGISTRY = "ghcr.io/smk-darussalam-subah"
+PULL_FREE_FLOOR = 24 * 1024**3
 
 
 def use_production():
@@ -490,7 +494,96 @@ def assert_same_migrations(previous, revision):
     require(old == new, "migration-change-needs-a-compatible-rollback")
 
 
-def rollout(revision, run, attempt, postcheck):
+def verified_pull_receipt(path, expected_hash, revision, slot, previous):
+    require(ENVIRONMENT == "staging" and re.fullmatch(r"[0-9a-f]{64}", expected_hash),
+            "invalid-staging-image-receipt-hash")
+    with path.open("rb") as stream:
+        raw = stream.read(65537)
+    require(len(raw) <= 65536 and hash_bytes(raw) == expected_hash, "staging-image-receipt-drift")
+    receipt = json.loads(raw)
+    require(receipt["schema"] == "diis-staging-verified-pull-v1" and receipt["revision"] == revision
+            and receipt["tree"] == command("git", "rev-parse", "HEAD^{tree}"),
+            "staging-image-source-mismatch")
+    run, attempt = str(receipt["buildRun"]), str(receipt["buildAttempt"])
+    require(re.fullmatch(r"[1-9][0-9]{0,14}", run) and re.fullmatch(r"[1-9][0-9]{0,3}", attempt),
+            "invalid-staging-image-build-identity")
+    candidate = release(revision, f"{revision[:12]}-{run}-{attempt}-{slot}", slot)
+    require(receipt["release"] == candidate["key"], "staging-image-release-mismatch")
+    key = command("docker", "exec", name(previous, "web"), "printenv", "NEXT_PUBLIC_VAPID_PUBLIC_KEY")
+    require(hash_bytes(key.encode()) == receipt["publicVapidSha256"], "staging-image-public-config-mismatch")
+    require(set(receipt["images"]) == set(STAGING_PULL_PACKAGES), "staging-image-component-mismatch")
+    for component, package in STAGING_PULL_PACKAGES.items():
+        image = receipt["images"][component]
+        prefix = f"{STAGING_PULL_REGISTRY}/{package}@"
+        reference = image["reference"]
+        require(reference.startswith(prefix) and IMAGE.fullmatch(reference[len(prefix):])
+                and IMAGE.fullmatch(image["configDigest"]) and type(image["layerBytes"]) is int
+                and image["layerBytes"] > 0, "invalid-staging-image-reference")
+    candidate["sourceReceiptSha256"] = expected_hash
+    candidate["imageReferences"] = receipt["images"]
+    return candidate
+
+
+def pull_candidate(candidate):
+    def require_space(reserve=0):
+        usage = os.statvfs("/")
+        require(usage.f_bavail * usage.f_frsize >= PULL_FREE_FLOOR + reserve, "staging-pull-insufficient-disk")
+
+    receipt = candidate["imageReferences"]
+    require_space(sum(image["layerBytes"] for image in receipt.values()) * 4)
+    for component, item in receipt.items():
+        reference = item["reference"]
+        command("docker", "pull", "--platform", "linux/amd64", reference, timeout=350)
+        obj = inspect("image", "inspect", reference)
+        labels = obj["Config"]["Labels"] or {}
+        require(reference in obj["RepoDigests"] and obj["Id"] == item["configDigest"]
+                and obj["Os"] == "linux" and obj["Architecture"] == "amd64"
+                and labels.get("org.opencontainers.image.revision") == candidate["revision"]
+                and labels.get("org.diis.staging.release") == candidate["key"]
+                and labels.get("org.diis.staging.component") == component,
+                "pulled-staging-image-mismatch")
+        require_space()
+    for component in (*SERVICES, "migrate"):
+        # Both current Compose API profiles use the same Dockerfile and final target.
+        reference = receipt["api" if component == "migrate" else component]["reference"]
+        command("docker", "image", "tag", reference, asset(candidate, component))
+
+
+@contextlib.contextmanager
+def measure_staging_disk(mode):
+    docker_root = command("docker", "info", "--format", "{{.DockerRootDir}}")
+    require(os.stat(docker_root).st_dev == os.stat("/").st_dev, "docker-filesystem-measurement-mismatch")
+
+    def measurement():
+        usage = os.statvfs(docker_root)
+        return {"atUnix": time.time(), "availableBytes": usage.f_bavail * usage.f_frsize}
+
+    baseline = measurement()
+    samples = [baseline]
+    stop = threading.Event()
+
+    def sample():
+        while not stop.wait(1):
+            samples.append(measurement())
+
+    monitor = threading.Thread(target=sample, daemon=True)
+    monitor.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        monitor.join()
+        last = measurement()
+        samples.append(last)
+        peak = min(samples, key=lambda value: value["availableBytes"])
+        print("STAGING_DISK_PEAK " + json.dumps({
+            "mode": mode, "sampleIntervalSeconds": 1, "sampleCount": len(samples),
+            "baseline": baseline, "minimumFree": peak, "end": last,
+            "peakUsedIncreaseBytes": baseline["availableBytes"] - peak["availableBytes"],
+        }), flush=True)
+
+
+def rollout(revision, run, attempt, postcheck, image_receipt=None):
     require(re.fullmatch(r"[1-9][0-9]{0,14}", run) and re.fullmatch(r"[1-9][0-9]{0,3}", attempt),
             "invalid-run-identity")
     require(command("git", "rev-parse", "HEAD") == revision, "checkout-sha-mismatch")
@@ -498,12 +591,16 @@ def rollout(revision, run, attempt, postcheck):
     verify_pair(previous)
     assert_same_migrations(previous, revision)
     slot = "b" if previous["slot"] == "a" else "a"
-    candidate = release(revision, f"{revision[:12]}-{run}-{attempt}-{slot}", slot)
+    candidate = (verified_pull_receipt(*image_receipt, revision, slot, previous) if image_receipt
+                 else release(revision, f"{revision[:12]}-{run}-{attempt}-{slot}", slot))
     require(not (STATE / f"{candidate['key']}.json").exists()
             and not (GATE / "releases" / candidate["key"]).exists(), "staging-release-already-used")
     running = set(command("docker", "ps", "--format", "{{.Names}}").splitlines())
     require(not any(name(candidate, service) in running for service in SERVICES), "inactive-pair-is-running")
-    compose(candidate, "build", "build", "--no-cache", "api", "web", "api-migrate")
+    if image_receipt:
+        pull_candidate(candidate)
+    else:
+        compose(candidate, "build", "build", "--no-cache", "api", "web", "api-migrate")
     candidate["images"] = image_ids(candidate)
     retain_web(previous)
     atomic_json(JOURNAL, {"previous": previous, "candidate": candidate})
@@ -561,6 +658,8 @@ def main():
     for value in ("revision", "run", "attempt"):
         deploy.add_argument(value)
     deploy.add_argument("ingress_arguments", nargs="+")
+    deploy.add_argument("--image-receipt", type=Path)
+    deploy.add_argument("--image-receipt-sha256")
     parsers.add_parser("recover")
     parsers.add_parser("rollback")
     parsers.add_parser("active-api")
@@ -568,6 +667,10 @@ def main():
     for value in ("revision", "key", "slot"):
         initialize.add_argument(value)
     args = parser.parse_args()
+    if args.mode == "rollout":
+        require(bool(args.image_receipt) == bool(args.image_receipt_sha256),
+                "incomplete-staging-image-receipt")
+        require(not (args.production and args.image_receipt), "staging-receipt-forbidden-in-production")
     if args.production:
         use_production()
     require(args.mode != "rollout" or len(args.ingress_arguments) == (2 if args.production else 4),
@@ -605,7 +708,11 @@ def run_locked(args):
             current = active_pair()
             print(service_info(current, "api")["Id"])
         elif args.mode == "rollout":
-            rollout(args.revision, args.run, args.attempt, args.ingress_arguments)
+            receipt = (args.image_receipt, args.image_receipt_sha256) if args.image_receipt else None
+            disk = (measure_staging_disk("pull-by-digest" if receipt else "host-cold-build")
+                    if ENVIRONMENT == "staging" else contextlib.nullcontext())
+            with disk:
+                rollout(args.revision, args.run, args.attempt, args.ingress_arguments, receipt)
         else:
             current = active_pair()
             require(PREVIOUS.is_file(), "rollback-target-unavailable")
