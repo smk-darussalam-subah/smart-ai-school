@@ -129,7 +129,8 @@ describe('deployment workflow safety contract', () => {
     );
     expect(workflow).toContain('python3 "$STAGING_PAIR_ROLLOUT" preflight');
     expect(workflow).toContain('python3 "$STAGING_PAIR_ROLLOUT" rollout "$EXPECTED_SHA"');
-    expect(stagingRollout).toContain('"post-staging", *postcheck');
+    expect(stagingRollout).toContain('"rollout-production" if ENVIRONMENT == "production" else "post-staging"');
+    expect(stagingRollout).toContain('ingress_operation, *postcheck');
     expect(workflow).not.toContain(
       'cp "$WORK_DIR/infrastructure/nginx/nginx.conf" "$PROD_NGINX_DIR/nginx.conf"',
     );
@@ -189,22 +190,20 @@ describe('deployment workflow safety contract', () => {
     }
 
     const preflight = workflow.indexOf('bash "$INGRESS_SCRIPT" preflight-staging');
-    const imageBuild = workflow.indexOf(
-      'bash "$COMPOSE_APPLICATION_HELPER" build-app "$BRANCH" "$ENV_FILE"',
-    );
-    const appDeploy = workflow.indexOf(
-      'bash "$COMPOSE_APPLICATION_HELPER" deploy-app "$BRANCH" "$ENV_FILE"',
-    );
     const pairPreflight = workflow.indexOf('python3 "$STAGING_PAIR_ROLLOUT" preflight');
     const pairDeploy = workflow.indexOf('python3 "$STAGING_PAIR_ROLLOUT" rollout');
+    const productionPreflight = workflow.indexOf('python3 -B "$PRODUCTION_PAIR_ROLLOUT" --production preflight');
+    const productionDeploy = workflow.indexOf('python3 -B "$PRODUCTION_PAIR_ROLLOUT" --production rollout');
+    const bootstrap = workflow.indexOf('python3 -B "$PRODUCTION_PAIR_BOOTSTRAP" "$PRODUCTION_PREVIOUS_SHA"');
     expect(preflight).toBeGreaterThan(-1);
     expect(pairPreflight).toBeGreaterThan(preflight);
     expect(pairDeploy).toBeGreaterThan(pairPreflight);
-    expect(pairDeploy).toBeLessThan(imageBuild);
-    expect(appDeploy).toBeGreaterThan(imageBuild);
-    const stagingBranch = workflow.slice(pairDeploy, imageBuild);
-    expect(stagingBranch).toContain('exit 0');
-    expect(stagingBranch).not.toContain('deploy-app');
+    expect(productionPreflight).toBeGreaterThan(pairPreflight);
+    expect(bootstrap).toBeGreaterThan(pairDeploy);
+    expect(productionDeploy).toBeGreaterThan(bootstrap);
+    expect(workflow.slice(pairDeploy, bootstrap)).toContain('exit 0');
+    expect(workflow).not.toContain('deploy-app "$BRANCH"');
+    expect(workflow).toContain('reason=appointment-worker-handoff-unverified');
   });
 
   it('checks the staging pair admission and rollback state machine on Linux', () => {
@@ -239,9 +238,6 @@ describe('deployment workflow safety contract', () => {
     const expectedCalls = [
       'validate-staging-db',
       'init-staging',
-      'build-app',
-      'migrate',
-      'deploy-app',
     ].map((operation) => `${invokeHelper} ${operation} "$BRANCH" "$ENV_FILE"`);
     const workflowLines = workflow.split(/\r?\n/);
     // Also count inline calls that would not appear as standalone command lines.
@@ -315,7 +311,7 @@ describe('deployment workflow safety contract', () => {
       'bash "$INGRESS_SCRIPT" preflight-production "$NGINX_CONFIG_SHA" "$NGINX_ROLLBACK_CONFIG"',
     );
     expect(workflow).toContain(
-      'bash "$INGRESS_SCRIPT" rollout-production "$NGINX_CONFIG_SHA" "$NGINX_ROLLBACK_CONFIG"',
+      'python3 -B "$PRODUCTION_PAIR_ROLLOUT" --production rollout',
     );
     expect(ingressScript).toContain('candidate-nginx-config-invalid');
     expect(ingressScript).toContain('nginx-recreate-exhausted');
