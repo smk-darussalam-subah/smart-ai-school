@@ -23,6 +23,7 @@ interface ErrorResponse {
     | 'EXAM_DEADLINE'
     | 'EXAM_FOLLOW_UP_CHANGED'
     | 'EXAM_SLOT_PAGE_CHANGED'
+    | 'RPP_VERSION_CONFLICT'
     | 'REMEDIAL_SCHEDULE_CONFLICT';
   remedialSchedule?: { opensAt: string; dueAt: string; durationMinutes: number };
 }
@@ -61,7 +62,8 @@ export class HttpExceptionFilter implements ExceptionFilter {
         } else if (
           statusCode === HttpStatus.CONFLICT &&
           (resp.code === 'EXAM_DEVICE_CHANGED' || resp.code === 'EXAM_DEADLINE' ||
-            resp.code === 'EXAM_FOLLOW_UP_CHANGED' || resp.code === 'EXAM_SLOT_PAGE_CHANGED')
+            resp.code === 'EXAM_FOLLOW_UP_CHANGED' || resp.code === 'EXAM_SLOT_PAGE_CHANGED' ||
+            resp.code === 'RPP_VERSION_CONFLICT')
         ) {
           safeCode = resp.code;
         }

@@ -1,0 +1,383 @@
+"""Contract regressions for the staging-only controller."""
+import contextlib
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SPEC = importlib.util.spec_from_file_location("staging_pair", Path(__file__).parents[1] / "staging-pair-rollout.py")
+pair = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(pair)
+
+
+class StagingPairTests(unittest.TestCase):
+    @staticmethod
+    def pins():
+        return {
+            "images": {service: "sha256:" + "a" * 64 for service in ("api", "web", "migrate")},
+            "containers": {service: "a" * 64 for service in ("api", "web")},
+        }
+    def test_admission_selection_is_atomic_and_release_specific(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            gate = state / "gate"
+            (gate / "releases").mkdir(parents=True)
+            with patch.multiple(pair, STATE=state, GATE=gate, ACTIVE=gate / "active"), patch.object(pair, "verify_pair"):
+                before = pair.release("a" * 40, "first-a", "a") | self.pins()
+                after = pair.release("b" * 40, "second-b", "b") | self.pins()
+                pair.admit(before)
+                self.assertTrue((pair.ACTIVE / "version-first-a").is_file())
+                pair.hold()
+                self.assertFalse(pair.ACTIVE.exists())
+                pair.admit(after)
+                self.assertTrue((pair.ACTIVE / "version-second-b").is_file())
+                self.assertFalse((pair.ACTIVE / "version-first-a").exists())
+                self.assertEqual(pair.active_pair(), after)
+
+    def run_rollout(self, fail_at=None):
+        before = pair.release("a" * 40, "baseline-a", "a") | {"images": {}, "containers": {}}
+        events = []
+        held = False
+        records = {}
+        built = {"api": "api-image", "web": "web-image", "migrate": "migration-image"}
+
+        def command(*args, **kwargs):
+            if args[:3] == ("git", "rev-parse", "HEAD"):
+                return "b" * 40
+            if args[0] == "git":
+                return "unchanged-ledger-tree"
+            if args[:2] == ("docker", "ps"):
+                return ""
+            if args[0] == "bash":
+                events.append(("post-staging",))
+                if fail_at == "post":
+                    raise pair.RolloutError("test-postcheck")
+                return ""
+            raise AssertionError(args)
+
+        def compose(candidate, operation, *args):
+            if operation == "build":
+                self.assertFalse(held)
+            else:
+                self.assertTrue(held)
+            events.append((operation, args[-1]))
+            self.assertEqual(candidate["slot"], "b")
+            if operation == "deploy" and args[-1] == "web" and fail_at == "web":
+                raise pair.RolloutError("test-web-start")
+
+        def journal(path, value):
+            records[path] = value
+            path.touch()
+
+        def hold():
+            nonlocal held
+            self.assertTrue(pair.JOURNAL.exists())
+            held = True
+            events.append(("hold",))
+
+        def restore(old, candidate):
+            self.assertEqual(old, before)
+            self.assertEqual(candidate["images"], built)
+            self.assertTrue(pair.JOURNAL.exists())
+            events.append(("restore",))
+            pair.JOURNAL.unlink()
+
+        def admit(candidate):
+            self.assertTrue(held)
+            self.assertEqual(candidate["containers"], {"api": "id-api", "web": "id-web"})
+            events.append(("admit",))
+
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            state = Path(directory)
+            stack.enter_context(patch.multiple(pair, STATE=state, GATE=state, JOURNAL=state/"journal.json",
+                                               PREVIOUS=state/"previous.json"))
+            for symbol, implementation in {
+                "active_pair": lambda: before, "verify_pair": lambda _: {"api": "id-api", "web": "id-web"},
+                "command": command, "compose": compose, "image_ids": lambda _: built,
+                "atomic_json": journal, "hold": hold, "restore": restore, "admit": admit,
+                "stop_pair": lambda _: events.append(("stop-old",)), "service_info": lambda *_: {},
+                "wait_service": lambda *_: events.append(("api-ready",)),
+            }.items():
+                stack.enter_context(patch.object(pair, symbol, side_effect=implementation))
+            if fail_at:
+                with self.assertRaises(pair.RolloutError):
+                    pair.rollout("b" * 40, "12345", "1", ("0", "1", "2", "3"))
+            else:
+                pair.rollout("b" * 40, "12345", "1", ("0", "1", "2", "3"))
+                self.assertEqual(records[pair.PREVIOUS], before)
+            self.assertFalse(pair.JOURNAL.exists())
+        return events
+
+    def test_partial_web_failure_never_admits_candidate(self):
+        self.assertEqual(self.run_rollout("web"), [
+            ("build", "api-migrate"), ("hold",), ("stop-old",),
+            ("migrate", "cd /app/packages/database; exec /app/node_modules/.bin/prisma migrate status"),
+            ("deploy", "api"), ("api-ready",), ("deploy", "web"), ("restore",),
+        ])
+
+    def test_commit_and_postcheck_failure_order(self):
+        ok = self.run_rollout()
+        self.assertEqual(ok[-2:], [("admit",), ("post-staging",)])
+        self.assertEqual(self.run_rollout("post")[-3:], [("admit",), ("post-staging",), ("restore",)])
+
+    def test_migration_change_stops_before_runtime_transition(self):
+        with patch.object(pair, "command", side_effect=["old-tree", "new-tree"]):
+            with self.assertRaisesRegex(pair.RolloutError, "migration-change"):
+                pair.assert_same_migrations({"revision": "a" * 40}, "b" * 40)
+
+
+class StagingPairRollbackTests(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        state = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        gate = state / "gate"
+        (gate / "releases").mkdir(parents=True)
+        stack.enter_context(patch.multiple(pair, STATE=state, GATE=gate, ACTIVE=gate / "active",
+                                           JOURNAL=state / "journal.json", PREVIOUS=state / "previous.json"))
+        self.registry = {}
+        self.container_actions = []
+        self.start_failures = {}
+        self.unhealthy = set()
+        self.readiness_checks = []
+        self.revision = "a" * 40
+        self.failure = None
+        for symbol, implementation in {
+            "command": self.command, "compose": self.compose, "image_ids": self.images,
+            "gateway": lambda: None, "wait_service": self.wait_service,
+        }.items():
+            stack.enter_context(patch.object(pair, symbol, side_effect=implementation))
+
+        self.a = pair.release(self.revision, "baseline-a", "a")
+        self.a["images"] = self.images(self.a)
+        for service in pair.SERVICES:
+            self.install(self.a, service)
+        self.a["containers"] = pair.verify_pair(self.a)
+        pair.admit(self.a)
+        self.b = self.rollout("b", "12345")
+
+    @staticmethod
+    def pin(value):
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    def images(self, record):
+        return {service: "sha256:" + self.pin(f"{record['key']}:{service}")
+                for service in (*pair.SERVICES, "migrate")}
+
+    def install(self, record, service):
+        self.registry[pair.name(record, service)] = {
+            "Id": self.pin(f"container:{record['key']}:{service}"),
+            "Image": self.images(record)[service],
+            "State": {"Running": True},
+            "Config": {"Labels": {"com.docker.compose.project": pair.project(record)}},
+            "NetworkSettings": {"Networks": {pair.NETWORK: {"Aliases": [pair.route(record, service)]}}},
+            "HostConfig": {"PortBindings": {}},
+            "api_url": f"http://{pair.route(record, 'api')}:3001",
+        }
+
+    def command(self, *args, **kwargs):
+        if args[:3] == ("git", "rev-parse", "HEAD"):
+            return self.revision
+        if args[:2] == ("git", "rev-parse"):
+            return "same-migration-tree"
+        if args[:3] == ("docker", "ps", "--all"):
+            return "\n".join(f"{name} {obj['Id']}" for name, obj in self.registry.items())
+        if args[:2] == ("docker", "ps"):
+            return "\n".join(name for name, obj in self.registry.items() if obj["State"]["Running"])
+        if args[:3] == ("docker", "container", "inspect"):
+            if args[3] not in self.registry:
+                raise pair.RolloutError("fixture-container-missing")
+            return json.dumps([self.registry[args[3]]])
+        if args[:2] == ("docker", "exec"):
+            return self.registry[args[2]]["api_url"]
+        if args[:2] in {("docker", "stop"), ("docker", "start")}:
+            name, obj = next((n, o) for n, o in self.registry.items() if o["Id"] == args[-1])
+            self.container_actions.append((args[1], name))
+            if args[1] == "start" and name in self.start_failures:
+                raise self.start_failures[name]
+            obj["State"]["Running"] = args[1] == "start"
+            return ""
+        if args[0] == "bash" and args[2] == "post-staging":
+            return ""
+        raise AssertionError(args)
+
+    def compose(self, record, operation, *args):
+        if operation != "build":
+            self.assertFalse(pair.ACTIVE.exists())
+        if operation == "migrate" and self.failure == "before-slot-reuse":
+            raise pair.RolloutError("fixture-before-slot-reuse")
+        if operation == "deploy":
+            service = args[-1]
+            if service == "web" and self.failure == "web-start":
+                raise pair.RolloutError("fixture-web-start-failed")
+            self.install(record, service)
+
+    def wait_service(self, container, _):
+        self.assertTrue(self.registry[container]["State"]["Running"])
+        self.readiness_checks.append((container, pair.ACTIVE.exists()))
+        if container in self.unhealthy:
+            raise pair.RolloutError("pair-health-timeout")
+
+    def rollout(self, revision, run):
+        self.revision = revision * 40
+        pair.rollout(self.revision, run, "1", ("sha", "tree", "digest", "file"))
+        return pair.active_pair()
+
+    @staticmethod
+    def cli(mode):
+        with patch.object(sys, "argv", ["controller", mode]):
+            pair.main()
+
+    def assert_serves(self, record):
+        self.assertEqual(pair.active_pair(), record)
+        self.assertEqual(self.command("docker", "ps").splitlines(),
+                         [pair.name(record, service) for service in pair.SERVICES])
+        self.assertFalse(pair.JOURNAL.exists())
+
+    def test_failed_third_release_invalidates_replaced_pair_and_keeps_b_serving(self):
+        self.failure = "web-start"
+        with self.assertRaisesRegex(pair.RolloutError, "fixture-web-start-failed"):
+            self.rollout("c", "12346")
+        self.assertNotEqual(self.registry[pair.name(self.a, "api")]["Id"], self.a["containers"]["api"])
+        self.assertFalse(pair.PREVIOUS.exists())
+        self.container_actions.clear()
+        with self.assertRaisesRegex(pair.RolloutError, "rollback-target-unavailable"):
+            self.cli("rollback")
+        self.cli("recover")
+        self.assertEqual(self.container_actions, [])
+        self.assert_serves(self.b)
+
+    def test_manual_rollback_checks_both_target_containers_before_closing_admission(self):
+        del self.registry[pair.name(self.a, "web")]
+        self.container_actions.clear()
+        with patch.object(pair, "hold", wraps=pair.hold) as hold:
+            with self.assertRaisesRegex(pair.RolloutError, "rollback-target-unavailable"):
+                self.cli("rollback")
+            hold.assert_not_called()
+        self.assertEqual(self.container_actions, [])
+        self.assert_serves(self.b)
+
+    def test_failure_before_slot_reuse_retains_the_valid_rollback_target(self):
+        self.failure = "before-slot-reuse"
+        with self.assertRaisesRegex(pair.RolloutError, "fixture-before-slot-reuse"):
+            self.rollout("c", "12346")
+        self.assertEqual(pair.read_json(pair.PREVIOUS), self.a)
+        self.assert_serves(self.b)
+        self.cli("rollback")
+        self.assert_serves(self.a)
+
+    def test_successful_third_release_can_roll_back_and_reactivate(self):
+        c = self.rollout("c", "12346")
+        self.assert_serves(c)
+        self.assertEqual(pair.read_json(pair.PREVIOUS), self.b)
+        self.cli("rollback")
+        self.assert_serves(self.b)
+        self.assertEqual(pair.read_json(pair.PREVIOUS), c)
+        self.cli("rollback")
+        self.assert_serves(c)
+
+    def test_recover_with_a_missing_target_leaves_healthy_admission_and_journal_intact(self):
+        journal = {"previous": self.a, "candidate": self.b, "manual": True}
+        pair.atomic_json(pair.JOURNAL, journal)
+        del self.registry[pair.name(self.a, "api")]
+        self.container_actions.clear()
+        with patch.object(pair, "hold", wraps=pair.hold) as hold:
+            with self.assertRaisesRegex(pair.RolloutError, "rollback-target-unavailable"):
+                self.cli("recover")
+            hold.assert_not_called()
+        self.assertEqual(pair.read_json(pair.JOURNAL), journal)
+        self.assertEqual(pair.active_pair(), self.b)
+        self.assertEqual(self.container_actions, [])
+
+    def test_recover_completes_an_interrupted_manual_rollback(self):
+        pair.atomic_json(pair.JOURNAL, {"previous": self.a, "candidate": self.b, "manual": True})
+        pair.hold()
+        pair.stop_pair(self.b)
+        self.cli("recover")
+        self.assert_serves(self.a)
+        self.assertEqual(pair.read_json(pair.PREVIOUS), self.b)
+        self.cli("recover")
+        self.assert_serves(self.a)
+
+    def test_manual_rollback_recovers_the_active_pair_on_api_or_web_failure(self):
+        for service in pair.SERVICES:
+            for stage in ("start", "readiness"):
+                with self.subTest(service=service, stage=stage):
+                    name = pair.name(self.a, service)
+                    self.unhealthy = {name} if stage == "readiness" else set()
+                    self.start_failures = {name: pair.RolloutError("docker-start-failed")} if stage == "start" else {}
+                    self.readiness_checks.clear()
+                    with self.assertRaisesRegex(pair.RolloutError, "rollback-failed-active-pair-restored"):
+                        self.cli("rollback")
+                    self.assert_serves(self.b)
+                    self.assertEqual(pair.read_json(pair.PREVIOUS), self.a)
+                    self.assertEqual(self.readiness_checks[-2:],
+                                     [(pair.name(self.b, s), False) for s in pair.SERVICES])
+                    self.container_actions.clear()
+                    self.cli("recover")
+                    self.assertEqual(self.container_actions, [])
+
+    def test_both_unhealthy_keep_gate_closed_and_recover_retries_only_the_original_pair(self):
+        self.unhealthy = {pair.name(self.a, "web"), pair.name(self.b, "api")}
+        with self.assertRaisesRegex(pair.RolloutError, "rollback-active-pair-recovery-required"):
+            self.cli("rollback")
+        self.assertFalse(pair.ACTIVE.exists())
+        self.assertTrue(pair.read_json(pair.JOURNAL)["restoreActive"])
+        self.assertEqual(pair.read_json(pair.PREVIOUS), self.a)
+        self.container_actions.clear()
+        self.unhealthy.remove(pair.name(self.b, "api"))
+        self.cli("recover")
+        self.assert_serves(self.b)
+        self.assertFalse(any(name.startswith(pair.project(self.a)) for _, name in self.container_actions))
+
+    def test_interruption_while_restarting_active_pair_keeps_recovery_direction(self):
+        self.unhealthy = {pair.name(self.a, "web")}
+        self.start_failures[pair.name(self.b, "web")] = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.cli("rollback")
+        self.assertFalse(pair.ACTIVE.exists())
+        self.assertTrue(pair.read_json(pair.JOURNAL)["restoreActive"])
+        self.assertTrue(self.registry[pair.name(self.b, "api")]["State"]["Running"])
+        self.assertFalse(self.registry[pair.name(self.b, "web")]["State"]["Running"])
+        self.container_actions.clear()
+        self.start_failures.clear()
+        self.cli("recover")
+        self.assertEqual(self.container_actions, [("start", pair.name(self.b, "web"))])
+        self.assert_serves(self.b)
+
+    def test_interruption_after_target_admission_preserves_the_inverse_rollback(self):
+        save = pair.atomic_json
+
+        def interrupt_before_swapping_previous(path, record):
+            if path == pair.PREVIOUS:
+                raise OSError("write-interrupted")
+            return save(path, record)
+
+        with patch.object(pair, "atomic_json", side_effect=interrupt_before_swapping_previous):
+            with self.assertRaisesRegex(OSError, "write-interrupted"):
+                self.cli("rollback")
+        self.assertEqual(pair.active_pair(), self.a)
+        self.assertFalse(pair.read_json(pair.JOURNAL).get("restoreActive"))
+        self.cli("recover")
+        self.assert_serves(self.a)
+        self.assertEqual(pair.read_json(pair.PREVIOUS), self.b)
+
+    def test_target_fails_after_inverse_receipt_was_saved_but_rollback_was_interrupted(self):
+        with patch.object(pair, "finish_recovery", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.cli("rollback")
+        self.assertEqual(pair.active_pair(), self.a)
+        self.assertEqual(pair.read_json(pair.PREVIOUS), self.b)
+        self.unhealthy = {pair.name(self.a, "web")}
+        with self.assertRaisesRegex(pair.RolloutError, "rollback-failed-active-pair-restored"):
+            self.cli("recover")
+        self.assert_serves(self.b)
+        self.assertEqual(pair.read_json(pair.PREVIOUS), self.a)
+
+
+if __name__ == "__main__":
+    unittest.main()

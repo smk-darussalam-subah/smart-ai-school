@@ -17,6 +17,9 @@ import type { RppItem, ModulAjarBody, AtpItem, KegiatanItem } from './guru-types
 import { createRpp, updateRpp, submitRpp, aiGenerateRppStep } from '../actions';
 import { getDraftWriteTarget, readCreatedRpp } from './modul-ajar-draft-state';
 import {
+  clearModulAjarRecovery, isRetiredWebVersion, storeModulAjarRecovery, type ModulAjarRecovery,
+} from './modul-ajar-recovery';
+import {
   AI_STEP_SECTION,
   createAiSingleFlightGuard,
   deriveAiButtonState,
@@ -34,6 +37,9 @@ interface Props {
   academicYear: string;
   semester: number;
   editing: RppItem | null;
+  viewerId?: string;
+  recovery?: ModulAjarRecovery | null;
+  recoveryReadOnly?: boolean;
   /** Pre-select mapel saat create baru (dipakai session flow step "Buka Modul Ajar"). */
   defaultSubject?: string;
   defaultClassId?: string;
@@ -61,16 +67,29 @@ const makeSteps = (profileLabel: string) => [
 
 const num = (s: string): number | null => (s.trim() === '' ? null : Number(s));
 
-export default function ModulAjarForm({ open, onClose, subjects, classes, academicYear, semester, editing, defaultSubject, defaultClassId, onDraftCreated }: Props) {
+export default function ModulAjarForm({
+  open, onClose, subjects, classes, academicYear, semester, editing, viewerId,
+  recovery, recoveryReadOnly = false, defaultSubject, defaultClassId, onDraftCreated,
+}: Props) {
   const [currentRppId, setCurrentRppId] = useState<string | null>(editing?.id ?? null);
-  const [subject, setSubject] = useState(editing?.subject ?? defaultSubject ?? '');
-  const [classId, setClassId] = useState(editing?.classId ?? defaultClassId ?? '');
-  const [title, setTitle] = useState(editing?.title ?? '');
-  const [body, setBody] = useState<ModulAjarBody>(editing?.body ?? {});
+  const [subject, setSubject] = useState(recovery?.subject ?? editing?.subject ?? defaultSubject ?? '');
+  const [classId, setClassId] = useState(recovery?.classId ?? editing?.classId ?? defaultClassId ?? '');
+  const [title, setTitle] = useState(recovery?.title ?? editing?.title ?? '');
+  const [body, setBody] = useState<ModulAjarBody>(recovery?.body ?? editing?.body ?? {});
   const [err, setErr] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
-  const [step, setStep] = useState(1);
-  const [toast, setToast] = useState<string | null>(null);
+  const [step, setStep] = useState(recovery?.step ?? 1);
+  const [toast, setToast] = useState<{ message: string; tone: 'info' | 'success' | 'error' } | null>(null);
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [retired, setRetired] = useState<'offer' | 'stay' | null>(null);
+  const [transferFailed, setTransferFailed] = useState(false);
+  const [versionConflict, setVersionConflict] = useState<'save' | 'submit' | null>(null);
+  const stayRef = useRef<HTMLButtonElement>(null);
+  const titleRef = useRef<HTMLInputElement>(null);
+  const saveLock = useRef(false);
+  const createRequestId = useRef(recovery?.requestId);
+  const lastWrite = useRef<{ id: string; updatedAt: string | null } | null>(null);
+  const writeBlocked = Boolean(retired || recoveryReadOnly || versionConflict);
   const [confirmOpen, setConfirmOpen] = useState(false);
   // W3-3: Dirty/saved state kini jujur. State badge:
   //   'dirty'  → belum tersimpan ke server (perubahan lokal)
@@ -79,7 +98,7 @@ export default function ModulAjarForm({ open, onClose, subjects, classes, academ
   //   'error'  → upaya simpan gagal
   const [saving, setSaving] = useState(false);
   const [savedVersion, setSavedVersion] = useState<'dirty' | 'saving' | 'saved' | 'error'>(
-    editing ? 'saved' : 'dirty',
+    editing && !recovery ? 'saved' : 'dirty',
   );
   const [activeAiStep, setActiveAiStep] = useState<number | null>(null);
   const [aiPhase, setAiPhase] = useState<'idle' | 'saving' | 'preparing' | 'checking' | 'ready'>('idle');
@@ -94,7 +113,85 @@ export default function ModulAjarForm({ open, onClose, subjects, classes, academ
     setCurrentRppId(editing?.id ?? null);
   }, [editing?.id]);
 
-  const showToast = (msg: string) => { setToast(msg); setTimeout(() => setToast(null), 2800); };
+  useEffect(() => () => {
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+  }, []);
+
+  useEffect(() => {
+    if (retired === 'offer' && !pending && !saving) stayRef.current?.focus();
+  }, [retired, pending, saving]);
+
+  const showToast = (message: string, tone: 'info' | 'success' | 'error' = 'info') => {
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    setToast({ message, tone });
+    toastTimer.current = setTimeout(() => setToast(null), 2800);
+  };
+
+  const stay = () => {
+    setRetired('stay');
+    goStep(1);
+    window.requestAnimationFrame(() => titleRef.current?.focus());
+  };
+
+  const openLatest = () => {
+    const target = lastWrite.current ?? (editing
+      ? { id: editing.id, updatedAt: editing.updatedAt ?? null }
+      : currentRppId ? { id: currentRppId, updatedAt: null } : null);
+    if (!viewerId || !storeModulAjarRecovery({ viewerId, academicYear, semester },
+      { target, requestId: createRequestId.current, subject, classId, title, body, step })) {
+      setTransferFailed(true);
+      return;
+    }
+    const query = new URLSearchParams({ view: 'module-authoring', resumeModulAjar: '1', academicYear, semester: String(semester) });
+    window.location.replace(`/dashboard/akademik?${query}`);
+  };
+
+  const handleSaveError = (error: unknown) => {
+    setSavedVersion('error');
+    if (isRetiredWebVersion(error)) {
+      setToast(null);
+      setErr(null);
+      setRetired('offer');
+      return;
+    }
+    const message = 'Simpan belum terkonfirmasi. Periksa daftar Modul Ajar sebelum mencoba lagi.';
+    setErr(message);
+    showToast(message, 'error');
+  };
+
+  const editDraft = (id: string, data: Parameters<typeof updateRpp>[1]) => {
+    const expectedUpdatedAt = lastWrite.current?.updatedAt ?? editing?.updatedAt;
+    return updateRpp(id, { ...data, expectedUpdatedAt });
+  };
+
+  const createDraft = async (data: Parameters<typeof createRpp>[0]): ReturnType<typeof createRpp> => {
+    const requestId = createRequestId.current ?? crypto.randomUUID();
+    createRequestId.current = requestId;
+    if (recovery && !storeModulAjarRecovery(
+      { viewerId: recovery.viewerId, academicYear, semester },
+      { target: null, requestId, subject, classId, title, body, step },
+    )) {
+      return { success: false, error: 'Salinan pemulihan belum bisa disimpan di tab ini. Salin isian sebelum melanjutkan.' };
+    }
+    return createRpp({ ...data, requestId });
+  };
+
+  const showVersionConflict = (result: Awaited<ReturnType<typeof updateRpp>>, action: 'save' | 'submit' = 'save') => {
+    if (result.success || result.errorCode !== 'RPP_VERSION_CONFLICT') return false;
+    setSavedVersion('error');
+    setToast(null);
+    setErr(null);
+    setVersionConflict(action);
+    return true;
+  };
+
+  const rememberWrite = (res: Awaited<ReturnType<typeof createRpp>>) => {
+    const saved = readCreatedRpp<RppItem>(res);
+    if (!saved) return null;
+    lastWrite.current = { id: saved.id, updatedAt: saved.updatedAt ?? null };
+    if (recovery) clearModulAjarRecovery();
+    return saved;
+  };
   const markDirty = () => {
     if (savedVersion !== 'saving') setSavedVersion('dirty');
   };
@@ -148,6 +245,7 @@ export default function ModulAjarForm({ open, onClose, subjects, classes, academ
   };
 
   const persistDraftForAi = async (): Promise<string> => {
+    if (writeBlocked) throw new Error('Simpan melalui versi aplikasi terbaru.');
     setErr(null);
     if (!subject) throw new Error('Pilih mapel terlebih dahulu.');
     if (title.trim().length < 3) throw new Error('Judul minimal 3 karakter.');
@@ -164,8 +262,8 @@ export default function ModulAjarForm({ open, onClose, subjects, classes, academ
     try {
       const cleaned = cleanedBody();
       const res = target.kind === 'update'
-        ? await updateRpp(target.id, { subject, title, classId: classId || null, body: cleaned })
-        : await createRpp({
+        ? await editDraft(target.id, { subject, title, classId: classId || null, body: cleaned })
+        : await createDraft({
           subject,
           title,
           classId: classId || undefined,
@@ -176,10 +274,12 @@ export default function ModulAjarForm({ open, onClose, subjects, classes, academ
         });
 
       if (!res.success) {
+        showVersionConflict(res);
         setSavedVersion('error');
         throw new Error(res.error ?? 'Gagal menyimpan draft.');
       }
 
+      rememberWrite(res);
       if (target.kind === 'create') {
         const createdDraft = readCreatedRpp<RppItem>(res);
         if (!createdDraft) {
@@ -195,7 +295,8 @@ export default function ModulAjarForm({ open, onClose, subjects, classes, academ
       setSavedVersion('saved');
       return target.id;
     } catch (error) {
-      setSavedVersion('error');
+      if (isRetiredWebVersion(error)) handleSaveError(error);
+      else setSavedVersion('error');
       throw error;
     } finally {
       setSaving(false);
@@ -284,44 +385,35 @@ export default function ModulAjarForm({ open, onClose, subjects, classes, academ
   // Sebelumnya berupa setTimeout(800) palsu yang tidak mempertahankan data setelah refresh.
   // State badge: dirty → saving → saved|error.
   const saveDraft = () => {
+    if (writeBlocked || saveLock.current) return;
     setErr(null);
     if (!subject) return setErr('Pilih mapel terlebih dahulu.');
     if (title.trim().length < 3) return setErr('Judul minimal 3 karakter.');
     if (!academicYear) return setErr('Tahun ajaran aktif belum tersedia — hubungi admin.');
 
-    const cleanTp = tp.map((x) => x.trim()).filter(Boolean);
-    const cleanAtp = atp.filter((x) => (x.tpRef ?? '').trim() || (x.indikator ?? '').trim());
-    const cleanKeg = keg.filter((x) =>
-      (x.pertemuan ?? '').trim() || (x.pendahuluan ?? '').trim() ||
-      (x.inti ?? '').trim() || (x.penutup ?? '').trim() || (x.deskripsi ?? '').trim(),
-    );
-    const cleaned: ModulAjarBody = {
-      ...body,
-      tp: cleanTp.length ? cleanTp : undefined,
-      atp: cleanAtp.length ? cleanAtp : undefined,
-      kegiatan: cleanKeg.length ? cleanKeg : undefined,
-      profilDimensi: body.profilDimensi?.length ? body.profilDimensi : undefined,
-    };
-
+    const cleaned = cleanedBody();
+    saveLock.current = true;
     setSaving(true);
     setSavedVersion('saving');
     startTransition(async () => {
       try {
         let res;
-        const target = getDraftWriteTarget(currentRppId, editing?.id);
+        const target = getDraftWriteTarget(lastWrite.current?.id ?? currentRppId, editing?.id);
         if (target.kind === 'update') {
-          res = await updateRpp(target.id, { subject, title, classId: classId || null, body: cleaned });
+          res = await editDraft(target.id, { subject, title, classId: classId || null, body: cleaned });
         } else {
-          res = await createRpp({
+          res = await createDraft({
             subject, title, classId: classId || undefined, body: cleaned, academicYear, semester, submit: false,
           });
         }
         if (!res.success) {
+          if (showVersionConflict(res)) return;
           setSavedVersion('error');
           setErr(res.error ?? 'Gagal menyimpan draft.');
-          showToast('Gagal menyimpan draft: ' + (res.error ?? 'Unknown error'));
+          showToast('Gagal menyimpan draf Modul Ajar.', 'error');
           return;
         }
+        rememberWrite(res);
         if (target.kind === 'create') {
           const createdDraft = readCreatedRpp<RppItem>(res);
           if (createdDraft) {
@@ -330,17 +422,18 @@ export default function ModulAjarForm({ open, onClose, subjects, classes, academ
           }
         }
         setSavedVersion('saved');
-        showToast('Draft modul ajar tersimpan');
-      } catch (e) {
-        setSavedVersion('error');
-        showToast('Gagal menyimpan draft: ' + (e instanceof Error ? e.message : 'Unknown error'));
+        showToast('Draf Modul Ajar tersimpan', 'success');
+      } catch (error) {
+        handleSaveError(error);
       } finally {
+        saveLock.current = false;
         setSaving(false);
       }
     });
   };
 
   const save = (submitNow: boolean) => {
+    if (writeBlocked || saveLock.current) return;
     setErr(null);
     if (!subject) return setErr('Pilih mapel terlebih dahulu.');
     if (title.trim().length < 3) return setErr('Judul minimal 3 karakter.');
@@ -368,17 +461,33 @@ export default function ModulAjarForm({ open, onClose, subjects, classes, academ
       cleaned.asesmen || cleaned.asesmenFormatif ? `Asesmen: ${cleaned.asesmenFormatif ?? cleaned.asesmen ?? ''}` : '',
     ].filter(Boolean).join('\n\n').slice(0, 5000) || null;
 
+    saveLock.current = true;
     startTransition(async () => {
-      let res;
-      const target = getDraftWriteTarget(currentRppId, editing?.id);
-      if (target.kind === 'update') {
-        res = await updateRpp(target.id, { subject, title, classId: classId || null, body: cleaned, content });
-        if (res.success && submitNow) res = await submitRpp(target.id);
-      } else {
-        res = await createRpp({ subject, title, classId: classId || undefined, body: cleaned, content, academicYear, semester, submit: submitNow });
+      try {
+        let res;
+        const target = getDraftWriteTarget(lastWrite.current?.id ?? currentRppId, editing?.id);
+        if (target.kind === 'update') {
+          res = await editDraft(target.id, { subject, title, classId: classId || null, body: cleaned, content });
+          if (res.success) {
+            const saved = rememberWrite(res);
+            if (submitNow) res = await submitRpp(target.id, saved?.updatedAt);
+          }
+        } else {
+          res = await createDraft({ subject, title, classId: classId || undefined, body: cleaned, content, academicYear, semester, submit: submitNow });
+        }
+        if (!res.success) {
+          if (showVersionConflict(res, submitNow ? 'submit' : 'save')) return;
+          setSavedVersion('error');
+          setErr(res.error ?? 'Gagal menyimpan Modul Ajar.');
+          return;
+        }
+        rememberWrite(res);
+        onClose();
+      } catch (error) {
+        handleSaveError(error);
+      } finally {
+        saveLock.current = false;
       }
-      if (!res.success) return setErr(res.error ?? 'Gagal menyimpan Modul Ajar.');
-      onClose();
     });
   };
 
@@ -406,7 +515,7 @@ export default function ModulAjarForm({ open, onClose, subjects, classes, academ
     return {
       onAI: () => aiGenerate(stepNum),
       aiLabel: state.label,
-      aiDisabled: state.disabled || pending,
+      aiDisabled: state.disabled || pending || writeBlocked,
       aiBusy: activeAiStep === stepNum,
       aiTestId: step === stepNum ? 'modul-ajar-ai-active-cta' : undefined,
       aiSection: section,
@@ -415,7 +524,13 @@ export default function ModulAjarForm({ open, onClose, subjects, classes, academ
 
   return (
     <Dialog open={open} onOpenChange={(o: boolean) => !o && !pending && activeAiStep === null && onClose()}>
-      <DialogContent className="flex max-h-[92vh] max-w-5xl flex-col overflow-hidden p-0">
+      <DialogContent className="flex max-h-[92vh] max-w-5xl flex-col overflow-hidden p-0"
+        onEscapeKeyDown={event => {
+          if (retired === 'offer') {
+            event.preventDefault();
+            stay();
+          }
+        }}>
         {/* Header */}
         <DialogHeader className="border-b border-[#e6efea] px-6 py-4">
           <DialogTitle className="flex items-center gap-2 text-[18px]">
@@ -438,7 +553,9 @@ export default function ModulAjarForm({ open, onClose, subjects, classes, academ
               {savedVersion === 'saved' && <CheckCircle className="h-3 w-3" />}
               {savedVersion === 'dirty' && <AlertTriangle className="h-3 w-3" />}
               {savedVersion === 'error' && <AlertTriangle className="h-3 w-3" />}
-              {savedVersion === 'saving'
+              {versionConflict === 'submit'
+                ? 'Pengajuan tertahan'
+                : savedVersion === 'saving'
                 ? 'Menyimpan...'
                 : savedVersion === 'saved'
                   ? 'Tersimpan'
@@ -451,6 +568,59 @@ export default function ModulAjarForm({ open, onClose, subjects, classes, academ
             Kurikulum Merdeka · TA {academicYear || '—'} · Semester {semester}. Isi bertahap; simpan draft kapan saja.
           </DialogDescription>
         </DialogHeader>
+
+        {versionConflict && (
+          <div role="alert" className="shrink-0 border-b border-rose-200 bg-rose-50 px-4 py-3 text-rose-950 sm:px-6">
+            <div className="flex items-start gap-2">
+              <AlertTriangle aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-rose-700" />
+              <div>
+                <p className="text-sm font-semibold">Draf sudah berubah sejak dibuka</p>
+                <p className="text-xs leading-relaxed">
+                  {versionConflict === 'submit' && 'Pengajuan dihentikan. '}
+                  Isian Anda tetap ada di sini. Buka daftar Modul Ajar di tab baru untuk memeriksa draf terbaru, lalu salin perubahan yang masih diperlukan.
+                </p>
+                <a href={`/dashboard/akademik?${new URLSearchParams({ view: 'module-authoring', academicYear, semester: String(semester) })}`}
+                  target="_blank" rel="noopener noreferrer"
+                  className="mt-1 inline-flex min-h-11 items-center rounded text-xs font-semibold underline underline-offset-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-700">
+                  Lihat daftar Modul Ajar
+                </a>
+              </div>
+            </div>
+          </div>
+        )}
+        {retired && (
+          <div className="shrink-0 border-b border-rose-200 bg-rose-50 px-4 py-3 text-rose-950 sm:px-6">
+            <div role="alert" className="flex items-start gap-2">
+              <AlertTriangle aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-rose-700" />
+              <div>
+                <p className="text-sm font-semibold">Versi aplikasi di tab ini sudah berakhir</p>
+                <p className="text-xs leading-relaxed">Tindakan terakhir belum dijalankan. Isian tetap ada. Buka versi terbaru untuk melanjutkan.</p>
+                {transferFailed && <p className="mt-1 text-xs font-semibold">Isian belum bisa dipindahkan. Salin isian sebelum memuat ulang.</p>}
+              </div>
+            </div>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {retired === 'offer' && (
+                <button ref={stayRef} type="button" onClick={stay}
+                  className="min-h-11 rounded-lg border border-rose-200 bg-white px-3 text-xs font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-700">
+                  Tetap di sini
+                </button>
+              )}
+              <button type="button" onClick={openLatest}
+                className="min-h-11 rounded-lg bg-emerald-700 px-3 text-xs font-semibold text-white hover:bg-emerald-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-800">
+                Buka versi terbaru
+              </button>
+            </div>
+          </div>
+        )}
+        {recovery && !versionConflict && (
+          <p role="status" className="shrink-0 border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs font-medium text-amber-950 sm:px-6">
+            {recoveryReadOnly
+              ? 'Isian dipulihkan. Draf asal atau penugasan berubah. Salin isian sebelum menutup editor.'
+              : savedVersion === 'saved'
+                ? 'Isian dipulihkan dan draf sudah tersimpan.'
+                : 'Isian dipulihkan dari tab ini. Periksa lalu simpan draf Anda.'}
+          </p>
+        )}
 
         {editing?.status === 'revision' && editing.reviewNote && (
           <div className="mx-6 mt-3 flex items-start gap-2 rounded-lg bg-amber-50 px-3 py-2 text-[12px] font-medium text-amber-700">
@@ -510,7 +680,7 @@ export default function ModulAjarForm({ open, onClose, subjects, classes, academ
               <SectionCard step={1} activeStep={step} title="Identitas Modul Ajar" desc="Informasi dasar modul ajar — mata pelajaran, kelas, dan periode" req icon={Info}>
                 <FieldGrid>
                   <Field label="Judul Modul Ajar" req>
-                    <input value={title} onChange={(e) => { setTitle(e.target.value); markDirty(); }} className={FIELD} placeholder="cth: Merancang Jaringan LAN Sederhana" />
+                    <input ref={titleRef} value={title} onChange={(e) => { setTitle(e.target.value); markDirty(); }} className={FIELD} placeholder="cth: Merancang Jaringan LAN Sederhana" />
                   </Field>
                 </FieldGrid>
                 <FieldGrid cols={2}>
@@ -718,7 +888,7 @@ export default function ModulAjarForm({ open, onClose, subjects, classes, academ
         </div>
 
         {/* Footer action bar */}
-        <div className="flex items-center justify-between gap-2 border-t border-[#e6efea] bg-white px-6 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#e6efea] bg-white px-4 py-3 sm:px-6">
           <div className="flex items-center gap-2">
             <button type="button" onClick={() => step > 1 && goStep(step - 1)} disabled={step === 1}
               className="inline-flex items-center gap-1 rounded-xl border border-[#e6efea] bg-white px-3 py-2 text-[12.5px] font-bold text-[#355a4e] hover:bg-[#f4f7f5] disabled:opacity-40">
@@ -732,11 +902,11 @@ export default function ModulAjarForm({ open, onClose, subjects, classes, academ
           </div>
           <div className="flex items-center gap-2">
             <button type="button" onClick={onClose} disabled={pending || activeAiStep !== null} className="rounded-xl border border-[#e6efea] bg-white px-4 py-2 text-[13px] font-bold text-[#355a4e] hover:bg-[#f4f7f5] disabled:opacity-50">Batal</button>
-            <button type="button" onClick={saveDraft} disabled={pending || activeAiStep !== null}
+            <button type="button" onClick={saveDraft} disabled={pending || activeAiStep !== null || writeBlocked}
               className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2 text-[13px] font-bold text-emerald-700 hover:bg-emerald-100 disabled:opacity-50">
               {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}Simpan Draft
             </button>
-            <button type="button" onClick={submitReview} disabled={pending || activeAiStep !== null}
+            <button type="button" onClick={submitReview} disabled={pending || activeAiStep !== null || writeBlocked}
               className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-[13px] font-bold text-white hover:bg-emerald-700 disabled:opacity-50">
               {pending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}Ajukan
             </button>
@@ -759,9 +929,17 @@ export default function ModulAjarForm({ open, onClose, subjects, classes, academ
         )}
 
         {/* Toast */}
-        {toast && (
-          <div className="absolute bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-xl bg-[#0f2e25] px-4 py-3 text-[13px] font-semibold text-white shadow-xl">
-            <span className="inline-flex items-center gap-2"><CheckCircle className="h-4 w-4 text-emerald-300" />{toast}</span>
+        {toast && !retired && !versionConflict && (
+          <div role={toast.tone === 'error' ? 'alert' : 'status'} className={clsx(
+            'pointer-events-none absolute bottom-20 left-1/2 z-50 w-max max-w-[calc(100%-2rem)] -translate-x-1/2 rounded-xl px-4 py-3 text-[13px] font-semibold text-white shadow-xl',
+            toast.tone === 'error' ? 'bg-rose-900' : 'bg-[#0f2e25]',
+          )}>
+            <span className="inline-flex items-center gap-2">
+              {toast.tone === 'error' && <AlertTriangle aria-hidden="true" className="h-4 w-4 shrink-0" />}
+              {toast.tone === 'success' && <CheckCircle aria-hidden="true" className="h-4 w-4 shrink-0 text-emerald-300" />}
+              {toast.tone === 'info' && <Info aria-hidden="true" className="h-4 w-4 shrink-0" />}
+              {toast.message}
+            </span>
           </div>
         )}
       </DialogContent>

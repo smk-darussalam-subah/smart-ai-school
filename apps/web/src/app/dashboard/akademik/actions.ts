@@ -76,7 +76,8 @@ function apiErrorCode(body: unknown): string | undefined {
     if (
       body.code === 'ASSESSMENT_WRITE_BUSY' ||
       body.code === 'EXAM_DEVICE_CHANGED' ||
-      body.code === 'EXAM_DEADLINE'
+      body.code === 'EXAM_DEADLINE' ||
+      body.code === 'RPP_VERSION_CONFLICT'
     ) {
       return body.code;
     }
@@ -256,6 +257,7 @@ export async function createJurnal(data: {
 // ── Modul Ajar / RPP (pipeline guru → Wakakur) ─────────────────────────────────
 
 export interface RppFormData {
+  requestId?: string;
   subject: string;
   title: string;
   content?: string | null;
@@ -276,15 +278,18 @@ export async function createRpp(data: RppFormData) {
 }
 
 /** Edit Modul Ajar milik sendiri (hanya status draft/revision). */
-export async function updateRpp(id: string, data: Partial<Omit<RppFormData, 'submit'>>) {
+export async function updateRpp(
+  id: string,
+  data: Partial<Omit<RppFormData, 'submit' | 'requestId'>> & { expectedUpdatedAt?: string },
+) {
   const r = await apiCall(`/rpp/${id}`, 'PATCH', data);
   revalidatePath('/dashboard/akademik');
   return r;
 }
 
 /** Ajukan Modul Ajar (draft/revision → submitted) ke Wakakur. */
-export async function submitRpp(id: string) {
-  const r = await apiCall(`/rpp/${id}/submit`, 'PATCH');
+export async function submitRpp(id: string, expectedUpdatedAt: string | undefined) {
+  const r = await apiCall(`/rpp/${id}/submit`, 'PATCH', { expectedUpdatedAt });
   revalidatePath('/dashboard/akademik');
   return r;
 }
