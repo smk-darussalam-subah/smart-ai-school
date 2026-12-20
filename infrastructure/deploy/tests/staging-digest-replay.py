@@ -60,13 +60,6 @@ def attest(artifact):
     return receipt
 
 
-def fixture_inspect(image, key, component):
-    obj = json.loads(docker("image", "inspect", image))[0]
-    assert obj["Config"]["Labels"]["org.diis.staging.release"] == key
-    assert obj["Config"]["Labels"]["org.diis.staging.component"] == component
-    return obj["Id"]
-
-
 def main(inputs, output):
     assert os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
     output.mkdir()
