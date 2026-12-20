@@ -768,6 +768,7 @@ export default function AkademikWorkspace({
 
         {screen === 'pembelajaran' && (
           <PembelajaranGuru
+            viewerId={capaianViewerId}
             allowGeneralLmsClass={allowGeneralLmsClass}
             rpp={rpp}
             lmsModules={lmsModules}
@@ -1318,6 +1319,7 @@ export default function AkademikWorkspace({
           academicYear={academicYear}
           semester={semester}
           editing={modulFromSession.rpp}
+          viewerId={capaianViewerId}
           defaultSubject={modulFromSession.subject}
           defaultClassId={modulFromSession.classId}
         />

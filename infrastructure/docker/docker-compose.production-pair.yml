@@ -1,0 +1,45 @@
+# Production API and Web only. Shared services keep their existing Compose project.
+networks:
+  smk-network: !override
+    name: smk-network
+    external: true
+
+volumes:
+  report_exports: !override
+    name: smk-production-report-exports
+    external: true
+
+services:
+  api:
+    container_name: smk-production-pair-${DIIS_PRODUCTION_SLOT:?missing production slot}-api
+    image: diis-production-pair-api:${DIIS_PRODUCTION_RELEASE:?missing production release}
+    build:
+      labels:
+        org.diis.production.release: ${DIIS_PRODUCTION_RELEASE:?missing production release}
+        org.opencontainers.image.revision: ${DIIS_PRODUCTION_REVISION:?missing production revision}
+    ports: !reset []
+    networks: !override
+      smk-network:
+        aliases:
+          - smk-production-pair-${DIIS_PRODUCTION_SLOT:?missing production slot}-api
+          - smk-production-pair-${DIIS_PRODUCTION_RELEASE:?missing production release}-api
+  web:
+    container_name: smk-production-pair-${DIIS_PRODUCTION_SLOT:?missing production slot}-web
+    image: diis-production-pair-web:${DIIS_PRODUCTION_RELEASE:?missing production release}
+    build:
+      args:
+        API_URL: http://smk-production-pair-${DIIS_PRODUCTION_RELEASE:?missing production release}-api:3001
+        NEXT_DEPLOYMENT_ID: ${DIIS_PRODUCTION_RELEASE:?missing production release}
+      labels:
+        org.diis.production.release: ${DIIS_PRODUCTION_RELEASE:?missing production release}
+        org.opencontainers.image.revision: ${DIIS_PRODUCTION_REVISION:?missing production revision}
+    environment:
+      API_URL: http://smk-production-pair-${DIIS_PRODUCTION_RELEASE:?missing production release}-api:3001
+    ports: !reset []
+    networks: !override
+      smk-network:
+        aliases:
+          - smk-production-pair-${DIIS_PRODUCTION_SLOT:?missing production slot}-web
+          - smk-production-pair-${DIIS_PRODUCTION_RELEASE:?missing production release}-web
+  api-migrate:
+    image: diis-production-pair-migrate:${DIIS_PRODUCTION_RELEASE:?missing production release}

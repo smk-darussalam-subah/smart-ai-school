@@ -38,6 +38,7 @@ import {
   type CpBreakdownItem,
 } from '../actions';
 import ModulAjarForm from './ModulAjarForm';
+import { clearModulAjarRecovery, readModulAjarRecovery, type ModulAjarRecovery } from './modul-ajar-recovery';
 import ModulLmsForm from './ModulLmsForm';
 import LmsMonitorModal from './LmsMonitorModal';
 import LmsPreviewModal from './LmsPreviewModal';
@@ -63,6 +64,7 @@ interface ConfirmState {
 }
 
 interface Props {
+  viewerId?: string;
   rpp: RppItem[];
   lmsModules: LmsModuleItem[];
   subjects: string[];
@@ -105,6 +107,7 @@ const LMS_PAGE_SIZE = 8;
 // W2-B-3: MAPEL_PROG + CP_DATA hardcoded arrays dihapus — data dari /analytics/cp-progress
 
 export default function PembelajaranGuru({
+  viewerId,
   rpp,
   lmsModules,
   subjects,
@@ -117,8 +120,11 @@ export default function PembelajaranGuru({
 }: Props) {
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<RppItem | null>(null);
+  const [recovery, setRecovery] = useState<ModulAjarRecovery | null>(null);
+  const attemptedRecovery = useRef(false);
   const [createdDraft, setCreatedDraft] = useState<RppItem | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [submitConflict, setSubmitConflict] = useState<string | null>(null);
   const [lmsBusyIds, setLmsBusyIds] = useState<ReadonlySet<string>>(() => new Set());
   const [lmsStatusOverrides, setLmsStatusOverrides] = useState<
     Record<string, LmsModuleItem['status']>
@@ -191,6 +197,28 @@ export default function PembelajaranGuru({
   useEffect(() => {
     if (createdDraft && rpp.some((item) => item.id === createdDraft.id)) setCreatedDraft(null);
   }, [createdDraft, rpp]);
+
+  useEffect(() => {
+    if (!viewerId || attemptedRecovery.current) return;
+    if (new URLSearchParams(window.location.search).get('resumeModulAjar') !== '1') return;
+    attemptedRecovery.current = true;
+    const draft = readModulAjarRecovery({ viewerId, academicYear, semester });
+    if (!draft) return;
+
+    const target = draft.target;
+    const original = target && rpp.find(item => item.id === target.id && EDITABLE.has(item.status) &&
+      item.academicYear === academicYear && item.semester === semester && target.updatedAt &&
+      item.updatedAt === target.updatedAt);
+    setEditing(original || null);
+    setRecovery(draft);
+    setFormOpen(true);
+  }, [viewerId, academicYear, semester, rpp]);
+
+  const closeModul = () => {
+    if (recovery) clearModulAjarRecovery();
+    setRecovery(null);
+    setFormOpen(false);
+  };
 
   const openCreate = () => {
     setEditing(getPendingCreatedDraft(createdDraft, rpp));
@@ -266,6 +294,7 @@ export default function PembelajaranGuru({
   };
 
   const doSubmit = (r: RppItem) => {
+    setSubmitConflict(null);
     setConfirm({
       title: 'Ajukan Modul Ajar',
       description: `Ajukan Modul Ajar "${r.title}" ke Wakakur untuk direview? Modul tak bisa diedit selama menunggu review.`,
@@ -274,9 +303,11 @@ export default function PembelajaranGuru({
       action: () => {
         setBusyId(r.id);
         startTransition(async () => {
-          const res = await submitRpp(r.id);
+          const res = await submitRpp(r.id, r.updatedAt);
           setBusyId(null);
-          if (!res.success) toast.error(res.error ?? 'Gagal mengajukan Modul Ajar.');
+          if (!res.success && res.errorCode === 'RPP_VERSION_CONFLICT') {
+            setSubmitConflict(res.error ?? 'Periksa draf terbaru dari daftar sebelum mengajukan kembali.');
+          } else if (!res.success) toast.error(res.error ?? 'Gagal mengajukan Modul Ajar.');
           else toast.success('Modul Ajar diajukan untuk review.');
         });
       },
@@ -353,6 +384,13 @@ export default function PembelajaranGuru({
           <ArrowRight className="h-3 w-3 text-emerald-500" />
           <span className="rounded-lg border border-emerald-200 bg-white px-2 py-0.5">Rapor</span>
         </div>
+
+        {submitConflict && (
+          <div role="alert" className="mt-3 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-950">
+            <AlertTriangle aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-rose-700" />
+            <p><strong className="block">Pengajuan tertahan</strong> {submitConflict}</p>
+          </div>
+        )}
 
         {shownRpp.length === 0 ? (
           <div className="mt-3 grid h-24 place-items-center rounded-xl bg-[#f4f7f5] text-[12.5px] font-medium text-[#9bb0a8]">
@@ -742,9 +780,15 @@ export default function PembelajaranGuru({
 
       {formOpen && (
         <ModulAjarForm
-          key={editing?.id ?? 'new'}
+          key={recovery ? 'recovered' : editing?.id ?? 'new'}
           open={formOpen}
-          onClose={() => setFormOpen(false)}
+          onClose={closeModul}
+          viewerId={viewerId}
+          recovery={recovery}
+          recoveryReadOnly={Boolean(recovery && (
+            (recovery.target && !editing) || !subjects.includes(recovery.subject) ||
+            (recovery.classId && !classes.some(item => item.id === recovery.classId))
+          ))}
           subjects={subjects}
           classes={classes}
           academicYear={academicYear}

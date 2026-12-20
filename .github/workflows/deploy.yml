@@ -174,8 +174,8 @@ jobs:
             fi
 
             if [ "$BRANCH" = "main" ]; then
+              PRODUCTION_HOST_BEFORE=$(git rev-parse HEAD)
               NGINX_ROLLBACK_CONFIG=$(mktemp /tmp/diis-nginx-predeploy.XXXXXX)
-              cp -p infrastructure/nginx/nginx.conf "$NGINX_ROLLBACK_CONFIG"
             fi
 
             git fetch --no-tags origin "refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
@@ -184,6 +184,24 @@ jobs:
               echo "DEPLOY_SHA_RACE expected=${EXPECTED_SHA} remote=${REMOTE_SHA}"
               exit 1
             }
+            if [ "$BRANCH" = "main" ]; then
+              if ! git show "$EXPECTED_SHA:infrastructure/systemd/diis-appointment-due-activation.sh" |
+                  cmp --silent - /usr/local/bin/diis-appointment-due-activation.sh; then
+                echo "PRODUCTION_PAIR_BLOCKED reason=appointment-worker-handoff-unverified"
+                exit 1
+              fi
+              docker exec smk-nginx cat /etc/nginx/nginx.conf >"$NGINX_ROLLBACK_CONFIG"
+              if cmp --silent infrastructure/nginx/nginx.conf "$NGINX_ROLLBACK_CONFIG"; then
+                echo "PRODUCTION_INGRESS_ROLLBACK_SOURCE checkout"
+              elif [[ "$PRODUCTION_HOST_BEFORE" == "$EXPECTED_SHA" ]] &&
+                git show "$EXPECTED_SHA^:infrastructure/nginx/nginx.conf" |
+                  cmp --silent - "$NGINX_ROLLBACK_CONFIG"; then
+                echo "PRODUCTION_INGRESS_ROLLBACK_SOURCE retry-parent"
+              else
+                echo "PRODUCTION_PAIR_BLOCKED reason=unbound-ingress-rollback-source"
+                exit 1
+              fi
+            fi
             git merge --ff-only "$EXPECTED_SHA"
             [[ "$(git rev-parse HEAD)" == "$EXPECTED_SHA" ]] || {
               echo "DEPLOY_SHA_MISMATCH expected=${EXPECTED_SHA} actual=$(git rev-parse HEAD)"
@@ -221,18 +239,47 @@ jobs:
             COMPOSE_APPLICATION_HELPER="$WORK_DIR/infrastructure/deploy/compose-application.sh"
             test -f "$COMPOSE_APPLICATION_HELPER"
 
-            # ── Patch env-file: tulis DATABASE_URL dengan password URL-encoded ──
-            _PW=$(grep '^POSTGRES_PASSWORD=' "$ENV_FILE" | head -1 | cut -d= -f2-)
-            _USER=$(grep '^POSTGRES_USER=' "$ENV_FILE" | head -1 | cut -d= -f2- || echo 'smk_admin')
-            _DB=$(grep '^POSTGRES_DB=' "$ENV_FILE" | head -1 | cut -d= -f2- || echo 'smk_db')
-            _ENC=$(printf '%s' "$_PW" | python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read(),safe=''),end='')")
-            _URL="postgresql://${_USER}:${_ENC}@postgres:5432/${_DB}"
-            if grep -q '^DATABASE_URL=' "$ENV_FILE" 2>/dev/null; then
-              sed -i "s|^DATABASE_URL=.*|DATABASE_URL=${_URL}|" "$ENV_FILE"
+            if [ "$BRANCH" = "staging" ]; then
+              bash "$COMPOSE_APPLICATION_HELPER" validate-staging-db "$BRANCH" "$ENV_FILE"
+              STAGING_PAIR_ROLLOUT="$WORK_DIR/infrastructure/deploy/staging-pair-rollout.py"
+              test -f "$STAGING_PAIR_ROLLOUT"
+              python3 "$STAGING_PAIR_ROLLOUT" preflight
             else
-              printf '\nDATABASE_URL=%s\n' "${_URL}" >> "$ENV_FILE"
+              PRODUCTION_PAIR_ROLLOUT="$WORK_DIR/infrastructure/deploy/staging-pair-rollout.py"
+              PRODUCTION_PAIR_BOOTSTRAP="$WORK_DIR/infrastructure/deploy/production-pair-bootstrap.py"
+              PRODUCTION_PAIR_STATE=/home/appuser/.local/state/diis-production-pair
+              test -f "$PRODUCTION_PAIR_ROLLOUT" && test -f "$PRODUCTION_PAIR_BOOTSTRAP"
+              PRODUCTION_PAIR_NEEDS_BOOTSTRAP=0
+              if [ ! -d "$PRODUCTION_PAIR_STATE" ] ||
+                  { [ -f "$PRODUCTION_PAIR_STATE/bootstrap-recovered.json" ] &&
+                    [ ! -f "$PRODUCTION_PAIR_STATE/bootstrapped.json" ] &&
+                    [ ! -f "$PRODUCTION_PAIR_STATE/bootstrap.json" ]; }; then
+                PRODUCTION_PAIR_NEEDS_BOOTSTRAP=1
+                PRODUCTION_PREVIOUS_SHA=$(git rev-parse "$EXPECTED_SHA^")
+                [[ "$PRODUCTION_HOST_BEFORE" == "$PRODUCTION_PREVIOUS_SHA" ||
+                   "$PRODUCTION_HOST_BEFORE" == "$EXPECTED_SHA" ]] || exit 1
+                [[ "$(git rev-parse "$PRODUCTION_PREVIOUS_SHA:packages/database/prisma/migrations")" == \
+                   "$(git rev-parse "$EXPECTED_SHA:packages/database/prisma/migrations")" ]] || {
+                  echo "PRODUCTION_PAIR_BLOCKED reason=bootstrap-migration-tree-drift"
+                  exit 1
+                }
+              else
+                test ! -f "$PRODUCTION_PAIR_STATE/bootstrap.json"
+                python3 -B "$PRODUCTION_PAIR_ROLLOUT" --production preflight
+              fi
+              # ── Patch env-file: tulis DATABASE_URL dengan password URL-encoded ──
+              _PW=$(grep '^POSTGRES_PASSWORD=' "$ENV_FILE" | head -1 | cut -d= -f2-)
+              _USER=$(grep '^POSTGRES_USER=' "$ENV_FILE" | head -1 | cut -d= -f2- || echo 'smk_admin')
+              _DB=$(grep '^POSTGRES_DB=' "$ENV_FILE" | head -1 | cut -d= -f2- || echo 'smk_db')
+              _ENC=$(printf '%s' "$_PW" | python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read(),safe=''),end='')")
+              _URL="postgresql://${_USER}:${_ENC}@postgres:5432/${_DB}"
+              if grep -q '^DATABASE_URL=' "$ENV_FILE" 2>/dev/null; then
+                sed -i "s|^DATABASE_URL=.*|DATABASE_URL=${_URL}|" "$ENV_FILE"
+              else
+                printf '\nDATABASE_URL=%s\n' "${_URL}" >> "$ENV_FILE"
+              fi
+              echo "✅ DATABASE_URL → postgresql://${_USER}:***@postgres:5432/${_DB}"
             fi
-            echo "✅ DATABASE_URL → postgresql://${_USER}:***@postgres:5432/${_DB}"
 
             # ── Patch env-file: tulis REDIS_URL dengan password URL-encoded ────
             _RPW=$(grep '^REDIS_PASSWORD=' "$ENV_FILE" | head -1 | cut -d= -f2- || echo '')
@@ -270,16 +317,6 @@ jobs:
             fi
 
             if [ "$BRANCH" = "staging" ]; then
-              # ── Patch .env.staging: tulis STAGING_DATABASE_URL ──────────────
-              # STAGING_DATABASE_URL selalu menunjuk smk_staging_db (bukan smk_db).
-              _STAGING_URL="postgresql://${_USER}:${_ENC}@postgres:5432/smk_staging_db"
-              if grep -q '^STAGING_DATABASE_URL=' "$ENV_FILE" 2>/dev/null; then
-                sed -i "s|^STAGING_DATABASE_URL=.*|STAGING_DATABASE_URL=${_STAGING_URL}|" "$ENV_FILE"
-              else
-                printf '\nSTAGING_DATABASE_URL=%s\n' "${_STAGING_URL}" >> "$ENV_FILE"
-              fi
-              echo "✅ STAGING_DATABASE_URL → postgresql://${_USER}:***@postgres:5432/smk_staging_db"
-
               # Shared ingress dan smk-staging-net adalah infrastructure-owned.
               # Preflight di atas sudah fail-closed bila topology tidak siap.
 
@@ -349,54 +386,25 @@ jobs:
             unset _MEDIA_SECRET
             echo "Private class-activity media storage ready (${BRANCH} isolated)"
 
-            # ── Build image (api, web, api-migrate) ──────────────────────────
-            # api-migrate harus ikut di-build agar migration files selalu up-to-date.
-            # The adapter owns the exact branch-specific API_URL build argument.
-            bash "$COMPOSE_APPLICATION_HELPER" build-app "$BRANCH" "$ENV_FILE"
-
-            # ── Step 1: Jalankan Prisma migration (one-shot, DDL terpisah dari runtime) ──
-            # api-migrate: service dengan profile migrate — jalankan prisma migrate deploy lalu exit.
-            # Memisahkan hak DDL (CREATE/ALTER) dari runtime API container.
-            # --no-deps wajib di staging: api-migrate.depends_on=postgres dari base compose
-            # akan membuat container smk-postgres baru → conflict dengan prod container.
-            # Postgres sudah running (prod stack) dan reachable via smk-network.
-            echo "🔄 Running Prisma migration (${BRANCH})..."
-            bash "$COMPOSE_APPLICATION_HELPER" migrate "$BRANCH" "$ENV_FILE"
-            echo "✅ Migration selesai"
-
-            # ── Step 2: Deploy api & web dengan image baru ─────────────────────
-            # --no-deps: jangan start postgres/redis/keycloak (sudah running dari prod stack)
-            bash "$COMPOSE_APPLICATION_HELPER" deploy-app "$BRANCH" "$ENV_FILE"
-
-            # ── Tunggu api healthy ────────────────────────────────────────────
-            echo "⏳ Menunggu ${API_CONTAINER} healthy (NestJS startup)..."
-            timeout 150 sh -c \
-              "until [ \"\$(docker inspect ${API_CONTAINER} --format '{{.State.Health.Status}}' 2>/dev/null)\" = \"healthy\" ]; do
-                 STATUS=\$(docker inspect ${API_CONTAINER} --format '{{.State.Status}}' 2>/dev/null)
-                 echo \"  status: \$STATUS, health: \$(docker inspect ${API_CONTAINER} --format '{{.State.Health.Status}}' 2>/dev/null)\"
-                 sleep 10
-              done" \
-              || (
-                echo "❌ ${API_CONTAINER} tidak healthy setelah 150s. Log terakhir:"
-                docker logs "${API_CONTAINER}" --tail 50 2>&1
-                exit 1
-              )
-            echo "✅ ${API_CONTAINER} healthy!"
-
-            # Staging may verify shared ingress but cannot mutate it. Production
-            # rollout is bounded, validates the candidate, and rolls back on any
-            # recreate, network, nginx, or cross-environment health failure.
-            if [ "$BRANCH" = "main" ]; then
-              INGRESS_ROLLOUT_HANDOFF=1
-              bash "$INGRESS_SCRIPT" rollout-production "$NGINX_CONFIG_SHA" "$NGINX_ROLLBACK_CONFIG"
-              INGRESS_ROLLOUT_HANDOFF=0
-            else
-              bash "$INGRESS_SCRIPT" post-staging \
+            if [ "$BRANCH" = "staging" ]; then
+              python3 "$STAGING_PAIR_ROLLOUT" rollout "$EXPECTED_SHA" "$RUN_ID" "$RUN_ATTEMPT" \
                 "$AUTHORITATIVE_MAIN_SHA" "$AUTHORITATIVE_MAIN_TREE" \
                 "$AUTHORITY_CONFIG_SHA" "$NGINX_AUTHORITY_CONFIG"
+              echo "✅ Deploy berhasil! Branch: staging"
+              exit 0
             fi
 
-            echo "✅ Deploy berhasil! Branch: ${BRANCH} → ${API_CONTAINER} / ${WEB_CONTAINER}"
+            # Bootstrap keeps the prior production code active through the gate.
+            if [ "$PRODUCTION_PAIR_NEEDS_BOOTSTRAP" -eq 1 ]; then
+              python3 -B "$PRODUCTION_PAIR_BOOTSTRAP" "$PRODUCTION_PREVIOUS_SHA"
+            fi
+            # The pair controller owns the held application transition and restores
+            # the pinned pair if application verification or ingress rollout fails.
+            INGRESS_ROLLOUT_HANDOFF=1
+            python3 -B "$PRODUCTION_PAIR_ROLLOUT" --production rollout \
+              "$EXPECTED_SHA" "$RUN_ID" "$RUN_ATTEMPT" "$NGINX_CONFIG_SHA" "$NGINX_ROLLBACK_CONFIG"
+            INGRESS_ROLLOUT_HANDOFF=0
+            echo "✅ Deploy berhasil! Branch: main"
 
       - name: Notify deployment success
         if: success()

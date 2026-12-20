@@ -1,0 +1,51 @@
+name: Shadow image build
+
+on:
+  pull_request:
+    branches: [develop]
+    paths:
+      - '.github/workflows/shadow-image-build.yml'
+      - 'infrastructure/deploy/build-shadow-image.sh'
+      - 'infrastructure/deploy/read-shadow-image.py'
+  workflow_dispatch:
+    inputs:
+      replay:
+        description: Run a cold build followed by two warm builds
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diis-shadow-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Shadow build (${{ matrix.profile }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [api, web-staging, web-production]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build and read local OCI output
+        env:
+          DIIS_SHADOW_PROFILE: ${{ matrix.profile }}
+          DIIS_SHADOW_REPLAY: ${{ inputs.replay || false }}
+          DIIS_SHADOW_STAGE_VAPID_PUBLIC: ${{ github.event_name == 'workflow_dispatch' && vars.DIIS_STAGING_VAPID_PUBLIC_KEY || '' }}
+          DIIS_SHADOW_PROD_VAPID_PUBLIC: ${{ github.event_name == 'workflow_dispatch' && vars.DIIS_PRODUCTION_VAPID_PUBLIC_KEY || '' }}
+        run: |
+          bash infrastructure/deploy/build-shadow-image.sh "$DIIS_SHADOW_PROFILE" "$RUNNER_TEMP/diis-shadow-receipts"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: shadow-receipts-${{ matrix.profile }}
+          path: ${{ runner.temp }}/diis-shadow-receipts/*.json
+          if-no-files-found: error
+          retention-days: 7

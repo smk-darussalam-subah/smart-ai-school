@@ -36,8 +36,8 @@ export async function createRpp(body: Record<string, unknown>) {
 export async function updateRpp(id: string, body: Record<string, unknown>) {
   return fetchApi(`/rpp/${id}`, 'PATCH', body);
 }
-export async function submitRpp(id: string) {
-  return fetchApi(`/rpp/${id}/submit`, 'PATCH');
+export async function submitRpp(id: string, expectedUpdatedAt: string) {
+  return fetchApi(`/rpp/${id}/submit`, 'PATCH', { expectedUpdatedAt });
 }
 export async function reviewRpp(id: string, decision: 'recommended' | 'approved' | 'revision', note?: string) {
   return fetchApi(`/rpp/${id}/review`, 'PATCH', { decision, note: note || null });
