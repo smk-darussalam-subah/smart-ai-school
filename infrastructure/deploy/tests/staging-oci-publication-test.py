@@ -2,6 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import re
 import unittest
 
 SPEC = importlib.util.spec_from_file_location("publisher", Path(__file__).parents[1] / "staging-oci-publication.py")
@@ -50,6 +51,23 @@ class PublicationPacketTests(unittest.TestCase):
         self.packet["receipts"].pop("a-web")
         with self.assertRaisesRegex(ValueError, "publication-components"):
             self.verify()
+
+    def test_publication_job_is_staging_only_and_separate_from_host_deploy(self):
+        root = Path(__file__).resolve().parents[3]
+        workflow = (root / ".github/workflows/deploy.yml").read_text(encoding="utf-8")
+        deploy, publication = workflow.split("\n  publish-staging-oci:\n", 1)
+        self.assertIn("!inputs.staging_publish_build_run && !inputs.staging_publish_approval_sha256", deploy)
+        self.assertIn("group: diis-shared-host-deployment", deploy)
+        self.assertIn("group: diis-staging-image-publication", publication)
+        self.assertIn("github.ref == 'refs/heads/staging'", publication)
+        self.assertIn("environment: staging-image-publication", publication)
+        self.assertIn("!inputs.staging_digest_receipt_sha256", publication)
+        actions = re.findall(r"^\s*- uses: (\S+)$", publication, re.MULTILINE)
+        self.assertEqual([action.split("@")[0] for action in actions],
+                         ["actions/checkout", "actions/download-artifact", "actions/upload-artifact"])
+        self.assertTrue(all(re.fullmatch(r"[^@]+@[a-f0-9]{40}", action) for action in actions))
+        self.assertLess(publication.index("staging-oci-publication.py preflight"),
+                        publication.index("actions/download-artifact@"))
 
 
 if __name__ == "__main__":

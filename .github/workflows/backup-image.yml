@@ -8,7 +8,7 @@ on:
     inputs:
       operation:
         type: choice
-        options: [build, publish, publish-staging-oci]
+        options: [build, publish]
         required: true
       source_sha:
         type: string
@@ -215,43 +215,3 @@ jobs:
           path: ${{ runner.temp }}/publication-receipt.json
           if-no-files-found: error
           retention-days: 30
-
-  publish-staging-oci:
-    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'publish-staging-oci' && github.ref == 'refs/heads/staging' && inputs.source_sha == github.sha
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    environment: staging-image-publication
-    permissions:
-      contents: read
-      actions: read
-      attestations: read
-      packages: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      REQUESTED_BUILD: ${{ inputs.build_run_id }}
-      APPROVAL_SHA: ${{ inputs.approval_sha256 }}
-      PUBLICATION_APPROVAL: ${{ vars.DIIS_STAGING_OCI_PUBLICATION_APPROVAL_JSON }}
-      STAGING_ARCHIVES: ${{ runner.temp }}/diis-staging-oci
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - name: Validate staging approval and source run before downloading
-        run: python3 -B infrastructure/deploy/staging-oci-publication.py preflight
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.build_run_id }}
-          pattern: 'staging-*-*'
-          path: ${{ env.STAGING_ARCHIVES }}
-      - name: Publish only verified archives to private packages
-        run: |
-          set -euo pipefail
-          command -v skopeo >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq skopeo)
-          python3 -B infrastructure/deploy/staging-oci-publication.py publish
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: diis-staging-digest-receipts
-          path: ${{ env.STAGING_ARCHIVES }}/pull-receipt-*.json
-          if-no-files-found: error
-          retention-days: 7
