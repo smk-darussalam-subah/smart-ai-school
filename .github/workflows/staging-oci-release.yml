@@ -53,6 +53,7 @@ jobs:
           fi
           docker buildx build --platform linux/amd64 --provenance=mode=min --sbom=true \
             --label "org.opencontainers.image.revision=$DIIS_STAGING_SOURCE" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.diis.staging.release=$release" \
             --label "org.diis.staging.component=$DIIS_IMAGE_COMPONENT" \
             --file "apps/$DIIS_IMAGE_COMPONENT/Dockerfile" \

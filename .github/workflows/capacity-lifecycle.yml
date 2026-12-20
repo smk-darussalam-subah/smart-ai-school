@@ -26,4 +26,5 @@ jobs:
           python3 -B infrastructure/deploy/tests/standard-deploy-compose-handoff-contract.py
           python3 -B infrastructure/deploy/tests/staging-pair-rollout-test.py
           python3 -B infrastructure/deploy/tests/staging-pair-digest-test.py
+          python3 -B infrastructure/deploy/tests/staging-oci-publication-test.py
           bash -n infrastructure/deploy/diis-build-cache-cleanup.sh
