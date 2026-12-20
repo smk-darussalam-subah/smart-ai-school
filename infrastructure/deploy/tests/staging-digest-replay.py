@@ -69,6 +69,10 @@ def main(inputs, output):
     expected = [f"staging-{slot}-{component}" for slot in "ba" for component in ("api", "web")]
     with ThreadPoolExecutor(max_workers=4) as executor:
         verified = dict(zip(expected, executor.map(attest, (inputs / item for item in expected))))
+    public_vapid = os.environ["STAGING_PUBLIC_VAPID"]
+    public_vapid_hash = app.hash_bytes(public_vapid.encode())
+    assert all(receipt["publicVapidSha256"] == public_vapid_hash
+               for receipt in verified.values() if receipt["component"] == "web")
     (output / "attested-images.json").write_text(json.dumps(verified, indent=2) + "\n")
     state = output / "gate-state"
     gate = state / "gate"
@@ -84,13 +88,13 @@ def main(inputs, output):
         package = app.STAGING_PULL_PACKAGES[receipt["component"]]
         tag = name
         repo = f"{REGISTRY}/{package}"
-        run("skopeo", "--override-os", "linux", "--override-arch", "amd64", "copy",
+        run("skopeo", "copy", "--all",
             "--dest-tls-verify=false", "--preserve-digests",
             f"oci-archive:{inputs / name / 'image.oci.tar'}", f"docker://{repo}:{tag}", timeout=160)
-        raw = subprocess.check_output(["curl", "-fsS", "-H",
-            "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
-            f"http://{repo.split('/', 1)[0]}/v2/{package}/manifests/{receipt['platformDigest']}"], timeout=20)
-        assert "sha256:" + hashlib.sha256(raw).hexdigest() == receipt["platformDigest"]
+        for digest in (receipt["rootDigest"], receipt["platformDigest"]):
+            raw = subprocess.check_output(["skopeo", "inspect", "--raw", "--tls-verify=false",
+                                           f"docker://{repo}@{digest}"], timeout=20)
+            assert "sha256:" + hashlib.sha256(raw).hexdigest() == digest
         target_ref[name] = repo + "@" + receipt["platformDigest"]
 
     docker("network", "create", "--internal", NETWORK)
@@ -175,7 +179,7 @@ def main(inputs, output):
                              "KEYCLOAK_ISSUER":"https://keycloak.invalid/realms/qa", "KEYCLOAK_CLIENT_ID":"diis-web",
                              "KEYCLOAK_CLIENT_SECRET":"synthetic-ci-lab", "HOSTNAME":"0.0.0.0",
                              "API_URL": app.RETAINED_API_URL if retained else f"http://{app.route(record, 'api')}:3001",
-                             "NEXT_PUBLIC_VAPID_PUBLIC_KEY":"synthetic-public-lab-key"})
+                             "NEXT_PUBLIC_VAPID_PUBLIC_KEY":public_vapid})
         project = app.retained_project(record["key"]) if retained else app.project(record)
         container = project + "-web" if retained else app.name(record, service)
         labels = {f"{app.MEMBER_LABEL}.retained": record["key"]} if retained else {}
@@ -217,7 +221,7 @@ def main(inputs, output):
         web = rows["web"]
         data = dict(schema="diis-staging-verified-pull-v1", revision=SOURCE, tree=TREE,
               release=web["release"], buildRun=web["runId"], buildAttempt=web["runAttempt"],
-              publicVapidSha256=app.hash_bytes(b"synthetic-public-lab-key"),
+              publicVapidSha256=public_vapid_hash,
               images={part:dict(reference=target_ref[f"staging-{slot}-{part}"], configDigest=row["configDigest"],
                                 layerBytes=row["layerBytes"]) for part, row in rows.items()})
         raw = json.dumps(data).encode()
