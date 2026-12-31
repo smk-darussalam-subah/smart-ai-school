@@ -1,0 +1,132 @@
+# Install only in the existing private OCI build repository.
+name: Prepare staging OCI for one operator
+on:
+  workflow_dispatch:
+    inputs:
+      staging_sha:
+        description: Approved DIIS staging commit SHA
+        required: true
+        type: string
+      staging_tree:
+        description: Approved DIIS staging Git tree
+        required: true
+        type: string
+      slot:
+        description: Rollout slot selected for this pair
+        required: true
+        type: choice
+        options: [a, b]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: >-
+      github.repository_id == '1505083679' && github.event.repository.private &&
+      github.ref == 'refs/heads/main' && vars.DIIS_STAGING_OCI_GHCR_ENABLED == 'true' &&
+      vars.DIIS_STAGING_OCI_OPERATOR != '' && github.actor == vars.DIIS_STAGING_OCI_OPERATOR &&
+      github.triggering_actor == vars.DIIS_STAGING_OCI_OPERATOR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 34
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [api, web]
+    env:
+      EXPECTED_SHA: ${{ inputs.staging_sha }}
+      EXPECTED_TREE: ${{ inputs.staging_tree }}
+      DIIS_RELEASE_SLOT: ${{ inputs.slot }}
+      DIIS_IMAGE_COMPONENT: ${{ matrix.component }}
+    steps:
+      - name: Check approved staging identifiers
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ && "$EXPECTED_TREE" =~ ^[0-9a-f]{40}$ && "$DIIS_RELEASE_SLOT" =~ ^[ab]$ ]]
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: smk-darussalam-subah/smart-ai-school
+          ref: ${{ inputs.staging_sha }}
+          persist-credentials: false
+      - name: Bind source and check capacity before provisioning BuildKit
+        env:
+          API_PEAK_BYTES: ${{ vars.DIIS_CI_OCI_API_PEAK_BYTES }}
+          WEB_PEAK_BYTES: ${{ vars.DIIS_CI_OCI_WEB_PEAK_BYTES }}
+          RESERVE_BYTES: ${{ vars.DIIS_CI_RESERVE_BYTES }}
+          OCI_CONTENT_STORE: ${{ vars.DIIS_CI_OCI_CONTENT_STORE }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
+          test "$(git ls-remote origin refs/heads/staging | cut -f1)" = "$EXPECTED_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          case "$DIIS_IMAGE_COMPONENT" in
+            api) PEAK_BYTES=$API_PEAK_BYTES ;;
+            web) PEAK_BYTES=$WEB_PEAK_BYTES ;;
+            *) exit 64 ;;
+          esac
+          [[ "$PEAK_BYTES" =~ ^[1-9][0-9]{0,11}$ && "$RESERVE_BYTES" =~ ^[1-9][0-9]{0,11}$ && "$OCI_CONTENT_STORE" = /* ]]
+          required=$((PEAK_BYTES + (PEAK_BYTES + 3) / 4 + RESERVE_BYTES))
+          for directory in "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')" "$OCI_CONTENT_STORE"; do
+            test -n "$directory"
+            available=$(sudo df -B1 --output=avail -- "$directory" | tail -n1 | tr -d ' ')
+            [[ "$available" =~ ^[0-9]+$ ]] && (( available >= required )) || exit 73
+          done
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - name: Install the pinned Grype scanner
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/staging-grype"
+          cd "$RUNNER_TEMP/staging-grype"
+          curl --fail --location --proto '=https' --tlsv1.2 --max-time 180 -o grype.tar.gz https://github.com/anchore/grype/releases/download/v0.118.0/grype_0.118.0_linux_amd64.tar.gz
+          echo '1d444c5e7360471815f7158f71935fcecc68a3c417d85c7344f770854300bba2  grype.tar.gz' | sha256sum --check --strict
+          tar -xzf grype.tar.gz grype
+          ./grype db update
+      - name: Build and scan the private OCI archive
+        env:
+          STAGING_PUBLIC_VAPID: ${{ secrets.VAPID_PUBLIC_KEY }}
+          GRYPE_DB_AUTO_UPDATE: 'false'
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
+          export DIIS_STAGING_SOURCE="$EXPECTED_SHA" DIIS_STAGING_TREE="$EXPECTED_TREE"
+          release="${EXPECTED_SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$DIIS_RELEASE_SLOT"
+          [[ "$release" =~ ^[a-z0-9][a-z0-9-]{0,35}-[ab]$ ]]
+          output="$RUNNER_TEMP/digest"
+          mkdir -p "$output"
+          args=()
+          if [[ "$DIIS_IMAGE_COMPONENT" == web ]]; then
+            [[ "$STAGING_PUBLIC_VAPID" =~ ^[A-Za-z0-9_-]{87}$ ]]
+            DIIS_PUBLIC_VAPID_SHA=$(printf '%s' "$STAGING_PUBLIC_VAPID" | sha256sum | cut -d' ' -f1)
+            export DIIS_PUBLIC_VAPID_SHA
+            args+=(--build-arg "NEXT_PUBLIC_VAPID_PUBLIC_KEY=$STAGING_PUBLIC_VAPID"
+                   --build-arg "NEXT_DEPLOYMENT_ID=$release"
+                   --build-arg "API_URL=http://smk-staging-pair-$release-api:3001")
+          fi
+          docker buildx build --platform linux/amd64 --provenance=mode=min --sbom=true \
+            --label "org.opencontainers.image.revision=$DIIS_STAGING_SOURCE" \
+            --label "org.diis.staging.release=$release" \
+            --label "org.diis.staging.component=$DIIS_IMAGE_COMPONENT" \
+            --file "apps/$DIIS_IMAGE_COMPONENT/Dockerfile" \
+            --output "type=oci,tar=false,dest=$output/image.oci" \
+            --metadata-file "$output/buildx.json" "${args[@]}" .
+          python3 -B infrastructure/deploy/staging-oci-receipt.py "$output" "$release" "$RUNNER_TEMP/staging-grype/grype"
+          test "$(git ls-remote origin refs/heads/staging | cut -f1)" = "$EXPECTED_SHA"
+      - name: Recheck live private storage before uploading OCI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq '.id == 1505083679 and .private == true')" = true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: solo-staging-${{ inputs.slot }}-${{ matrix.component }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/digest/receipt.json
+            ${{ runner.temp }}/digest/image.oci
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
