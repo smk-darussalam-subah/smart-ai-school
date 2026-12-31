@@ -27,6 +27,7 @@ jobs:
           python3 -B infrastructure/deploy/tests/staging-pair-rollout-test.py
           python3 -B infrastructure/deploy/tests/staging-pair-digest-test.py
           python3 -B infrastructure/deploy/tests/staging-oci-publication-test.py
+          python3 -B infrastructure/deploy/tests/staging-oci-solo-test.py
           python3 -B infrastructure/deploy/tests/staging-registry-reader-test.py
           python3 -B infrastructure/deploy/tests/staging-oci-artifact-test.py
           bash -n infrastructure/deploy/send-staging-oci.sh
