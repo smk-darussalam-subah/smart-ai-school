@@ -292,7 +292,7 @@ describe('provider-delayed push intent binding', () => {
     f.state.relation = false;
     expect(
       await f.service.dispatchNotificationLog({ logId, userId: parent, title: 'a', body: 'b' }),
-    ).toEqual({ attempted: 0, staleRemoved: 0 });
+    ).toEqual({ attempted: 0, accepted: 0, staleRemoved: 0 });
     expect(webpush.sendNotification).not.toHaveBeenCalled();
   });
 });

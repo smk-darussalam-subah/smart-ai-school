@@ -2,7 +2,7 @@ name: Add VAPID Keys to VPS
 
 on:
   workflow_dispatch:
-    description: "Add VAPID keys to production .env on VPS and restart API"
+    # Add VAPID keys to the production .env and restart API.
 
 jobs:
   add-vapid:
@@ -10,13 +10,22 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
 
+    permissions:
+      contents: read
     steps:
-      - name: Deploy VAPID keys via SSH
-        uses: appleboy/ssh-action@v1.0.3
+      - name: Check out approved action source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          host: ${{ secrets.SERVER_HOST }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Deploy VAPID keys via SSH
+        uses: ./.github/actions/diis-ssh
+        with:
+          host: ${{ secrets.DIIS_PRODUCTION_SSH_HOST }}
           username: appuser
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          key: ${{ secrets.DIIS_PRODUCTION_SSH_KEY }}
+          fingerprint: ${{ secrets.DIIS_PRODUCTION_SSH_FINGERPRINT || 'unconfigured' }}
           port: 22
           script: |
             set -euo pipefail

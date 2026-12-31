@@ -67,17 +67,24 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
+      - name: Check out approved action source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.expected_sha }}
+          persist-credentials: false
+
       - name: Run controlled cutover through the production checkout
-        uses: appleboy/ssh-action@029f5b4aeeeb58fdfe1410a5d17f967dacf36262
+        uses: ./.github/actions/diis-ssh
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
           PREVIOUS_PRODUCTION_SHA: ${{ inputs.previous_production_sha }}
           CUTOVER_CONFIRMATION: ${{ inputs.confirmation }}
           RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
         with:
-          host: ${{ secrets.SERVER_HOST }}
+          host: ${{ secrets.DIIS_PRODUCTION_SSH_HOST }}
           username: appuser
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          key: ${{ secrets.DIIS_PRODUCTION_SSH_KEY }}
+          fingerprint: ${{ secrets.DIIS_PRODUCTION_SSH_FINGERPRINT || 'unconfigured' }}
           port: 22
           envs: EXPECTED_SHA,PREVIOUS_PRODUCTION_SHA,CUTOVER_CONFIRMATION,RUN_ID
           script: |

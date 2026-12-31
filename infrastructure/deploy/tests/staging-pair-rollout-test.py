@@ -40,7 +40,7 @@ class StagingPairTests(unittest.TestCase):
                 self.assertFalse((pair.ACTIVE / "version-first-a").exists())
                 self.assertEqual(pair.active_pair(), after)
 
-    def run_rollout(self, fail_at=None):
+    def run_rollout(self, fail_at=None, digest=False):
         before = pair.release("a" * 40, "baseline-a", "a") | {"images": {}, "containers": {}}
         events = []
         held = False
@@ -93,6 +93,12 @@ class StagingPairTests(unittest.TestCase):
             self.assertEqual(candidate["containers"], {"api": "id-api", "web": "id-web"})
             events.append(("admit",))
 
+        def pull_candidate(candidate):
+            self.assertFalse(held)
+            events.append(("pull-by-digest",))
+            if fail_at == "pull":
+                raise pair.RolloutError("test-registry-unavailable")
+
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
             state = Path(directory)
             stack.enter_context(patch.multiple(pair, STATE=state, GATE=state, JOURNAL=state/"journal.json",
@@ -104,13 +110,17 @@ class StagingPairTests(unittest.TestCase):
                 "stop_pair": lambda _: events.append(("stop-old",)), "service_info": lambda *_: {},
                 "wait_service": lambda *_: events.append(("api-ready",)),
                 "retain_web": lambda _: None, "prune_retained_web": lambda _: None,
+                "verified_pull_receipt": lambda *_: pair.release("b" * 40, "bbbbbbbbbbbb-12345-1-b", "b"),
+                "pull_candidate": pull_candidate,
             }.items():
                 stack.enter_context(patch.object(pair, symbol, side_effect=implementation))
+            rollout_arguments = ("b" * 40, "12345", "1", ("0", "1", "2", "3"))
+            receipt = (Path("image.json"), "e" * 64) if digest else None
             if fail_at:
                 with self.assertRaises(pair.RolloutError):
-                    pair.rollout("b" * 40, "12345", "1", ("0", "1", "2", "3"))
+                    pair.rollout(*rollout_arguments, image_receipt=receipt)
             else:
-                pair.rollout("b" * 40, "12345", "1", ("0", "1", "2", "3"))
+                pair.rollout(*rollout_arguments, image_receipt=receipt)
                 self.assertEqual(records[pair.PREVIOUS], before)
             self.assertFalse(pair.JOURNAL.exists())
         return events
@@ -126,6 +136,15 @@ class StagingPairTests(unittest.TestCase):
         ok = self.run_rollout()
         self.assertEqual(ok[-2:], [("admit",), ("post-staging",)])
         self.assertEqual(self.run_rollout("post")[-3:], [("admit",), ("post-staging",), ("restore",)])
+
+    def test_digest_rollout_uses_existing_gate_without_local_build(self):
+        events = self.run_rollout(digest=True)
+        self.assertEqual(events[:3], [("pull-by-digest",), ("hold",), ("stop-old",)])
+        self.assertFalse(any(event[0] == "build" for event in events))
+        self.assertEqual(events[-2:], [("admit",), ("post-staging",)])
+
+    def test_failed_pull_keeps_previous_pair_without_journal(self):
+        self.assertEqual(self.run_rollout("pull", digest=True), [("pull-by-digest",)])
 
     def test_migration_change_stops_before_runtime_transition(self):
         with patch.object(pair, "command", side_effect=["old-tree", "new-tree"]):

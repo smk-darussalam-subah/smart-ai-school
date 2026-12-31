@@ -102,6 +102,7 @@ type WorkerEvent = {
   data?: unknown;
   ports?: Array<{ postMessage(value: unknown): void }>;
   request?: Record<string, unknown>;
+  notification?: { data?: { url: string }; close(): void };
   waitUntil(promise: Promise<unknown>): void;
   respondWith?(promise: Promise<Response>): void;
 };
@@ -1421,6 +1422,10 @@ describe('DIIS service-worker behavior', () => {
     '/api/backend/users',
     '/api/auth/callback',
     '/dashboard/users',
+    '/dashboard/jadwal',
+    '/dashboard/jadwal#other',
+    '/dashboard/jadwal?sessions=own#today-class-sessions',
+    '/dashboard/akademik#today-class-sessions',
     '/dashboard/rapor?studentId=not-a-uuid',
     '/dashboard/rapor?studentId=11111111-1111-4111-8111-111111111111&next=/api',
   ])('fails closed for notification target %s', (target) => {
@@ -1428,15 +1433,55 @@ describe('DIIS service-worker behavior', () => {
     expect(worker.api.normalizeNotificationTarget(target)).toBe('/dashboard');
   });
 
-  it('normalizes only the producer-backed academic and report targets', () => {
+  it('normalizes only the producer-backed academic, schedule, and report targets', () => {
     const worker = loadWorker();
     const studentId = '11111111-1111-4111-8111-111111111111';
     expect(worker.api.normalizeNotificationTarget('/dashboard/akademik')).toBe(
       '/dashboard/akademik',
     );
+    expect(worker.api.normalizeNotificationTarget('/dashboard/jadwal#today-class-sessions')).toBe(
+      '/dashboard/jadwal#today-class-sessions',
+    );
     expect(worker.api.normalizeNotificationTarget(`/dashboard/rapor?studentId=${studentId}`)).toBe(
       `/dashboard/rapor?studentId=${studentId}`,
     );
+  });
+
+  it('focuses the client returned by navigation rather than the replaced client', async () => {
+    const worker = loadWorker();
+    const target = '/dashboard/jadwal#today-class-sessions';
+    const newClient = { focus: jest.fn().mockResolvedValue(undefined) };
+    const oldFocus = jest.fn().mockRejectedValue(new Error('Client was replaced'));
+    const navigate = jest.fn().mockResolvedValue(newClient);
+    const { clients } = worker.sandbox.self as {
+      clients: { matchAll: jest.Mock; openWindow: jest.Mock };
+    };
+    clients.matchAll.mockResolvedValue([
+      { url: 'https://staging.smkdarussalamsubah.sch.id/', navigate, focus: oldFocus },
+    ]);
+    const close = jest.fn();
+    await worker.waitEvent('notificationclick', { notification: { data: { url: target }, close } });
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(navigate).toHaveBeenCalledWith(target);
+    expect(newClient.focus).toHaveBeenCalledTimes(1);
+    expect(oldFocus).not.toHaveBeenCalled();
+    expect(clients.openWindow).not.toHaveBeenCalled();
+  });
+
+  it('does not refocus a stale client or open a duplicate if navigation returns null', async () => {
+    const worker = loadWorker();
+    const { clients } = worker.sandbox.self as {
+      clients: { matchAll: jest.Mock; openWindow: jest.Mock };
+    };
+    const focus = jest.fn();
+    clients.matchAll.mockResolvedValue([
+      { url: 'https://staging.smkdarussalamsubah.sch.id/', navigate: jest.fn().mockResolvedValue(null), focus },
+    ]);
+    await worker.waitEvent('notificationclick', {
+      notification: { data: { url: '/dashboard/jadwal#today-class-sessions' }, close: jest.fn() },
+    });
+    expect(focus).not.toHaveBeenCalled();
+    expect(clients.openWindow).not.toHaveBeenCalled();
   });
 
   it('bounds and sanitizes malformed notification fields without executing payload content', () => {

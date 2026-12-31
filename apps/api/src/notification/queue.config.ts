@@ -10,6 +10,8 @@ export interface NotifJob {
   to: string;
   body: string;
   subject?: string;
+  /** Provider acknowledgements for this log and its authoritative recipient. */
+  pushProgress?: { recipient: string; acceptedSubscriptionIds: string[] };
 }
 
 const RETRY_MAX = parseInt(process.env.NOTIF_RETRY_MAX || '5', 10);

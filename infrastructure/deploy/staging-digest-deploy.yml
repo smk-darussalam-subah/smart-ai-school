@@ -1,0 +1,65 @@
+# Install as .github/workflows/staging-digest-deploy.yml in the existing private reader repository.
+name: Prepare reviewed staging OCI
+on:
+  workflow_dispatch:
+    inputs:
+      staging_sha:
+        description: Reviewed DIIS staging source commit
+        required: true
+        type: string
+      staging_digest_receipt_sha256:
+        description: SHA-256 of the reviewed publication receipt
+        required: true
+        type: string
+      staging_digest_receipt_base64:
+        description: Exact receipt bytes encoded as single-line base64
+        required: true
+        type: string
+
+permissions: {}
+jobs:
+  export:
+    if: >-
+      github.repository_id == '1505161444' && github.ref == 'refs/heads/main' &&
+      vars.DIIS_STAGING_OCI_TRANSFER_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout the private exporter code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: exporter
+          persist-credentials: false
+      - name: Checkout the DIIS staging branch for receipt verification
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: smk-darussalam-subah/smart-ai-school
+          ref: refs/heads/staging
+          path: diis-source
+          persist-credentials: false
+      - name: Prepare OCI reader
+        run: command -v skopeo >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq skopeo)
+      - name: Export the two immutable release images
+        working-directory: diis-source
+        env:
+          DIIS_PACKAGE_JOB_TOKEN: ${{ github.token }}
+          DIIS_APPROVED_RECEIPT_BASE64: ${{ inputs.staging_digest_receipt_base64 }}
+          DIIS_EXPECTED_SHA: ${{ inputs.staging_sha }}
+          DIIS_RECEIPT_SHA: ${{ inputs.staging_digest_receipt_sha256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -B ../exporter/infrastructure/deploy/staging_oci_artifact.py export \
+            "$RUNNER_TEMP/diis-private-oci" "$DIIS_EXPECTED_SHA" "$DIIS_RECEIPT_SHA"
+      - name: Store temporary handoff in this private repository
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: reviewed-staging-oci
+          path: ${{ runner.temp }}/diis-private-oci/
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error

@@ -40,6 +40,11 @@ export function createNotificationWorker(
       const to = pending.recipient;
       const body = pending.body;
       const subject = pending.subject ?? undefined;
+      const progress = channel === 'push' && job.data.pushProgress?.recipient === to
+        ? job.data.pushProgress
+        : undefined;
+      const acceptedIds = new Set(progress?.acceptedSubscriptionIds ?? []);
+      let receiptWriteFailed = false;
 
       logger.debug('[NotifWorker] Processing', { logId, channel, attempt: job.attemptsMade + 1 });
 
@@ -51,6 +56,19 @@ export function createNotificationWorker(
             userId: to,
             title: subject ?? 'Notifikasi DIIS',
             body,
+            acceptedSubscriptionIds: acceptedIds,
+            onAccepted: async (subscriptionId) => {
+              acceptedIds.add(subscriptionId);
+              try {
+                await job.updateData({
+                  ...job.data,
+                  pushProgress: { recipient: to, acceptedSubscriptionIds: [...acceptedIds] },
+                });
+              } catch (error) {
+                receiptWriteFailed = true;
+                throw error;
+              }
+            },
             ...(pending.refType==='student_session_attendance'?{kind:'student-attendance' as const}:{}),
             ...(['class_session_alert', 'student_session_attendance'].includes(pending.refType ?? '')
               ? {
@@ -59,9 +77,18 @@ export function createNotificationWorker(
                 }
               : {}),
           });
-        } else {
-          await adapter.send(channel, to, body, subject);
+          const status = acceptedIds.size > 0 ? 'sent' : 'failed';
+          await prisma.notificationLog.updateMany({
+            where: { id: logId, status: 'pending' },
+            data: {
+              status,
+              sentAt: status === 'sent' ? new Date() : null,
+              error: status === 'sent' ? null : 'PUSH_NO_PROVIDER_ACCEPTANCE',
+            },
+          });
+          return;
         }
+        await adapter.send(channel, to, body, subject);
 
         const marked = await prisma.notificationLog.updateMany({
           where: { id: logId, status: 'pending' },
@@ -73,8 +100,24 @@ export function createNotificationWorker(
           { logId, channel },
         );
       } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = channel === 'push'
+          ? 'PUSH_DELIVERY_FAILED'
+          : err instanceof Error ? err.message : String(err);
         const willRetry = job.attemptsMade + 1 < (job.opts.attempts || 5);
+
+        if (channel === 'push' && acceptedIds.size > 0 && (!willRetry || receiptWriteFailed)) {
+          // Keep accepted payloads verifiable even when another endpoint fails.
+          // If queue receipt persistence is uncertain, finish as partial rather
+          // than resend an acknowledgement that may have been lost.
+          await prisma.notificationLog.updateMany({
+            where: { id: logId, status: 'pending' },
+            data: { status: 'sent', sentAt: new Date(), error: 'PUSH_PARTIAL_DELIVERY' },
+          });
+          logger.warn('[NotifWorker] Partial provider acceptance', {
+            logId, acceptedCount: acceptedIds.size, receiptWriteFailed,
+          });
+          return;
+        }
 
         logger.warn('[NotifWorker] Failed', {
           logId,
@@ -95,7 +138,8 @@ export function createNotificationWorker(
             });
         }
 
-        throw err; // Re-throw agar BullMQ retry
+        // Provider errors may contain endpoints, request headers or response bodies.
+        throw channel === 'push' ? new Error(message) : err; // BullMQ retry
       }
     },
     buildNotificationWorkerOptions(connection, prefix),

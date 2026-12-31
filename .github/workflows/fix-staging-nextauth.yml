@@ -6,14 +6,23 @@ on:
 jobs:
   fix:
     runs-on: ubuntu-latest
-    environment: production
+    environment: staging
+    permissions:
+      contents: read
     steps:
-      - name: Fix NEXTAUTH_URL and restart staging web
-        uses: appleboy/ssh-action@v1.0.3
+      - name: Check out approved action source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          host: ${{ secrets.SERVER_HOST }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Fix NEXTAUTH_URL and restart staging web
+        uses: ./.github/actions/diis-ssh
+        with:
+          host: ${{ secrets.DIIS_STAGING_SSH_HOST }}
           username: appuser
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          key: ${{ secrets.DIIS_STAGING_SSH_KEY }}
+          fingerprint: ${{ secrets.DIIS_STAGING_SSH_FINGERPRINT || 'unconfigured' }}
           port: 22
           script: |
             set -euo pipefail

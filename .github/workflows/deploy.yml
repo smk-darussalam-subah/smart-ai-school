@@ -6,6 +6,16 @@ on:
       - staging
       - main
   workflow_dispatch:
+    inputs:
+      staging_digest_receipt_sha256:
+        description: Approved staging receipt SHA-256
+        type: string
+      staging_oci_artifact_id:
+        description: Verified private OCI handoff artifact ID
+        type: string
+      staging_oci_workflow_sha:
+        description: Reviewed private exporter commit SHA
+        type: string
 
 concurrency:
   group: diis-shared-host-deployment
@@ -15,56 +25,182 @@ jobs:
   validate-deployment-context:
     name: Validate deployment context
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      ref: ${{ steps.target.outputs.ref }}
+      sha: ${{ steps.target.outputs.sha }}
+      branch: ${{ steps.target.outputs.branch }}
+      digest: ${{ steps.target.outputs.digest }}
     steps:
+      - name: Select trusted deployment target
+        id: target
+        env:
+          DIIS_CALLER_REPOSITORY: ${{ github.repository }}
+          DIIS_CALLER_REF: ${{ github.ref }}
+          DIIS_CALLER_REF_PROTECTED: ${{ github.ref_protected }}
+          DIIS_CALLER_WORKFLOW: ${{ github.workflow_ref }}
+          DIIS_CALLER_SHA: ${{ github.sha }}
+          DIIS_CALLER_EVENT: ${{ github.event_name }}
+          DIIS_REQUESTED_RECEIPT_HASH: ${{ inputs.staging_digest_receipt_sha256 }}
+          DIIS_ARTIFACT_ID: ${{ inputs.staging_oci_artifact_id }}
+          DIIS_ARTIFACT_WORKFLOW_SHA: ${{ inputs.staging_oci_workflow_sha }}
+          DIIS_OFFLINE_ENABLED: ${{ vars.DIIS_STAGING_OCI_TRANSFER_ENABLED }}
+        run: |
+          set -euo pipefail
+          digest=false
+          if [[ "$DIIS_CALLER_REPOSITORY" != smk-darussalam-subah/smart-ai-school ||
+                "$DIIS_CALLER_WORKFLOW" != "smk-darussalam-subah/smart-ai-school/.github/workflows/deploy.yml@$DIIS_CALLER_REF" ||
+                ! "$DIIS_CALLER_EVENT" =~ ^(push|workflow_dispatch)$ ]]; then
+            echo 'DEPLOY_CONTEXT_REJECTED reason=untrusted-caller' >&2
+            exit 64
+          fi
+          ref="$DIIS_CALLER_REF"
+          sha="$DIIS_CALLER_SHA"
+          [[ "$ref" =~ ^refs/heads/(main|staging)$ && "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 64
+          if [[ -n "$DIIS_REQUESTED_RECEIPT_HASH$DIIS_ARTIFACT_ID$DIIS_ARTIFACT_WORKFLOW_SHA" ]]; then
+            if [[ "$ref" != refs/heads/staging || "$DIIS_CALLER_EVENT" != workflow_dispatch ||
+                  "$DIIS_CALLER_REF_PROTECTED" != true || "$DIIS_OFFLINE_ENABLED" != true ||
+                  ! "$DIIS_REQUESTED_RECEIPT_HASH" =~ ^[0-9a-f]{64}$ ||
+                  ! "$DIIS_ARTIFACT_ID" =~ ^[1-9][0-9]{0,15}$ ||
+                  ! "$DIIS_ARTIFACT_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo 'DEPLOY_CONTEXT_REJECTED reason=offline-staging-input' >&2
+              exit 64
+            fi
+            digest=true
+          fi
+          printf 'ref=%s\nsha=%s\nbranch=%s\ndigest=%s\n' \
+            "$ref" "$sha" "${ref#refs/heads/}" "$digest" >> "$GITHUB_OUTPUT"
+
       - name: Checkout validation contract
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: smk-darussalam-subah/smart-ai-school
+          ref: ${{ steps.target.outputs.sha }}
+          persist-credentials: false
 
       - name: Reject non-deployment refs
         env:
-          DIIS_GITHUB_REF: ${{ github.ref }}
-          DIIS_DEPLOY_BRANCH: ${{ github.ref_name }}
-          DIIS_EXPECTED_SHA: ${{ github.sha }}
+          DIIS_GITHUB_REF: ${{ steps.target.outputs.ref }}
+          DIIS_DEPLOY_BRANCH: ${{ steps.target.outputs.branch }}
+          DIIS_EXPECTED_SHA: ${{ steps.target.outputs.sha }}
           DIIS_RUN_ID: ${{ github.run_id }}
           DIIS_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
+          test "$(git rev-parse HEAD)" = "$DIIS_EXPECTED_SHA"
           bash infrastructure/deploy/validate-deploy-context.sh \
             "$DIIS_GITHUB_REF" "$DIIS_DEPLOY_BRANCH" "$DIIS_EXPECTED_SHA" \
             "$DIIS_RUN_ID" "$DIIS_RUN_ATTEMPT"
 
   deploy:
-    name: Deploy to ${{ github.ref_name == 'main' && 'Production' || 'Staging' }}
+    name: Deploy to ${{ needs.validate-deployment-context.outputs.branch == 'main' && 'Production' || 'Staging' }}
     needs: validate-deployment-context
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging'
+    # Only DIIS owns the reviewed staging and production environments.
+    if: github.repository == 'smk-darussalam-subah/smart-ai-school'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     environment:
-      name: ${{ github.ref_name == 'main' && 'production' || 'staging' }}
-      url: ${{ github.ref_name == 'main' && 'https://smkdarussalamsubah.sch.id' || 'https://staging.smkdarussalamsubah.sch.id' }}
+      name: ${{ needs.validate-deployment-context.outputs.branch == 'main' && 'production' || 'staging' }}
+      url: ${{ needs.validate-deployment-context.outputs.branch == 'main' && 'https://smkdarussalamsubah.sch.id' || 'https://staging.smkdarussalamsubah.sch.id' }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: smk-darussalam-subah/smart-ai-school
+          ref: ${{ needs.validate-deployment-context.outputs.sha }}
+          persist-credentials: false
+
+      - name: Require the scoped staging OCI deploy key
+        if: needs.validate-deployment-context.outputs.digest == 'true'
+        env:
+          STAGING_OCI_HAS_DEPLOY_KEY: ${{ secrets.DIIS_STAGING_OCI_DEPLOY_KEY != '' }}
+        run: |
+          if [[ "$STAGING_OCI_HAS_DEPLOY_KEY" != true ]]; then
+            echo 'DEPLOY_CONTEXT_REJECTED reason=missing-staging-oci-deploy-key' >&2
+            exit 64
+          fi
+
+      - name: Verify private OCI handoff on the approved runner
+        if: needs.validate-deployment-context.outputs.digest == 'true'
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ secrets.DIIS_STAGING_OCI_ARTIFACT_READ_TOKEN }}
+          DIIS_EXPECTED_SHA: ${{ needs.validate-deployment-context.outputs.sha }}
+          DIIS_RECEIPT_SHA: ${{ inputs.staging_digest_receipt_sha256 }}
+          DIIS_ARTIFACT_ID: ${{ inputs.staging_oci_artifact_id }}
+          DIIS_ARTIFACT_WORKFLOW_SHA: ${{ inputs.staging_oci_workflow_sha }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN"
+          umask 077
+          python3 -B infrastructure/deploy/staging_oci_artifact.py fetch \
+            "$RUNNER_TEMP/diis-approved-oci" "$DIIS_EXPECTED_SHA" "$DIIS_RECEIPT_SHA" \
+            --artifact "$DIIS_ARTIFACT_ID" --source "$DIIS_ARTIFACT_WORKFLOW_SHA"
+
+      - name: Require deployment environment SSH credentials
+        if: needs.validate-deployment-context.outputs.digest != 'true'
+        env:
+          DIIS_SSH_HOST: ${{ secrets[needs.validate-deployment-context.outputs.branch == 'main' && 'DIIS_PRODUCTION_SSH_HOST' || 'DIIS_STAGING_SSH_HOST'] }}
+          DIIS_SSH_KEY: ${{ secrets[needs.validate-deployment-context.outputs.branch == 'main' && 'DIIS_PRODUCTION_SSH_KEY' || 'DIIS_STAGING_SSH_KEY'] }}
+          DIIS_SSH_FINGERPRINT: ${{ secrets[needs.validate-deployment-context.outputs.branch == 'main' && 'DIIS_PRODUCTION_SSH_FINGERPRINT' || 'DIIS_STAGING_SSH_FINGERPRINT'] }}
+        run: |
+          if [[ "$DIIS_SSH_HOST" =~ ^[[:space:]]*$ || "$DIIS_SSH_KEY" =~ ^[[:space:]]*$ ||
+                ! "$DIIS_SSH_FINGERPRINT" =~ ^SHA256:[A-Za-z0-9+/]{43}=?$ ]]; then
+            echo 'DEPLOY_CONTEXT_REJECTED reason=missing-environment-ssh-credentials' >&2
+            exit 64
+          fi
+
+      - name: Send OCI through the restricted staging receiver
+        if: needs.validate-deployment-context.outputs.digest == 'true'
+        timeout-minutes: 20
+        env:
+          DIIS_HOST: ${{ secrets.DIIS_STAGING_SSH_HOST }}
+          DIIS_HOST_FINGERPRINT: ${{ secrets.DIIS_STAGING_SSH_FINGERPRINT }}
+          DIIS_HOST_KEY: ${{ secrets.DIIS_STAGING_OCI_RECEIVE_HOST_KEY }}
+          DIIS_SSH_KEY: ${{ secrets.DIIS_STAGING_OCI_RECEIVE_KEY }}
+          DIIS_RECEIPT_SHA: ${{ inputs.staging_digest_receipt_sha256 }}
+        run: bash infrastructure/deploy/send-staging-oci.sh
+
+      - name: Request approved staging OCI rollout
+        if: needs.validate-deployment-context.outputs.digest == 'true'
+        timeout-minutes: 21
+        env:
+          DIIS_HOST: ${{ secrets.DIIS_STAGING_SSH_HOST }}
+          DIIS_HOST_FINGERPRINT: ${{ secrets.DIIS_STAGING_SSH_FINGERPRINT }}
+          DIIS_HOST_KEY: ${{ secrets.DIIS_STAGING_OCI_RECEIVE_HOST_KEY }}
+          DIIS_SSH_KEY: ${{ secrets.DIIS_STAGING_OCI_DEPLOY_KEY }}
+          DIIS_RECEIPT_SHA: ${{ inputs.staging_digest_receipt_sha256 }}
+          DIIS_REVISION: ${{ needs.validate-deployment-context.outputs.sha }}
+          DIIS_RUN: ${{ github.run_id }}
+          DIIS_ATTEMPT: ${{ github.run_attempt }}
+        run: bash infrastructure/deploy/send-staging-oci.sh deploy
 
       - name: Deploy via SSH
-        uses: appleboy/ssh-action@029f5b4aeeeb58fdfe1410a5d17f967dacf36262 # v1.0.3
+        if: needs.validate-deployment-context.outputs.digest != 'true'
+        uses: ./.github/actions/diis-ssh
         env:
-          DIIS_GITHUB_REF: ${{ github.ref }}
-          DIIS_DEPLOY_BRANCH: ${{ github.ref_name }}
-          DIIS_EXPECTED_SHA: ${{ github.sha }}
+          DIIS_GITHUB_REF: ${{ needs.validate-deployment-context.outputs.ref }}
+          DIIS_DEPLOY_BRANCH: ${{ needs.validate-deployment-context.outputs.branch }}
+          DIIS_EXPECTED_SHA: ${{ needs.validate-deployment-context.outputs.sha }}
           DIIS_RUN_ID: ${{ github.run_id }}
           DIIS_RUN_ATTEMPT: ${{ github.run_attempt }}
           DIIS_VAPID_PUBLIC_KEY: ${{ secrets.VAPID_PUBLIC_KEY }}
           DIIS_VAPID_PRIVATE_KEY: ${{ secrets.VAPID_PRIVATE_KEY }}
           DIIS_VAPID_SUBJECT: ${{ secrets.VAPID_SUBJECT || 'mailto:admin@smkdarussalamsubah.sch.id' }}
+          DIIS_STAGING_DIGEST_RECEIPT_SHA256: ${{ inputs.staging_digest_receipt_sha256 }}
         with:
-          host: ${{ secrets.SERVER_HOST }}
+          host: ${{ secrets[needs.validate-deployment-context.outputs.branch == 'main' && 'DIIS_PRODUCTION_SSH_HOST' || 'DIIS_STAGING_SSH_HOST'] }}
           username: appuser
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          key: ${{ secrets[needs.validate-deployment-context.outputs.branch == 'main' && 'DIIS_PRODUCTION_SSH_KEY' || 'DIIS_STAGING_SSH_KEY'] }}
+          fingerprint: ${{ secrets[needs.validate-deployment-context.outputs.branch == 'main' && 'DIIS_PRODUCTION_SSH_FINGERPRINT' || 'DIIS_STAGING_SSH_FINGERPRINT'] }}
           port: 22
           # Staging uses a no-cache monorepo build; keep the SSH command alive
           # long enough to finish the build, migration, health-check, and post-check.
           command_timeout: 20m
-          envs: DIIS_GITHUB_REF,DIIS_DEPLOY_BRANCH,DIIS_EXPECTED_SHA,DIIS_RUN_ID,DIIS_RUN_ATTEMPT,DIIS_VAPID_PUBLIC_KEY,DIIS_VAPID_PRIVATE_KEY,DIIS_VAPID_SUBJECT
+          envs: DIIS_GITHUB_REF,DIIS_DEPLOY_BRANCH,DIIS_EXPECTED_SHA,DIIS_RUN_ID,DIIS_RUN_ATTEMPT,DIIS_VAPID_PUBLIC_KEY,DIIS_VAPID_PRIVATE_KEY,DIIS_VAPID_SUBJECT,DIIS_STAGING_DIGEST_RECEIPT_SHA256
           script: |
             set -euo pipefail
 
@@ -76,6 +212,16 @@ jobs:
             [[ "${DIIS_RUN_ID:?}" =~ ^[1-9][0-9]*$ ]] || exit 64
             [[ "${DIIS_RUN_ATTEMPT:?}" =~ ^[1-9][0-9]*$ ]] || exit 64
             BRANCH="$DIIS_DEPLOY_BRANCH"
+            staging_receipt_args=()
+            if [ -n "${DIIS_STAGING_DIGEST_RECEIPT_SHA256:-}" ]; then
+              [ "$BRANCH" = "staging" ] || exit 64
+              [[ "$DIIS_STAGING_DIGEST_RECEIPT_SHA256" =~ ^[0-9a-f]{64}$ ]] || exit 64
+              receipt="/var/lib/diis/staging-oci/approvals/$DIIS_STAGING_DIGEST_RECEIPT_SHA256.json"
+              [ -f "$receipt" ] && [ ! -L "$receipt" ] || exit 64
+              inbox="/var/lib/diis/staging-oci/inbox"
+              [ "$(stat -c '%u' -- "$receipt")" = 0 ] && [ -d "$inbox/$DIIS_STAGING_DIGEST_RECEIPT_SHA256" ] || exit 64
+              staging_receipt_args=(--image-receipt "$receipt" --image-receipt-sha256 "$DIIS_STAGING_DIGEST_RECEIPT_SHA256" --image-inbox "$inbox")
+            fi
             EXPECTED_SHA="$DIIS_EXPECTED_SHA"
             RUN_ID="$DIIS_RUN_ID"
             RUN_ATTEMPT="$DIIS_RUN_ATTEMPT"
@@ -306,14 +452,16 @@ jobs:
               fi
             }
 
-            if [ -n "${DIIS_VAPID_PUBLIC_KEY:-}" ] && [ -n "${DIIS_VAPID_PRIVATE_KEY:-}" ]; then
+            if [ -n "${DIIS_STAGING_DIGEST_RECEIPT_SHA256:-}" ]; then
+              echo "VAPID staging: verifying the host configuration against the approved OCI receipt"
+            elif [ -n "${DIIS_VAPID_PUBLIC_KEY:-}" ] && [ -n "${DIIS_VAPID_PRIVATE_KEY:-}" ]; then
               set_env_var VAPID_PUBLIC_KEY "$DIIS_VAPID_PUBLIC_KEY"
               set_env_var VAPID_PRIVATE_KEY "$DIIS_VAPID_PRIVATE_KEY"
               set_env_var VAPID_SUBJECT "${DIIS_VAPID_SUBJECT:-mailto:admin@smkdarussalamsubah.sch.id}"
               set_env_var NEXT_PUBLIC_VAPID_PUBLIC_KEY "$DIIS_VAPID_PUBLIC_KEY"
               echo "✅ VAPID environment present for ${BRANCH} (values redacted)"
             else
-              echo "⚠️ VAPID secrets unavailable for ${BRANCH}; PWA Push remains disabled"
+              echo "VAPID secrets not supplied for ${BRANCH}; existing host configuration retained"
             fi
 
             if [ "$BRANCH" = "staging" ]; then
@@ -389,7 +537,7 @@ jobs:
             if [ "$BRANCH" = "staging" ]; then
               python3 "$STAGING_PAIR_ROLLOUT" rollout "$EXPECTED_SHA" "$RUN_ID" "$RUN_ATTEMPT" \
                 "$AUTHORITATIVE_MAIN_SHA" "$AUTHORITATIVE_MAIN_TREE" \
-                "$AUTHORITY_CONFIG_SHA" "$NGINX_AUTHORITY_CONFIG"
+                "$AUTHORITY_CONFIG_SHA" "$NGINX_AUTHORITY_CONFIG" "${staging_receipt_args[@]}"
               echo "✅ Deploy berhasil! Branch: staging"
               exit 0
             fi
@@ -409,7 +557,7 @@ jobs:
       - name: Notify deployment success
         if: success()
         env:
-          DIIS_DEPLOY_BRANCH: ${{ github.ref_name }}
+          DIIS_DEPLOY_BRANCH: ${{ needs.validate-deployment-context.outputs.branch }}
         run: |
           echo "Deploy berhasil untuk branch ${DIIS_DEPLOY_BRANCH}"
           # TODO: Tambahkan notifikasi WA via n8n webhook
@@ -417,7 +565,13 @@ jobs:
       - name: Notify deployment failure
         if: failure()
         env:
-          DIIS_DEPLOY_BRANCH: ${{ github.ref_name }}
+          DIIS_DEPLOY_BRANCH: ${{ needs.validate-deployment-context.outputs.branch }}
         run: |
           echo "Deploy GAGAL untuk branch ${DIIS_DEPLOY_BRANCH}"
           # TODO: Tambahkan alert ke WA admin via n8n webhook
+
+      - name: Remove private OCI payload from the runner
+        if: always() && needs.validate-deployment-context.outputs.digest == 'true'
+        run: |
+          rm -f -- "$RUNNER_TEMP/diis-approved-oci/pair.bin"
+          rmdir -- "$RUNNER_TEMP/diis-approved-oci" 2>/dev/null || true
