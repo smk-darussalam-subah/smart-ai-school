@@ -50,7 +50,12 @@ describe('deployment workflow safety contract', () => {
       'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
       './.github/actions/diis-ssh',
     ]);
-    const deployCheckout = workflow.split('  deploy:\n')[1].split('- name: Deploy via SSH')[0];
+    const deployJob = workflow.split('  deploy:\n')[1];
+    if (deployJob === undefined) {
+      throw new Error('Missing deploy job in deployment workflow');
+    }
+    expect(deployJob).toContain('- name: Deploy via SSH');
+    const deployCheckout = deployJob.split('- name: Deploy via SSH')[0];
     expect(deployCheckout).toContain('ref: ${{ needs.validate-deployment-context.outputs.sha }}');
     expect(deployCheckout).toContain('persist-credentials: false');
     expect(workflow).toContain('group: diis-shared-host-deployment');
