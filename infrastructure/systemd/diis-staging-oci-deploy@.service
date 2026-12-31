@@ -1,0 +1,13 @@
+[Unit]
+Description=DIIS approved staging OCI rollout worker
+
+[Service]
+User=appuser
+ExecStart=/usr/bin/python3 -IB /usr/local/libexec/diis-staging-oci-deploy.py worker
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+RuntimeMaxSec=21min
+TimeoutStopSec=10s
+UMask=0077
+NoNewPrivileges=true

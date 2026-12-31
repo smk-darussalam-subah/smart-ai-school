@@ -20,6 +20,7 @@ import {
   Users,
 } from 'lucide-react';
 import { detectConflicts } from './conflicts';
+import { bindTodayClassSessionLink } from './class-session-ui';
 import JadwalFormDialog from './JadwalForm';
 import { fetchScheduleList, fetchSchedulingAssignments, fetchSchedulingSubjectCatalog } from '../actions';
 import { TablePagination } from '@/components/ui/table-pagination';
@@ -152,6 +153,9 @@ export default function JadwalMatrix({
   const [showImport, setShowImport] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const detailsRef = useRef<HTMLDetailsElement>(null);
+  const todaySessionsRef = useRef<HTMLDetailsElement>(null);
+  const todayLinkHandled = useRef(false);
+  const hasTodaySessions = Boolean(todaySessions);
   const requestVersion = useRef(0);
   const importTriggerRef = useRef<HTMLButtonElement>(null);
   const bell = useBellPeriod(academicYear, Number(semester));
@@ -216,6 +220,11 @@ export default function JadwalMatrix({
       requestVersion.current++;
     };
   }, [reload]);
+  useEffect(() => {
+    const details = todaySessionsRef.current;
+    if (!hasTodaySessions || !details) return;
+    return bindTodayClassSessionLink(window, details, !loading, todayLinkHandled);
+  }, [hasTodaySessions, loading]);
   const items = useMemo(() => (ready ? schedules : []), [ready, schedules]);
   const currentAssignments = useMemo(
     () => (assignmentReady ? assignments : []),
@@ -1000,7 +1009,7 @@ export default function JadwalMatrix({
         </p>
       )}
       {todaySessions && (
-        <details className={`${surface} group`}>
+        <details ref={todaySessionsRef} className={`${surface} group`}>
           <summary className="flex min-h-14 cursor-pointer list-none items-center justify-between gap-2 p-4 font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600">
             Sesi Kelas Hari Ini
             <ChevronDown

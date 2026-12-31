@@ -113,7 +113,7 @@ describe('session reminder final send fence (transport is synthetic)', () => {
             body: 'Sintetis',
             beforeSend,
           }),
-        ).toEqual({ attempted: permitted, staleRemoved: 0 });
+        ).toEqual({ attempted: permitted, accepted: permitted, staleRemoved: 0 });
         expect(findMany).toHaveBeenCalledWith(
           expect.objectContaining({ where: { userId: 'diis-account-id' } }),
         );

@@ -7,13 +7,22 @@ jobs:
   patch:
     runs-on: ubuntu-latest
     environment: production
+    permissions:
+      contents: read
     steps:
-      - name: Patch SUPER_ADMIN keycloakId in production DB
-        uses: appleboy/ssh-action@v1.0.3
+      - name: Check out approved action source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          host: ${{ secrets.SERVER_HOST }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Patch SUPER_ADMIN keycloakId in production DB
+        uses: ./.github/actions/diis-ssh
+        with:
+          host: ${{ secrets.DIIS_PRODUCTION_SSH_HOST }}
           username: appuser
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          key: ${{ secrets.DIIS_PRODUCTION_SSH_KEY }}
+          fingerprint: ${{ secrets.DIIS_PRODUCTION_SSH_FINGERPRINT || 'unconfigured' }}
           port: 22
           script: |
             set -euo pipefail

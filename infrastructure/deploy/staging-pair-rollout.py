@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Own versioned application admission, image pairing and rollback."""
 import argparse
+import base64
 import contextlib
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -32,6 +34,10 @@ IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
 SERVICES = ("api", "web")
 STAGING_PULL_PACKAGES = {"api": "diis-api", "web": "diis-web"}
 STAGING_PULL_REGISTRY = "ghcr.io/smk-darussalam-subah"
+PLATFORM_MANIFEST_MEDIA_TYPES = (
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+)
 PULL_FREE_FLOOR = 24 * 1024**3
 
 
@@ -72,9 +78,9 @@ def require(value, reason):
         raise RolloutError(reason)
 
 
-def command(*args, env=None, timeout=75):
+def command(*args, env=None, stdin=None, input_text=None, timeout=75):
     # Child output is captured because Compose can include resolved credentials.
-    result = subprocess.run(args, env=env, cwd=ROOT / "infrastructure/docker",
+    result = subprocess.run(args, env=env, stdin=stdin, input=input_text, cwd=ROOT / "infrastructure/docker",
                             capture_output=True, text=True, timeout=timeout)
     require(result.returncode == 0, f"command-failed-{args[0]}-{result.returncode}")
     return result.stdout.strip()
@@ -292,9 +298,9 @@ def compose(pair, operation, *args, retained=False):
     env.update(STAGING_DATABASE_URL=urls[0], STAGING_MIGRATION_DATABASE_URL=urls[1] if len(urls) == 2 else "")
     project_name = retained_project(pair["key"]) if retained else project(pair)
     overlay = ("-f", "docker-compose.staging-retained-web.yml") if retained else ()
-    command("docker", "compose", "-p", project_name, "-f", "docker-compose.yml",
-            "-f", "docker-compose.staging.yml", "-f", "docker-compose.staging-pair.yml", *overlay,
-            "--env-file", ".env.staging", *args, env=env, timeout=1000 if operation == "build" else 150)
+    return command("docker", "compose", "-p", project_name, "-f", "docker-compose.yml",
+                   "-f", "docker-compose.staging.yml", "-f", "docker-compose.staging-pair.yml", *overlay,
+                   "--env-file", ".env.staging", *args, env=env, timeout=1000 if operation == "build" else 150)
 
 
 def production_database(value):
@@ -494,14 +500,63 @@ def assert_same_migrations(previous, revision):
     require(old == new, "migration-change-needs-a-compatible-rollback")
 
 
-def verified_pull_receipt(path, expected_hash, revision, slot, previous):
+def load_oci_transfer():
+    source = Path(__file__).with_name("staging_oci_transfer.py")
+    spec = importlib.util.spec_from_file_location("staging_oci_transfer", source)
+    transfer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(transfer)
+    return transfer
+
+
+def verify_staging_push_config(candidate, previous, public_digest):
+    # Resolve the same Compose inputs as the next API and Web containers.
+    services = json.loads(compose(candidate, "deploy", "config", "--format", "json", "api", "web"))["services"]
+    api = services["api"]["environment"]
+    public_key = (api.get("VAPID_PUBLIC_KEY") or "").strip()
+    private_key = (api.get("VAPID_PRIVATE_KEY") or "").strip()
+    subject = api.get("VAPID_SUBJECT") or ""
+    require(public_key and private_key and subject, "staging-push-host-config-missing")
+    web_key = services["web"]["environment"].get("NEXT_PUBLIC_VAPID_PUBLIC_KEY")
+    require(public_key == web_key and hash_bytes(public_key.encode()) == public_digest,
+            "staging-push-host-public-config-mismatch")
+
+    # Keep VAPID values out of the command line and logs. Use Node already in the active API image.
+    validate = """
+try {
+  const { subject, publicKey, privateKey } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+  const contact = new URL(subject);
+  const decoded = Buffer.from(privateKey, 'base64url');
+  const pair = require('node:crypto').createECDH('prime256v1');
+  pair.setPrivateKey(decoded);
+  const contactIsValid = (contact.protocol === 'mailto:' && contact.pathname.includes('@'))
+    || (contact.protocol === 'https:' && contact.hostname !== 'localhost');
+  if (contactIsValid && decoded.length === 32 && decoded.toString('base64url') === privateKey
+      && pair.getPublicKey('base64url') === publicKey) process.stdout.write('ok');
+} catch {
+  // The controller reports a fixed reason without disclosing config values.
+}
+"""
+    result = command("docker", "exec", "-i", name(previous, "api"), "node", "-e", validate,
+                     input_text=json.dumps({"subject": subject, "publicKey": public_key, "privateKey": private_key}))
+    require(result == "ok", "staging-push-host-vapid-invalid")
+    print("STAGING_PWA_PUSH_CONFIG_VERIFIED source=host receipt=matched", flush=True)
+
+
+def verified_pull_receipt(path, expected_hash, revision, slot, previous, *, offline=False):
     require(ENVIRONMENT == "staging" and re.fullmatch(r"[0-9a-f]{64}", expected_hash),
             "invalid-staging-image-receipt-hash")
-    with path.open("rb") as stream:
-        raw = stream.read(65537)
+    if offline:
+        transfer = load_oci_transfer()
+        try:
+            raw = transfer.approved_receipt_bytes(path, expected_hash)
+        except transfer.TransferError as error:
+            raise RolloutError(str(error)) from None
+    else:
+        with path.open("rb") as stream:
+            raw = stream.read(65537)
     require(len(raw) <= 65536 and hash_bytes(raw) == expected_hash, "staging-image-receipt-drift")
     receipt = json.loads(raw)
-    require(receipt["schema"] == "diis-staging-verified-pull-v1" and receipt["revision"] == revision
+    require(receipt["schema"] == "diis-staging-verified-pull-v2" and receipt["revision"] == revision
             and receipt["tree"] == command("git", "rev-parse", "HEAD^{tree}"),
             "staging-image-source-mismatch")
     run, attempt = str(receipt["buildRun"]), str(receipt["buildAttempt"])
@@ -519,9 +574,44 @@ def verified_pull_receipt(path, expected_hash, revision, slot, previous):
         require(reference.startswith(prefix) and IMAGE.fullmatch(reference[len(prefix):])
                 and IMAGE.fullmatch(image["configDigest"]) and type(image["layerBytes"]) is int
                 and image["layerBytes"] > 0, "invalid-staging-image-reference")
+        verify_platform_manifest(image, reference[len(prefix):])
+    if offline:
+        verify_staging_push_config(candidate, previous, receipt["publicVapidSha256"])
     candidate["sourceReceiptSha256"] = expected_hash
     candidate["imageReferences"] = receipt["images"]
     return candidate
+
+
+def verify_platform_manifest(image, manifest_digest):
+    encoded = image.get("platformManifestBase64")
+    require(isinstance(encoded, str) and encoded, "staging-platform-manifest-missing")
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+        manifest = json.loads(raw)
+    except ValueError:
+        raise RolloutError("invalid-staging-platform-manifest") from None
+    require("sha256:" + hash_bytes(raw) == manifest_digest, "staging-platform-manifest-drift")
+    require(isinstance(manifest, dict) and manifest.get("schemaVersion") == 2
+            and "manifests" not in manifest and isinstance(manifest.get("layers"), list)
+            and manifest.get("mediaType", PLATFORM_MANIFEST_MEDIA_TYPES[0]) in PLATFORM_MANIFEST_MEDIA_TYPES
+            and isinstance(manifest.get("config"), dict), "invalid-staging-platform-manifest")
+    require(manifest["config"].get("digest") == image["configDigest"], "staging-platform-config-drift")
+
+
+def verify_staging_image_labels(obj, candidate, component):
+    labels = obj["Config"]["Labels"] or {}
+    require(obj["Os"] == "linux" and obj["Architecture"] == "amd64"
+            and labels.get("org.opencontainers.image.revision") == candidate["revision"]
+            and labels.get("org.diis.staging.release") == candidate["key"]
+            and labels.get("org.diis.staging.component") == component,
+            "pulled-staging-image-mismatch")
+
+
+def tag_staging_pair(candidate, references):
+    for component in (*SERVICES, "migrate"):
+        # Both current Compose API profiles use the same Dockerfile and final target.
+        reference = references["api" if component == "migrate" else component]
+        command("docker", "image", "tag", reference, asset(candidate, component))
 
 
 def pull_candidate(candidate):
@@ -531,22 +621,80 @@ def pull_candidate(candidate):
 
     receipt = candidate["imageReferences"]
     require_space(sum(image["layerBytes"] for image in receipt.values()) * 4)
+    driver_status = json.loads(command("docker", "info", "--format", "{{json .DriverStatus}}")) or []
+    use_containerd = ["driver-type", "io.containerd.snapshotter.v1"] in driver_status
     for component, item in receipt.items():
         reference = item["reference"]
         command("docker", "pull", "--platform", "linux/amd64", reference, timeout=350)
         obj = inspect("image", "inspect", reference)
-        labels = obj["Config"]["Labels"] or {}
-        require(reference in obj["RepoDigests"] and obj["Id"] == item["configDigest"]
-                and obj["Os"] == "linux" and obj["Architecture"] == "amd64"
-                and labels.get("org.opencontainers.image.revision") == candidate["revision"]
-                and labels.get("org.diis.staging.release") == candidate["key"]
-                and labels.get("org.diis.staging.component") == component,
-                "pulled-staging-image-mismatch")
+        # A containerd descriptor identifies the pulled manifest, while the classic Id is the config.
+        if use_containerd:
+            descriptor = obj.get("Descriptor") or {}
+            require(descriptor.get("digest") == reference.rsplit("@", 1)[-1]
+                    and descriptor.get("mediaType") in PLATFORM_MANIFEST_MEDIA_TYPES,
+                    "pulled-staging-platform-manifest-mismatch")
+        else:
+            require(obj["Id"] == item["configDigest"], "pulled-staging-config-mismatch")
+        require(reference in obj["RepoDigests"], "pulled-staging-image-mismatch")
+        verify_staging_image_labels(obj, candidate, component)
         require_space()
-    for component in (*SERVICES, "migrate"):
-        # Both current Compose API profiles use the same Dockerfile and final target.
-        reference = receipt["api" if component == "migrate" else component]["reference"]
-        command("docker", "image", "tag", reference, asset(candidate, component))
+    tag_staging_pair(candidate, {component: item["reference"] for component, item in receipt.items()})
+
+
+def import_candidate(candidate, receipt_path, inbox):
+    require(ENVIRONMENT == "staging", "staging-import-forbidden-in-production")
+    transfer = load_oci_transfer()
+    expected = candidate["sourceReceiptSha256"]
+    owned_tags = {}
+
+    def tag_id(tag):
+        return command("docker", "image", "ls", "--no-trunc", "--format", "{{.ID}}", tag)
+
+    try:
+        plans = transfer.approved_receipt(receipt_path, expected)
+        transfer.safe_directory(inbox, os.geteuid(), private=True)
+        root = command("docker", "info", "--format", "{{.DockerRootDir}}")
+        require(os.stat(root).st_dev == os.stat(inbox).st_dev, "staging-import-filesystem-measurement-mismatch")
+        driver_status = json.loads(command("docker", "info", "--format", "{{json .DriverStatus}}")) or []
+        require(["driver-type", "io.containerd.snapshotter.v1"] in driver_status,
+                "staging-import-needs-containerd")
+        reserve = sum(plan.size for plan in plans) * 4
+        require(transfer.available_bytes(inbox) >= PULL_FREE_FLOOR + reserve, "staging-import-insufficient-disk")
+        with contextlib.ExitStack() as stack:
+            archives = []
+            for plan in plans:
+                archive = stack.enter_context(tempfile.TemporaryFile(dir=inbox))
+                transfer.write_oci_archive(inbox, expected, plan, archive)
+                archives.append((plan, archive))
+            # A failed second archive must stop before the first Docker load.
+            transfer.approved_receipt(receipt_path, expected)
+            import_tags = {transfer.import_tag(plan): tag_id(transfer.import_tag(plan)) for plan in plans}
+            for plan in plans:
+                existing = import_tags[transfer.import_tag(plan)]
+                require(not existing or existing == plan.digest, "staging-import-tag-already-points-elsewhere")
+            for plan, archive in archives:
+                tag = transfer.import_tag(plan)
+                if not import_tags[tag]:
+                    owned_tags[tag] = plan.digest
+                command("docker", "image", "load", "--platform", "linux/amd64", stdin=archive, timeout=350)
+                obj = inspect("image", "inspect", plan.digest)
+                descriptor = obj.get("Descriptor") or {}
+                require(descriptor.get("digest") == plan.digest and descriptor.get("mediaType") == transfer.IMAGE_MANIFEST,
+                        "staging-import-platform-manifest-mismatch")
+                verify_staging_image_labels(obj, candidate, plan.component)
+                require(transfer.available_bytes(inbox) >= PULL_FREE_FLOOR, "staging-import-insufficient-disk")
+        transfer.approved_receipt(receipt_path, expected)
+        tag_staging_pair(candidate, {plan.component: plan.digest for plan in plans})
+    except transfer.TransferError as error:
+        raise RolloutError(str(error)) from None
+    finally:
+        # Only unlink this attempt's temporary tags. Never remove by ID or prune other images.
+        for tag, digest in owned_tags.items():
+            try:
+                if tag_id(tag) == digest:
+                    command("docker", "image", "rm", "--no-prune", tag)
+            except OPERATION_ERRORS:
+                print(f"STAGING_OCI_IMPORT_TEMP_RETAINED tag={tag}", flush=True)
 
 
 @contextlib.contextmanager
@@ -583,7 +731,9 @@ def measure_staging_disk(mode):
         }), flush=True)
 
 
-def rollout(revision, run, attempt, postcheck, image_receipt=None):
+def rollout(revision, run, attempt, postcheck, image_receipt=None, image_inbox=None):
+    require(image_inbox is None or (image_receipt and ENVIRONMENT == "staging"),
+            "staging-import-requires-approved-receipt")
     require(re.fullmatch(r"[1-9][0-9]{0,14}", run) and re.fullmatch(r"[1-9][0-9]{0,3}", attempt),
             "invalid-run-identity")
     require(command("git", "rev-parse", "HEAD") == revision, "checkout-sha-mismatch")
@@ -591,13 +741,19 @@ def rollout(revision, run, attempt, postcheck, image_receipt=None):
     verify_pair(previous)
     assert_same_migrations(previous, revision)
     slot = "b" if previous["slot"] == "a" else "a"
-    candidate = (verified_pull_receipt(*image_receipt, revision, slot, previous) if image_receipt
-                 else release(revision, f"{revision[:12]}-{run}-{attempt}-{slot}", slot))
+    if image_inbox:
+        candidate = verified_pull_receipt(*image_receipt, revision, slot, previous, offline=True)
+    elif image_receipt:
+        candidate = verified_pull_receipt(*image_receipt, revision, slot, previous)
+    else:
+        candidate = release(revision, f"{revision[:12]}-{run}-{attempt}-{slot}", slot)
     require(not (STATE / f"{candidate['key']}.json").exists()
             and not (GATE / "releases" / candidate["key"]).exists(), "staging-release-already-used")
     running = set(command("docker", "ps", "--format", "{{.Names}}").splitlines())
     require(not any(name(candidate, service) in running for service in SERVICES), "inactive-pair-is-running")
-    if image_receipt:
+    if image_inbox:
+        import_candidate(candidate, image_receipt[0], image_inbox)
+    elif image_receipt:
         pull_candidate(candidate)
     else:
         compose(candidate, "build", "build", "--no-cache", "api", "web", "api-migrate")
@@ -660,6 +816,7 @@ def main():
     deploy.add_argument("ingress_arguments", nargs="+")
     deploy.add_argument("--image-receipt", type=Path)
     deploy.add_argument("--image-receipt-sha256")
+    deploy.add_argument("--image-inbox", type=Path)
     parsers.add_parser("recover")
     parsers.add_parser("rollback")
     parsers.add_parser("active-api")
@@ -671,6 +828,8 @@ def main():
         require(bool(args.image_receipt) == bool(args.image_receipt_sha256),
                 "incomplete-staging-image-receipt")
         require(not (args.production and args.image_receipt), "staging-receipt-forbidden-in-production")
+        require(args.image_inbox is None or (args.image_receipt and not args.production),
+                "staging-import-requires-approved-receipt")
     if args.production:
         use_production()
     require(args.mode != "rollout" or len(args.ingress_arguments) == (2 if args.production else 4),
@@ -709,10 +868,11 @@ def run_locked(args):
             print(service_info(current, "api")["Id"])
         elif args.mode == "rollout":
             receipt = (args.image_receipt, args.image_receipt_sha256) if args.image_receipt else None
-            disk = (measure_staging_disk("pull-by-digest" if receipt else "host-cold-build")
+            mode = "oci-import" if args.image_inbox else ("pull-by-digest" if receipt else "host-cold-build")
+            disk = (measure_staging_disk(mode)
                     if ENVIRONMENT == "staging" else contextlib.nullcontext())
             with disk:
-                rollout(args.revision, args.run, args.attempt, args.ingress_arguments, receipt)
+                rollout(args.revision, args.run, args.attempt, args.ingress_arguments, receipt, args.image_inbox)
         else:
             current = active_pair()
             require(PREVIOUS.is_file(), "rollback-target-unavailable")

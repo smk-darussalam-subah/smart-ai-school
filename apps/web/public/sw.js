@@ -154,7 +154,13 @@ function normalizeNotificationTarget(value) {
   } catch {
     return DEFAULT_TARGET;
   }
-  if (url.origin !== self.location.origin || url.username || url.password || url.hash) return DEFAULT_TARGET;
+  if (url.origin !== self.location.origin || url.username || url.password) return DEFAULT_TARGET;
+  if (url.pathname === '/dashboard/jadwal') {
+    return url.search === '' && url.hash === '#today-class-sessions'
+      ? `${url.pathname}${url.hash}`
+      : DEFAULT_TARGET;
+  }
+  if (url.hash) return DEFAULT_TARGET;
 
   if (url.pathname === '/dashboard/akademik') {
     return url.search === '' ? url.pathname : DEFAULT_TARGET;
@@ -431,7 +437,10 @@ self.addEventListener('notificationclick', (event) => {
       for (const client of windowClients) {
         const clientUrl = new URL(client.url);
         if (clientUrl.origin === self.location.origin && 'focus' in client) {
-          if ('navigate' in client) await client.navigate(targetUrl);
+          if ('navigate' in client) {
+            const navigatedClient = await client.navigate(targetUrl);
+            return navigatedClient?.focus();
+          }
           return client.focus();
         }
       }

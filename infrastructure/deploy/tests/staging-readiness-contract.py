@@ -331,7 +331,9 @@ class Contract(unittest.TestCase):
         workflow=SOURCE.parents[2]/'.github/workflows/deploy.yml'
         text=workflow.read_text()
         self.assertEqual(text.count('- name: Deploy via SSH'), 1)
-        self.assertIn("if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging'",text)
+        self.assertIn('DEPLOY_CONTEXT_REJECTED reason=untrusted-caller', text)
+        self.assertIn('[[ "$ref" =~ ^refs/heads/(main|staging)$', text)
+        self.assertIn('needs: validate-deployment-context', text)
         self.assertNotIn('Bind staging executor from exact Actions checkout',text)
         self.assertNotIn('Guarded recovery-only staging via existing SSH channel',text)
         self.assertNotIn('DIIS_STAGING_RELEASE_MODE',text)

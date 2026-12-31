@@ -1,4 +1,5 @@
 """Verify release bindings before the Staging controller can close admission."""
+import base64
 import importlib.util
 import json
 from pathlib import Path
@@ -16,12 +17,15 @@ class StagingDigestTests(unittest.TestCase):
         self.revision = "b" * 40
         self.release = "bbbbbbbbbbbb-12345-1-b"
         self.vapid = "public-staging-key"
-        self.images = {
-            component: dict(reference=f"ghcr.io/smk-darussalam-subah/{package}@sha256:" + token * 64,
-                            configDigest="sha256:" + token * 64, layerBytes=1024)
-            for (component, package), token in zip(pair.STAGING_PULL_PACKAGES.items(), "ab")
-        }
-        self.receipt = dict(schema="diis-staging-verified-pull-v1", revision=self.revision, tree="c" * 40,
+        self.images = {}
+        for (component, package), token in zip(pair.STAGING_PULL_PACKAGES.items(), "ab"):
+            config = "sha256:" + token * 64
+            raw = json.dumps({"schemaVersion": 2, "config": {"digest": config}, "layers": []}).encode()
+            self.images[component] = dict(
+                reference=f"ghcr.io/smk-darussalam-subah/{package}@sha256:{pair.hash_bytes(raw)}",
+                configDigest=config, platformManifestBase64=base64.b64encode(raw).decode(), layerBytes=1024,
+            )
+        self.receipt = dict(schema="diis-staging-verified-pull-v2", revision=self.revision, tree="c" * 40,
                             release=self.release, buildRun=12345, buildAttempt=1,
                             publicVapidSha256=pair.hash_bytes(self.vapid.encode()), images=self.images)
         self.previous = pair.release("a" * 40, "previous-a", "a")
@@ -58,6 +62,36 @@ class StagingDigestTests(unittest.TestCase):
         with self.assertRaisesRegex(pair.RolloutError, "staging-image-public-config-mismatch"):
             self.check_receipt()
 
+    def test_rejects_legacy_receipt(self):
+        self.receipt["schema"] = "diis-staging-verified-pull-v1"
+        with self.assertRaisesRegex(pair.RolloutError, "staging-image-source-mismatch"):
+            self.check_receipt()
+
+    def test_rejects_missing_invalid_or_reencoded_platform_manifest(self):
+        image = self.images["api"]
+        proof = image["platformManifestBase64"]
+        for encoded, reason in (
+            ("", "staging-platform-manifest-missing"),
+            ("invalid!", "invalid-staging-platform-manifest"),
+            (base64.b64encode(base64.b64decode(proof) + b" ").decode(), "staging-platform-manifest-drift"),
+        ):
+            image["platformManifestBase64"] = encoded
+            with self.subTest(reason=reason), self.assertRaisesRegex(pair.RolloutError, reason):
+                self.check_receipt()
+
+    def test_rejects_config_from_another_manifest(self):
+        self.images["web"]["configDigest"] = self.images["api"]["configDigest"]
+        with self.assertRaisesRegex(pair.RolloutError, "staging-platform-config-drift"):
+            self.check_receipt()
+
+    def test_rejects_index_even_when_the_reference_matches_its_hash(self):
+        raw = b'{"schemaVersion":2,"manifests":[]}'
+        image = self.images["api"]
+        image["reference"] = image["reference"].split("@")[0] + "@sha256:" + pair.hash_bytes(raw)
+        image["platformManifestBase64"] = base64.b64encode(raw).decode()
+        with self.assertRaisesRegex(pair.RolloutError, "invalid-staging-platform-manifest"):
+            self.check_receipt()
+
     def test_rejects_wrong_slot_or_revision(self):
         self.receipt["release"] = "bbbbbbbbbbbb-12345-1-a"
         with self.assertRaisesRegex(pair.RolloutError, "staging-image-release-mismatch"):
@@ -77,14 +111,36 @@ class StagingDigestTests(unittest.TestCase):
         candidate = self.check_receipt()
         with patch.object(pair.os, "statvfs", return_value=type("Usage", (), {
             "f_bavail": pair.PULL_FREE_FLOOR, "f_frsize": 2,
-        })()), patch.object(pair, "command") as command, patch.object(pair, "inspect", return_value={
+        })()), patch.object(pair, "command", return_value="[]") as command, patch.object(pair, "inspect", return_value={
             "Id": "sha256:" + "f" * 64, "RepoDigests": [self.images["api"]["reference"]],
             "Os": "linux", "Architecture": "amd64", "Config": {"Labels": {}},
         }):
-            with self.assertRaisesRegex(pair.RolloutError, "pulled-staging-image-mismatch"):
+            with self.assertRaisesRegex(pair.RolloutError, "pulled-staging-config-mismatch"):
                 pair.pull_candidate(candidate)
-            self.assertEqual(command.call_count, 1)
+            self.assertEqual(command.call_count, 2)
             self.assertEqual(command.call_args.args[:2], ("docker", "pull"))
+
+    def test_containerd_descriptor_must_match_the_manifest_before_any_tag(self):
+        candidate = self.check_receipt()
+        image = self.images["api"]
+        correct = image["reference"].split("@")[1]
+        for descriptor in (
+            None,
+            {"digest": image["configDigest"], "mediaType": pair.PLATFORM_MANIFEST_MEDIA_TYPES[0]},
+            {"digest": correct, "mediaType": "application/vnd.oci.image.index.v1+json"},
+        ):
+            with (self.subTest(descriptor=descriptor),
+                  patch.object(pair.os, "statvfs", return_value=type("Usage", (), {
+                      "f_bavail": pair.PULL_FREE_FLOOR, "f_frsize": 2,
+                  })()),
+                  patch.object(pair, "command", return_value='[["driver-type","io.containerd.snapshotter.v1"]]') as command,
+                  patch.object(pair, "inspect", return_value={
+                      "Id": image["configDigest"], "Descriptor": descriptor, "Config": {"Labels": {}},
+                  })):
+                with self.assertRaisesRegex(pair.RolloutError, "pulled-staging-platform-manifest-mismatch"):
+                    pair.pull_candidate(candidate)
+                self.assertEqual([attempt.args[:2] for attempt in command.call_args_list],
+                                 [("docker", "info"), ("docker", "pull")])
 
 
 if __name__ == "__main__":

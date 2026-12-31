@@ -147,7 +147,7 @@ export default function TodayClassSessions({
     <section
       id="today-class-sessions"
       aria-labelledby="today-session-heading"
-      className="rounded-lg border border-slate-200 bg-white"
+      className="scroll-mt-24 rounded-lg border border-slate-200 bg-white"
     >
       <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-4 py-3">
         <div>

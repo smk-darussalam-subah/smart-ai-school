@@ -481,7 +481,7 @@ describe('PushService', () => {
     expect(JSON.stringify(res)).not.toContain(reportA);
   });
 
-  it('dispatchNotificationLog → no subscription succeeds as in-app-only availability', async () => {
+  it('dispatchNotificationLog → no subscription reports zero provider acceptances', async () => {
     await expect(
       service.dispatchNotificationLog({
         logId: 'log-1',
@@ -489,7 +489,7 @@ describe('PushService', () => {
         title: 'Rapor semester tersedia',
         body: 'Rapor semester tersedia di DIIS.',
       }),
-    ).resolves.toEqual({ attempted: 0, staleRemoved: 0 });
+    ).resolves.toEqual({ attempted: 0, accepted: 0, staleRemoved: 0 });
   });
 
   it('verifies push delivery against the current session and endpoint owner', async () => {
@@ -601,7 +601,7 @@ describe('PushService', () => {
         body: 'Rapor semester 1 tahun ajaran 2026/2027 telah dibagikan di DIIS.',
       });
 
-      expect(result).toEqual({ attempted: 2, staleRemoved: 2 });
+      expect(result).toEqual({ attempted: 2, accepted: 1, staleRemoved: 2 });
       const payload = JSON.parse((webpush.sendNotification as jest.Mock).mock.calls[0][1]);
       expect((webpush.sendNotification as jest.Mock).mock.calls[0][0].endpoint).toBe(
         'https://fcm.googleapis.com/fcm/send/ok',

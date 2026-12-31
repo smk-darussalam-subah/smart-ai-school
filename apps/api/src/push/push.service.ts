@@ -31,6 +31,8 @@ interface PushLogInput {
   body: string;
   beforeSend?: () => Promise<boolean>;
   kind?: 'student-attendance';
+  acceptedSubscriptionIds?: ReadonlySet<string>;
+  onAccepted?: (subscriptionId: string) => Promise<void>;
 }
 
 interface StoredPushKeys {
@@ -238,7 +240,7 @@ export class PushService {
 
   async dispatchNotificationLog(
     input: PushLogInput,
-  ): Promise<{ attempted: number; staleRemoved: number }> {
+  ): Promise<{ attempted: number; accepted: number; staleRemoved: number }> {
     const subscriptions = await this.prisma.pushSubscription.findMany({
       where: { userId: input.userId },
       select: { id: true, endpoint: true, keys: true },
@@ -248,7 +250,7 @@ export class PushService {
       logger.info('[PushService] No push subscriptions for notification log', {
         logId: input.logId,
       });
-      return { attempted: 0, staleRemoved: 0 };
+      return { attempted: 0, accepted: 0, staleRemoved: 0 };
     }
     const vapid = readVapidConfig();
     if (!vapid) {
@@ -258,9 +260,9 @@ export class PushService {
       where: { id: input.logId, recipient: input.userId, channel: 'push', status: 'pending' },
       select: deliveryLogSelect,
     });
-    if (!log) return { attempted: 0, staleRemoved: 0 };
+    if (!log) return { attempted: 0, accepted: 0, staleRemoved: 0 };
     const targetHref = await this.resolveNotificationTargetHref(log, input.userId);
-    if (!targetHref) return { attempted: 0, staleRemoved: 0 };
+    if (!targetHref) return { attempted: 0, accepted: 0, staleRemoved: 0 };
     webpush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
     // Sensitivity comes from the stored intent, never optional caller flags.
     const attendanceTopic =
@@ -281,8 +283,11 @@ export class PushService {
     };
     const message = PushDeliveryMessageSchema.parse({ ...delivery, ...payload });
     let attempted = 0;
+    let accepted = 0;
     let staleRemoved = 0;
+    let retryFailure: { error: unknown } | undefined;
     for (const subscription of subscriptions) {
+      if (input.acceptedSubscriptionIds?.has(subscription.id)) continue;
       const endpoint = readStoredEndpoint(subscription.endpoint);
       const keys = readPushKeys(subscription.keys);
       if (!endpoint || !keys) {
@@ -290,8 +295,8 @@ export class PushService {
         staleRemoved++;
         continue;
       }
+      if (input.beforeSend && !(await input.beforeSend())) break;
       try {
-        if (input.beforeSend && !(await input.beforeSend())) break;
         attempted++;
         const proof = deliveryProof(vapid.privateKey, input.userId, endpoint, message).toString(
           'hex',
@@ -314,10 +319,16 @@ export class PushService {
           staleRemoved++;
           continue;
         }
-        throw error;
+        retryFailure ??= { error };
+        continue;
       }
+      accepted++;
+      // Persist each provider acknowledgement before attempting another endpoint.
+      // A receipt failure is not a provider rejection and must stop this attempt.
+      await input.onAccepted?.(subscription.id);
     }
-    return { attempted, staleRemoved };
+    if (retryFailure) throw retryFailure.error;
+    return { attempted, accepted, staleRemoved };
   }
 
   /** Get push notification logs for the current user. */

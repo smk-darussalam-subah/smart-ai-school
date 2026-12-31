@@ -42,14 +42,17 @@ describe('deployment workflow safety contract', () => {
       (match) => match[1],
     );
     expect(actionUses).toHaveLength(3);
-    for (const actionUse of actionUses) {
+    for (const actionUse of actionUses.slice(0, 2)) {
       expect(actionUse).toMatch(/^[^@\s]+@[0-9a-f]{40}$/);
     }
     expect(actionUses).toEqual([
       'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
       'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
-      'appleboy/ssh-action@029f5b4aeeeb58fdfe1410a5d17f967dacf36262',
+      './.github/actions/diis-ssh',
     ]);
+    const deployCheckout = workflow.split('  deploy:\n')[1].split('- name: Deploy via SSH')[0];
+    expect(deployCheckout).toContain('ref: ${{ needs.validate-deployment-context.outputs.sha }}');
+    expect(deployCheckout).toContain('persist-credentials: false');
     expect(workflow).toContain('group: diis-shared-host-deployment');
     expect(workflow).toContain('cancel-in-progress: false');
     expect(workflow).toContain('flock --wait "$DEPLOY_LOCK_TIMEOUT_SECONDS" 9');
@@ -57,7 +60,7 @@ describe('deployment workflow safety contract', () => {
     expect(workflow).toContain('INGRESS_ROLLOUT_HANDOFF=1');
     expect(workflow).toContain('preserve_unconsumed_rollback');
     expect(workflow).toContain('rollback-${RUN_ID}-${RUN_ATTEMPT}-${EXPECTED_SHA}.conf');
-    expect(workflow).toContain('DIIS_EXPECTED_SHA: ${{ github.sha }}');
+    expect(workflow).toContain('DIIS_EXPECTED_SHA: ${{ needs.validate-deployment-context.outputs.sha }}');
     expect(workflow).toContain('EXPECTED_SHA="$DIIS_EXPECTED_SHA"');
     expect(workflow).toContain('git status --porcelain=v1 --untracked-files=all');
     expect(workflow).toContain('DEPLOY_HOST_DRIFT_DETECTED');
@@ -73,9 +76,9 @@ describe('deployment workflow safety contract', () => {
   });
 
   it('rejects forbidden dispatch refs without interpolating GitHub context into the remote shell', () => {
-    expect(workflow).toContain(
-      "if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging'",
-    );
+    expect(workflow).toContain('DEPLOY_CONTEXT_REJECTED reason=untrusted-caller');
+    expect(workflow).toContain('[[ "$ref" =~ ^refs/heads/(main|staging)$');
+    expect(workflow).toContain('needs: validate-deployment-context');
     expect(workflow).toContain(
       'envs: DIIS_GITHUB_REF,DIIS_DEPLOY_BRANCH,DIIS_EXPECTED_SHA,DIIS_RUN_ID,DIIS_RUN_ATTEMPT',
     );
