@@ -97,13 +97,14 @@ class PublicationPacketTests(unittest.TestCase):
         self.assertLess(build.index("attest-build-provenance@"), build.index("staging-oci-custody.py"))
         self.assertIn("push-to-registry: false", build)
         self.assertNotIn("org.opencontainers.image.source", build)
+        self.assertIn('type=oci,name=localhost/diis-staging-$DIIS_IMAGE_COMPONENT:$release,tar=false,', build)
         self.assertNotIn("DIIS_STAGING_OCI_APPROVAL_READ_TOKEN", build)
         self.assertEqual(publication.count("secrets.DIIS_STAGING_OCI_APPROVAL_READ_TOKEN"), 2)
         self.assertNotIn("vars.DIIS_STAGING_OCI_PUBLICATION_APPROVAL_", publication)
         published_paths = re.findall(r"(?m)^          path: (.+)$", publication)
         self.assertEqual(published_paths[-1], "${{ env.STAGING_ARCHIVES }}/pull-receipt-*.json")
 
-def fixture_oci(layout, source, release, component, *, wrong_subject=False, empty_sbom=False):
+def fixture_oci(layout, source, release, component, *, wrong_subject=False, empty_subject=False, empty_sbom=False):
     def put(data):
         raw = data if isinstance(data, bytes) else json.dumps(data, sort_keys=True).encode()
         digest = "sha256:" + publisher.sha(raw)
@@ -117,7 +118,10 @@ def fixture_oci(layout, source, release, component, *, wrong_subject=False, empt
     configuration = put({"architecture": "amd64", "os": "linux", "config": {"Labels": labels}})
     manifest = put({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
                     "config": configuration, "layers": [put(b"synthetic private layer")]})
-    subject = [{"digest": {"sha256": ("f" * 64 if wrong_subject else manifest["digest"][7:])}}]
+    subject = [{"name": f"pkg:docker/localhost/diis-staging-{component}@{release}?platform=linux%2Famd64",
+                "digest": {"sha256": ("f" * 64 if wrong_subject else manifest["digest"][7:])}}]
+    if empty_subject:
+        subject = []
     spdx = {"spdxVersion": "SPDX-2.3", "packages": [] if empty_sbom else [{"name": "synthetic"}]}
     layers = [put({"subject": subject, "predicateType": kind, "predicate": value})
               for kind, value in (("https://slsa.dev/provenance/v0.2", {}),
@@ -225,10 +229,12 @@ class PrivateCustodyTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["env"], {"PATH": "/test"})
 
     def test_wrong_attestation_subject_and_empty_sbom(self):
-        for flags in ({"wrong_subject": True}, {"empty_sbom": True}):
+        for flags, message in (({"wrong_subject": True}, "oci-attestation-platform-mismatch subjectCount=1"),
+                               ({"empty_subject": True}, "oci-attestation-platform-mismatch subjectCount=0"),
+                               ({"empty_sbom": True}, "invalid-or-empty-oci-sbom")):
             layout = self.path / next(iter(flags))
             digest = fixture_oci(layout, self.source, self.release, "api", **flags)
-            with self.subTest(flags=flags), self.assertRaises(ValueError):
+            with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, message):
                 publisher.receipt_checks.inspect_image(layout, digest, self.source, self.release, "api")
 
     def test_grype_rejects_invalid_db_critical_failed_command_and_wrong_version(self):
@@ -255,6 +261,42 @@ class PrivateCustodyTests(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         publisher.receipt_checks.scan_sbom("fixture", self.path, b"verified SPDX")
+
+    def test_named_oci_reaches_scan_and_emits_digest_bound_receipt(self):
+        checks = publisher.receipt_checks
+        database = self.path / "fixture.db"
+        database.write_bytes(b"database fixture")
+        environment = {"DIIS_STAGING_SOURCE": self.source, "DIIS_STAGING_TREE": "b" * 40,
+                       "DIIS_IMAGE_COMPONENT": "api", "GITHUB_SHA": "c" * 40,
+                       "GITHUB_RUN_ID": "12345", "GITHUB_RUN_ATTEMPT": "1"}
+        for empty_subject in (True, False):
+            with self.subTest(empty_subject=empty_subject):
+                directory = self.path / str(empty_subject)
+                layout = directory / "image.oci"
+                digest = fixture_oci(layout, self.source, self.release, "api", empty_subject=empty_subject)
+                (directory / "buildx.json").write_text(json.dumps({"containerimage.digest": digest}))
+                report = json.dumps({"descriptor": {"name": "grype", "version": checks.GRYPE_VERSION},
+                                     "matches": []}).encode()
+                status = json.dumps({"valid": True, "path": str(database)}).encode()
+                with (patch.dict(publisher.os.environ, environment, clear=True),
+                      patch.object(checks, "run_grype", side_effect=[status, report]) as scanner):
+                    if empty_subject:
+                        with self.assertRaisesRegex(ValueError, "oci-attestation-platform-mismatch subjectCount=0"):
+                            checks.main(directory, self.release, "fixture-grype")
+                        scanner.assert_not_called()
+                        self.assertFalse((directory / "receipt.json").exists())
+                    else:
+                        checks.main(directory, self.release, "fixture-grype")
+                        self.assertEqual(scanner.call_count, 2)
+                        image, sbom = checks.inspect_image(layout, digest, self.source, self.release, "api")
+                        receipt = json.loads((directory / "receipt.json").read_bytes())
+                        self.assertEqual(receipt["rootDigest"], digest)
+                        self.assertEqual(receipt["platformDigest"], image["platformDigest"])
+                        self.assertEqual(receipt["configDigest"], image["configDigest"])
+                        self.assertEqual(receipt["sbomSha256"], publisher.sha(sbom))
+                        self.assertEqual(receipt["scan"]["reportSha256"], publisher.sha(report))
+                        self.assertEqual(receipt["scan"]["dbSha256"], publisher.sha(database.read_bytes()))
+                        self.assertEqual(receipt["scan"]["critical"], 0)
 
 
 class LiveApprovalTests(unittest.TestCase):

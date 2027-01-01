@@ -244,6 +244,7 @@ class SoloOciTests(unittest.TestCase):
         self.assertNotIn("packages:", workflow)
         self.assertNotIn("docker push", workflow)
         self.assertNotIn("docker login", workflow)
+        self.assertIn('type=oci,name=localhost/diis-staging-$DIIS_IMAGE_COMPONENT:$release,tar=false,', workflow)
         self.assertNotIn("PUBLISHER_TOKEN", workflow)
         self.assertNotIn("WRITER_TOKEN", workflow)
         self.assertIn("retention-days: 1", workflow)
