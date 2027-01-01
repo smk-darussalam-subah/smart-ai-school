@@ -4,7 +4,6 @@ import argparse
 import base64
 from contextlib import contextmanager
 from dataclasses import dataclass
-import fcntl
 import hashlib
 import io
 import json
@@ -16,6 +15,9 @@ import stat
 import sys
 import tarfile
 import tempfile
+
+if os.name == "posix":
+    import fcntl
 
 SSH_COMMAND = "diis-staging-oci-receive-v1"
 PACKAGES = {"api": "diis-api", "web": "diis-web"}
@@ -34,6 +36,8 @@ MAX_CONFIG_BYTES = 32 * 1024**2
 MAX_PAIR_BYTES = 16 * 1024**3
 FREE_FLOOR = 24 * 1024**3
 CHUNK = 1024**2
+PULL_SCHEMA = "diis-staging-verified-pull-v2"
+PRIVATE_SCHEMA = "diis-staging-verified-offline-v1"
 
 
 class TransferError(ValueError):
@@ -61,15 +65,20 @@ class Image:
         return sum(blob["size"] for blob in self.blobs)
 
 
-def image_plans(images):
+def image_plans(images, *, private=False):
     require(isinstance(images, dict) and set(images) == set(PACKAGES), "transfer-unexpected-components")
     plans = []
     for component, package in PACKAGES.items():
         entry = images[component]
         prefix = f"{REGISTRY}/{package}@"
-        reference = entry["reference"]
-        digest = reference.removeprefix(prefix)
-        require(reference.startswith(prefix) and DIGEST.fullmatch(digest), "transfer-invalid-reference")
+        if private:
+            require("reference" not in entry and DIGEST.fullmatch(entry["platformDigest"]),
+                    "transfer-invalid-private-digest")
+            digest = entry["platformDigest"]
+        else:
+            reference = entry["reference"]
+            digest = reference.removeprefix(prefix)
+            require(reference.startswith(prefix) and DIGEST.fullmatch(digest), "transfer-invalid-reference")
         encoded = entry["platformManifestBase64"]
         require(isinstance(encoded, str) and len(encoded) <= MAX_RECEIPT_BYTES, "transfer-manifest-size")
         manifest = base64.b64decode(encoded, validate=True)
@@ -95,6 +104,24 @@ def image_plans(images):
         plans.append(Image(component, manifest, digest, tuple(blobs.values())))
     require(sum(plan.size for plan in plans) <= MAX_PAIR_BYTES, "transfer-pair-limit")
     return plans
+
+
+def receipt_image_plans(receipt):
+    schema = receipt["schema"]
+    require(schema in (PULL_SCHEMA, PRIVATE_SCHEMA), "transfer-approval-schema")
+    if schema == PRIVATE_SCHEMA:
+        origin = receipt["origin"]
+        require(origin["repositoryId"] == 1505083679 and re.fullmatch(r"[a-f0-9]{40}", origin["workflowSha"])
+                and set(origin["artifacts"]) == set(PACKAGES), "transfer-private-origin")
+        for artifact in origin["artifacts"].values():
+            require(type(artifact["artifactId"]) is int and artifact["artifactId"] > 0
+                    and all(DIGEST.fullmatch(artifact[key]) for key in ("zipDigest", "rootDigest"))
+                    and all(HASH.fullmatch(artifact[key]) for key in ("candidateReceiptSha256", "sbomSha256"))
+                    and type(artifact["scan"]["critical"]) is int and artifact["scan"]["critical"] == 0,
+                    "transfer-private-artifact")
+        require(origin["artifacts"]["api"]["artifactId"] != origin["artifacts"]["web"]["artifactId"],
+                "transfer-private-duplicate-artifact")
+    return image_plans(receipt["images"], private=schema == PRIVATE_SCHEMA)
 
 
 def safe_directory(path, owner, *, private=False):
@@ -134,8 +161,7 @@ def approved_receipt_bytes(path, expected):
 def approved_receipt(path, expected):
     data = approved_receipt_bytes(path, expected)
     receipt = json.loads(data)
-    require(receipt["schema"] == "diis-staging-verified-pull-v2", "transfer-approval-schema")
-    return image_plans(receipt["images"])
+    return receipt_image_plans(receipt)
 
 
 def copy_blob(source, destination, blob):
@@ -164,6 +190,7 @@ def sync_directory(path):
 
 
 def receive(approvals, inbox, source):
+    require(os.name == "posix", "transfer-receiver-needs-posix")
     require(os.environ.get("SSH_ORIGINAL_COMMAND") == SSH_COMMAND, "transfer-command-denied")
     safe_directory(inbox, os.geteuid(), private=True)
     expected = source.readline(65).decode("ascii")
@@ -220,8 +247,7 @@ def send(receipt_path, layouts, destination):
         data = stream.read(MAX_RECEIPT_BYTES + 1)
     require(len(data) <= MAX_RECEIPT_BYTES, "transfer-receipt-size")
     receipt = json.loads(data)
-    require(receipt["schema"] == "diis-staging-verified-pull-v2", "transfer-approval-schema")
-    plans = image_plans(receipt["images"])
+    plans = receipt_image_plans(receipt)
     destination.write((sha(data) + "\n").encode("ascii"))
     for plan in plans:
         for blob in plan.blobs:

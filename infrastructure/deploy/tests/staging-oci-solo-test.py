@@ -4,6 +4,9 @@ import importlib.util
 import json
 from pathlib import Path
 import runpy
+import shutil
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -113,6 +116,61 @@ class SoloOciTests(unittest.TestCase):
             for field in ("rootDigest", "platformDigest", "configDigest"):
                 self.assertRegex(image[field], solo.receipt.DIGEST)
         self.assertNotIn("diis-staging-verified-pull-v2", json.dumps(result))
+
+    def test_private_receipt_and_wire_are_bound_to_the_same_checked_zip(self):
+        with patch.object(sys, "path", [str(ROOT / "infrastructure/deploy"), *sys.path]):
+            import staging_oci_private_handoff as handoff
+        verified = handoff.solo
+        metadata = {part: item for part, item in zip(self.zips, self.artifacts)}
+        by_id = {item["id"]: self.zips[part] for part, item in metadata.items()}
+        git = {"HEAD": self.revision, "HEAD^{tree}": self.tree}
+        args = (self.revision, self.workflow_sha, self.run_id, "a")
+        with patch.object(verified, "git_object", side_effect=git.__getitem__), \
+             patch.object(verified, "read_remote", return_value=(self.attempt, metadata)), \
+             patch.object(handoff, "download", side_effect=lambda item, path: shutil.copyfile(by_id[item["id"]], path)):
+            preview = self.folder / "preview"
+            handoff.prepare(preview, *args)
+            raw = (preview / "receipt.json").read_bytes()
+            expected = handoff.transfer.sha(raw)
+            body = json.loads(raw)
+            self.assertEqual(body["schema"], handoff.transfer.PRIVATE_SCHEMA)
+            self.assertNotIn("ghcr.io", raw.decode())
+            self.assertFalse((preview / "pair.bin").exists())
+            approved = self.folder / "approved"
+            handoff.prepare(approved, *args, expected=expected)
+            self.assertEqual((approved / "receipt.json").read_bytes(), raw)
+            plans = handoff.transfer.receipt_image_plans(body)
+            with (approved / "pair.bin").open("rb") as wire:
+                self.assertEqual(wire.read(65), (expected + "\n").encode())
+                import io
+                for plan in plans:
+                    for blob in plan.blobs:
+                        handoff.transfer.copy_blob(wire, io.BytesIO(), blob)
+                self.assertFalse(wire.read(1))
+            rejected = self.folder / "rejected"
+            with self.assertRaisesRegex(ValueError, "approved-receipt-drift"):
+                handoff.prepare(rejected, *args, expected="0" * 64)
+            self.assertFalse(rejected.exists())
+            metadata["web"]["digest"] = "sha256:" + "0" * 64
+            with self.assertRaisesRegex(ValueError, "solo-oci-zip-digest"):
+                handoff.prepare(rejected, *args, expected=expected)
+            self.assertFalse(rejected.exists())
+
+    def test_private_download_caps_response_at_artifact_size(self):
+        with patch.object(sys, "path", [str(ROOT / "infrastructure/deploy"), *sys.path]):
+            import staging_oci_private_handoff as handoff
+        popen = subprocess.Popen
+        artifact = {"id": 99, "size_in_bytes": 16}
+        for byte_count in (16, 1024 * 1024):
+            with self.subTest(byte_count=byte_count), patch.object(handoff.subprocess, "Popen", side_effect=lambda *args, **kwargs:
+                    popen([sys.executable, "-c", f"import sys;sys.stdout.buffer.write(b'x'*{byte_count})"], **kwargs)):
+                path = self.folder / f"test-download-{byte_count}"
+                if byte_count == 16:
+                    handoff.download(artifact, path)
+                else:
+                    with self.assertRaisesRegex(ValueError, "private-handoff-download"):
+                        handoff.download(artifact, path)
+                self.assertEqual(path.stat().st_size, 16)
 
     def test_rejects_wrong_sha_tree_workflow_and_public_repo_before_reading_zip(self):
         with patch.object(solo, "inspect_zip") as read:

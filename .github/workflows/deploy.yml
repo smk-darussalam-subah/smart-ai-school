@@ -16,6 +16,12 @@ on:
       staging_oci_workflow_sha:
         description: Reviewed private exporter commit SHA
         type: string
+      staging_oci_builder_run_id:
+        description: Verified private one-account builder run ID
+        type: string
+      staging_oci_builder_slot:
+        description: Private builder slot (a or b)
+        type: string
 
 concurrency:
   group: diis-shared-host-deployment
@@ -45,6 +51,8 @@ jobs:
           DIIS_REQUESTED_RECEIPT_HASH: ${{ inputs.staging_digest_receipt_sha256 }}
           DIIS_ARTIFACT_ID: ${{ inputs.staging_oci_artifact_id }}
           DIIS_ARTIFACT_WORKFLOW_SHA: ${{ inputs.staging_oci_workflow_sha }}
+          DIIS_BUILDER_RUN_ID: ${{ inputs.staging_oci_builder_run_id }}
+          DIIS_BUILDER_SLOT: ${{ inputs.staging_oci_builder_slot }}
           DIIS_OFFLINE_ENABLED: ${{ vars.DIIS_STAGING_OCI_TRANSFER_ENABLED }}
         run: |
           set -euo pipefail
@@ -58,14 +66,20 @@ jobs:
           ref="$DIIS_CALLER_REF"
           sha="$DIIS_CALLER_SHA"
           [[ "$ref" =~ ^refs/heads/(main|staging)$ && "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 64
-          if [[ -n "$DIIS_REQUESTED_RECEIPT_HASH$DIIS_ARTIFACT_ID$DIIS_ARTIFACT_WORKFLOW_SHA" ]]; then
+          builder_run="${DIIS_BUILDER_RUN_ID:-}"
+          builder_slot="${DIIS_BUILDER_SLOT:-}"
+          if [[ -n "$DIIS_REQUESTED_RECEIPT_HASH$DIIS_ARTIFACT_ID$DIIS_ARTIFACT_WORKFLOW_SHA$builder_run$builder_slot" ]]; then
             if [[ "$ref" != refs/heads/staging || "$DIIS_CALLER_EVENT" != workflow_dispatch ||
                   "$DIIS_CALLER_REF_PROTECTED" != true || "$DIIS_OFFLINE_ENABLED" != true ||
                   ! "$DIIS_REQUESTED_RECEIPT_HASH" =~ ^[0-9a-f]{64}$ ||
-                  ! "$DIIS_ARTIFACT_ID" =~ ^[1-9][0-9]{0,15}$ ||
                   ! "$DIIS_ARTIFACT_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
               echo 'DEPLOY_CONTEXT_REJECTED reason=offline-staging-input' >&2
               exit 64
+            fi
+            if [[ -n "$builder_run$builder_slot" ]]; then
+              [[ -z "$DIIS_ARTIFACT_ID" && "$builder_run" =~ ^[1-9][0-9]{0,14}$ && "$builder_slot" =~ ^[ab]$ ]] || exit 64
+            else
+              [[ "$DIIS_ARTIFACT_ID" =~ ^[1-9][0-9]{0,15}$ ]] || exit 64
             fi
             digest=true
           fi
@@ -132,13 +146,21 @@ jobs:
           DIIS_RECEIPT_SHA: ${{ inputs.staging_digest_receipt_sha256 }}
           DIIS_ARTIFACT_ID: ${{ inputs.staging_oci_artifact_id }}
           DIIS_ARTIFACT_WORKFLOW_SHA: ${{ inputs.staging_oci_workflow_sha }}
+          DIIS_BUILDER_RUN_ID: ${{ inputs.staging_oci_builder_run_id }}
+          DIIS_BUILDER_SLOT: ${{ inputs.staging_oci_builder_slot }}
         run: |
           set -euo pipefail
           test -n "$GH_TOKEN"
           umask 077
-          python3 -B infrastructure/deploy/staging_oci_artifact.py fetch \
-            "$RUNNER_TEMP/diis-approved-oci" "$DIIS_EXPECTED_SHA" "$DIIS_RECEIPT_SHA" \
-            --artifact "$DIIS_ARTIFACT_ID" --source "$DIIS_ARTIFACT_WORKFLOW_SHA"
+          if [[ -n "$DIIS_BUILDER_RUN_ID" ]]; then
+            python3 -B infrastructure/deploy/staging_oci_private_handoff.py \
+              "$RUNNER_TEMP/diis-approved-oci" "$DIIS_EXPECTED_SHA" "$DIIS_ARTIFACT_WORKFLOW_SHA" \
+              "$DIIS_BUILDER_RUN_ID" "$DIIS_BUILDER_SLOT" --expected "$DIIS_RECEIPT_SHA"
+          else
+            python3 -B infrastructure/deploy/staging_oci_artifact.py fetch \
+              "$RUNNER_TEMP/diis-approved-oci" "$DIIS_EXPECTED_SHA" "$DIIS_RECEIPT_SHA" \
+              --artifact "$DIIS_ARTIFACT_ID" --source "$DIIS_ARTIFACT_WORKFLOW_SHA"
+          fi
 
       - name: Require deployment environment SSH credentials
         if: needs.validate-deployment-context.outputs.digest != 'true'

@@ -30,4 +30,12 @@ Verifier menghitung digest sambil menyalin ZIP ke berkas sementara privat yang j
 
 Exporter OCI memakai nama lokal `localhost/diis-staging-<komponen>:<release>` agar BuildKit membentuk subject attestation dari digest manifest platform. Nama tersebut berada pada output OCI lokal. Verifier tetap menolak subject kosong atau digest yang tidak merujuk pada manifest platform.
 
-Jalur publikasi resmi tetap memakai persetujuan environment dan receipt rilisnya sendiri. Provenance yang diverifikasi di sini adalah provenance Buildx dalam OCI dan identitas run lewat API GitHub. Attestation OIDC resmi memakai gerbang yang berbeda. Gunakan hasil ini untuk review kandidat sebelum membuka gerbang publikasi apa pun.
+Provenance yang diverifikasi di sini adalah provenance Buildx dalam OCI dan identitas run lewat API GitHub. Attestation OIDC resmi memakai gerbang yang berbeda. Jalur publikasi GHCR tetap memakai persetujuan environment dan receipt rilisnya sendiri.
+
+## Handoff langsung ke staging
+
+Setelah CI dan review kandidat, jalankan `python3 -B infrastructure/deploy/staging_oci_private_handoff.py "$OUTPUT_DIR" "$STAGING_SHA" "$REVIEWED_PRIVATE_WORKFLOW_SHA" "$RUN_ID" "$SLOT"` dari checkout staging yang tepat dan sesi `gh` milik operator. Direktori tujuan harus belum ada. Handoff membaca ZIP privat secara bergantian dan menghasilkan `receipt.json` bertipe `diis-staging-verified-offline-v1`. Receipt mengikat sumber, run dan attempt, SHA workflow, ZIP, manifest platform, config, SBOM, hasil scan, dan fingerprint VAPID publik. SHA-256 receipt dicatat untuk approval. Mode ini tidak menghasilkan `pair.bin` atau menjalankan SSH.
+
+Setelah review receipt dan checkpoint, gunakan workflow Deploy pada ref `staging` dengan input `staging_digest_receipt_sha256`, `staging_oci_workflow_sha`, `staging_oci_builder_run_id`, dan `staging_oci_builder_slot`. Kosongkan `staging_oci_artifact_id` untuk jalur ini. Flag transfer dan persetujuan environment tetap diperlukan. Token baca artefak staging harus merupakan milik operator builder dan mempunyai akses baca ke repo builder privat. Runner membuat ulang receipt dari arsip asli dan menahan SSH apabila hash atau metadata berubah. Penerima VPS memerlukan versi receiver dan controller yang mereview skema offline tersebut serta persetujuan root untuk receipt yang sama, sesuai runbook deploy. Mode pull GHCR menolak skema offline.
+
+Gunakan approval deploy host yang mengikat ID run Deploy dan attempt beserta hash receipt serta hash worker, terpisah dari run builder. Tahan publikasi dan promosi jika salah satu approval atau artefak kedaluwarsa. Setelah staging QA dan rollback lulus, promosi produksi mengikuti prosedur terpisah.

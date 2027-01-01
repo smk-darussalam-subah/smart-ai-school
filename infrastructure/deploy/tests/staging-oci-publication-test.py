@@ -115,9 +115,11 @@ def fixture_oci(layout, source, release, component, *, wrong_subject=False, empt
 
     labels = {"org.opencontainers.image.revision": source, "org.diis.staging.release": release,
               "org.diis.staging.component": component}
-    configuration = put({"architecture": "amd64", "os": "linux", "config": {"Labels": labels}})
+    configuration = put({"architecture": "amd64", "os": "linux", "config": {"Labels": labels}}) | {
+        "mediaType": "application/vnd.oci.image.config.v1+json"}
     manifest = put({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
-                    "config": configuration, "layers": [put(b"synthetic private layer")]})
+                    "config": configuration, "layers": [put(b"synthetic private layer") | {
+                        "mediaType": "application/vnd.oci.image.layer.v1.tar"}]})
     subject = [{"name": f"pkg:docker/localhost/diis-staging-{component}@{release}?platform=linux%2Famd64",
                 "digest": {"sha256": ("f" * 64 if wrong_subject else manifest["digest"][7:])}}]
     if empty_subject:

@@ -556,7 +556,8 @@ def verified_pull_receipt(path, expected_hash, revision, slot, previous, *, offl
             raw = stream.read(65537)
     require(len(raw) <= 65536 and hash_bytes(raw) == expected_hash, "staging-image-receipt-drift")
     receipt = json.loads(raw)
-    require(receipt["schema"] == "diis-staging-verified-pull-v2" and receipt["revision"] == revision
+    private = receipt["schema"] == "diis-staging-verified-offline-v1"
+    require((receipt["schema"] == "diis-staging-verified-pull-v2" or (offline and private)) and receipt["revision"] == revision
             and receipt["tree"] == command("git", "rev-parse", "HEAD^{tree}"),
             "staging-image-source-mismatch")
     run, attempt = str(receipt["buildRun"]), str(receipt["buildAttempt"])
@@ -567,14 +568,20 @@ def verified_pull_receipt(path, expected_hash, revision, slot, previous, *, offl
     key = command("docker", "exec", name(previous, "web"), "printenv", "NEXT_PUBLIC_VAPID_PUBLIC_KEY")
     require(hash_bytes(key.encode()) == receipt["publicVapidSha256"], "staging-image-public-config-mismatch")
     require(set(receipt["images"]) == set(STAGING_PULL_PACKAGES), "staging-image-component-mismatch")
-    for component, package in STAGING_PULL_PACKAGES.items():
-        image = receipt["images"][component]
-        prefix = f"{STAGING_PULL_REGISTRY}/{package}@"
-        reference = image["reference"]
-        require(reference.startswith(prefix) and IMAGE.fullmatch(reference[len(prefix):])
-                and IMAGE.fullmatch(image["configDigest"]) and type(image["layerBytes"]) is int
-                and image["layerBytes"] > 0, "invalid-staging-image-reference")
-        verify_platform_manifest(image, reference[len(prefix):])
+    if private:
+        try:
+            transfer.receipt_image_plans(receipt)
+        except transfer.TransferError as error:
+            raise RolloutError(str(error)) from None
+    else:
+        for component, package in STAGING_PULL_PACKAGES.items():
+            image = receipt["images"][component]
+            prefix = f"{STAGING_PULL_REGISTRY}/{package}@"
+            reference = image["reference"]
+            require(reference.startswith(prefix) and IMAGE.fullmatch(reference[len(prefix):])
+                    and IMAGE.fullmatch(image["configDigest"]) and type(image["layerBytes"]) is int
+                    and image["layerBytes"] > 0, "invalid-staging-image-reference")
+            verify_platform_manifest(image, reference[len(prefix):])
     if offline:
         verify_staging_push_config(candidate, previous, receipt["publicVapidSha256"])
     candidate["sourceReceiptSha256"] = expected_hash
