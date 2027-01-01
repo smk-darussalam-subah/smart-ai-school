@@ -28,4 +28,6 @@ Pemeriksaan mencocokkan blob template, SHA workflow runner, identitas repo priva
 
 Verifier menghitung digest sambil menyalin ZIP ke berkas sementara privat yang juga dipakai untuk membaca isinya. Sediakan ruang pada filesystem direktori sementara untuk satu ZIP dan hasil ekstraksinya, ditambah cadangan 64 MiB. Verifier memproses arsip API dan Web bergantian.
 
+Exporter OCI memakai nama lokal `localhost/diis-staging-<komponen>:<release>` agar BuildKit membentuk subject attestation dari digest manifest platform. Nama tersebut berada pada output OCI lokal. Verifier tetap menolak subject kosong atau digest yang tidak merujuk pada manifest platform.
+
 Jalur publikasi resmi tetap memakai persetujuan environment dan receipt rilisnya sendiri. Provenance yang diverifikasi di sini adalah provenance Buildx dalam OCI dan identitas run lewat API GitHub. Attestation OIDC resmi memakai gerbang yang berbeda. Gunakan hasil ini untuk review kandidat sebelum membuka gerbang publikasi apa pun.

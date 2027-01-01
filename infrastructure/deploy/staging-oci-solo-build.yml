@@ -111,7 +111,7 @@ jobs:
             --label "org.diis.staging.release=$release" \
             --label "org.diis.staging.component=$DIIS_IMAGE_COMPONENT" \
             --file "apps/$DIIS_IMAGE_COMPONENT/Dockerfile" \
-            --output "type=oci,tar=false,dest=$output/image.oci" \
+            --output "type=oci,name=localhost/diis-staging-$DIIS_IMAGE_COMPONENT:$release,tar=false,dest=$output/image.oci" \
             --metadata-file "$output/buildx.json" "${args[@]}" .
           python3 -B infrastructure/deploy/staging-oci-receipt.py "$output" "$release" "$RUNNER_TEMP/staging-grype/grype"
           test "$(git ls-remote origin refs/heads/staging | cut -f1)" = "$EXPECTED_SHA"

@@ -68,7 +68,7 @@ jobs:
             --label "org.diis.staging.release=$release" \
             --label "org.diis.staging.component=$DIIS_IMAGE_COMPONENT" \
             --file "apps/$DIIS_IMAGE_COMPONENT/Dockerfile" \
-            --output "type=oci,tar=false,dest=$RUNNER_TEMP/digest/image.oci" \
+            --output "type=oci,name=localhost/diis-staging-$DIIS_IMAGE_COMPONENT:$release,tar=false,dest=$RUNNER_TEMP/digest/image.oci" \
             --metadata-file "$RUNNER_TEMP/digest/buildx.json" "${args[@]}" .
           python3 -B infrastructure/deploy/staging-oci-receipt.py "$RUNNER_TEMP/digest" "$release" "$RUNNER_TEMP/staging-grype/grype"
           digest=$(jq -er .rootDigest "$RUNNER_TEMP/digest/receipt.json")

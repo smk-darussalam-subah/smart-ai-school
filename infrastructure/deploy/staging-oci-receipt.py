@@ -78,8 +78,10 @@ def inspect_image(layout, root_digest, revision, release, component):
     for layer in attestation["layers"]:
         statement = blob(layout, layer, read_json=True)
         predicate = statement["predicateType"]
+        subjects = statement["subject"]
         require(any(subject.get("digest", {}).get("sha256") == platform["digest"].removeprefix("sha256:")
-                    for subject in statement["subject"]), "oci-attestation-platform-mismatch")
+                    for subject in subjects),
+                f"oci-attestation-platform-mismatch subjectCount={len(subjects)}")
         require(predicate not in predicates, "duplicate-oci-attestation-predicate")
         predicates.add(predicate)
         if predicate == "https://spdx.dev/Document":
