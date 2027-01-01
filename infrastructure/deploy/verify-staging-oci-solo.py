@@ -108,8 +108,8 @@ def capture_zip(source, artifact, snapshot, directory):
     snapshot.seek(0)
 
 
-def inspect_zip(source, artifact, revision, tree, workflow_sha, run_id, attempt, slot, component):
-    with tempfile.TemporaryDirectory(prefix="diis-solo-oci-") as directory, \
+def inspect_zip(source, artifact, revision, tree, workflow_sha, run_id, attempt, slot, component, consume=None, scratch_parent=None):
+    with tempfile.TemporaryDirectory(prefix="diis-solo-oci-", dir=scratch_parent) as directory, \
          tempfile.TemporaryFile(dir=directory) as snapshot:
         scratch = Path(directory)
         capture_zip(source, artifact, snapshot, scratch)
@@ -151,6 +151,8 @@ def inspect_zip(source, artifact, revision, tree, workflow_sha, run_id, attempt,
                 "solo-oci-scan-binding")
         image, _ = receipt.inspect_image(scratch / "image.oci", binding["rootDigest"], revision, release, component)
         require(all(binding[key] == value for key, value in image.items()), "solo-oci-image-receipt-mismatch")
+        if consume is not None:
+            consume(scratch / "image.oci", binding, image)
     return {"artifact": artifact["id"], "zipDigest": artifact["digest"], "receiptSha256": receipt.sha(raw),
             "rootDigest": binding["rootDigest"], "publicVapidSha256": binding["publicVapidSha256"], **image}
 

@@ -115,6 +115,38 @@ class TransferTests(unittest.TestCase):
             with tarfile.open(fileobj=archive) as image:
                 self.assertEqual(image.extractfile("blobs/sha256/" + plan.digest[7:]).read(), plan.manifest)
 
+    def test_private_receipt_is_accepted_only_for_offline_import(self):
+        receipt = json.loads(self.receipt.read_bytes())
+        receipt["schema"] = transfer.PRIVATE_SCHEMA
+        artifacts = {}
+        for index, (component, image) in enumerate(receipt["images"].items(), start=1):
+            image["platformDigest"] = image.pop("reference").rsplit("@", 1)[1]
+            artifacts[component] = {"artifactId": index, "zipDigest": "sha256:" + "a" * 64,
+                                    "rootDigest": "sha256:" + "b" * 64,
+                                    "candidateReceiptSha256": "c" * 64, "sbomSha256": "d" * 64,
+                                    "scan": {"critical": 0}}
+        receipt["origin"] = {"repositoryId": 1505083679, "workflowSha": "e" * 40, "artifacts": artifacts}
+        raw = json.dumps(receipt).encode()
+        self.hash = transfer.sha(raw)
+        self.receipt = self.receipt.parent / (self.hash + ".json")
+        self.receipt.write_bytes(raw)
+        wire = io.BytesIO()
+        transfer.send(self.receipt, self.layouts, wire)
+        self.wire = wire.getvalue()
+        self.assertEqual(self.receive(), self.hash)
+        self.assertEqual(self.receive(), self.hash)
+        previous = pair.release("a" * 40, "previous-a", "a")
+        with patch.object(pair, "command", side_effect=[TREE, "fixture-key"]), \
+             patch.object(pair, "verify_staging_push_config"):
+            candidate = pair.verified_pull_receipt(self.receipt, self.hash, REVISION, "b", previous, offline=True)
+        self.assertEqual(candidate["key"], RELEASE)
+        with patch.object(pair, "command", return_value=TREE), \
+             self.assertRaisesRegex(pair.RolloutError, "staging-image-source-mismatch"):
+            pair.verified_pull_receipt(self.receipt, self.hash, REVISION, "b", previous)
+        receipt["origin"]["artifacts"]["web"]["artifactId"] = 1
+        with self.assertRaisesRegex(transfer.TransferError, "transfer-private-duplicate-artifact"):
+            transfer.receipt_image_plans(receipt)
+
     def test_denied_command_never_reads_stdin(self):
         class Unreadable(io.BytesIO):
             def readline(self, *args):

@@ -228,6 +228,16 @@ class WorkflowTests(unittest.TestCase):
                                   "branch": "staging", "digest": "true"})
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Linux shell")
+    def test_private_builder_dispatch_accepts_only_one_complete_staging_source(self):
+        source = {"DIIS_ARTIFACT_ID": "", "DIIS_BUILDER_RUN_ID": "12345", "DIIS_BUILDER_SLOT": "b"}
+        self.assertEqual(self.execute(offline=True, **source)[0], 0)
+        for overrides in ({"DIIS_ARTIFACT_ID": "123"}, {"DIIS_BUILDER_SLOT": ""},
+                          {"DIIS_BUILDER_RUN_ID": ""}, {"DIIS_BUILDER_SLOT": "c"},
+                          {"DIIS_OFFLINE_ENABLED": "false"}, {"DIIS_CALLER_EVENT": "push"}):
+            self.assertEqual(self.execute(offline=True, **(source | overrides)), (64, {}))
+        self.assertEqual(self.execute(offline=True, branch="main", **source), (64, {}))
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Linux shell")
     def test_public_main_and_standard_staging_remain_valid_without_token(self):
         for branch in ("main", "staging"):
             result, target = self.execute(branch=branch, DIIS_CALLER_EVENT="push")
