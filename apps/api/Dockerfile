@@ -3,13 +3,13 @@
 # Build context: repo root (karena butuh workspace packages/)
 # =============================================================================
 
-FROM node:20-alpine AS builder
+FROM node:22.24.0-alpine3.25@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS builder
 WORKDIR /app
 
 # OpenSSL diperlukan di builder agar prisma generate menghasilkan
 # binary linux-musl-openssl-3.0.x (bukan default linux-musl yang butuh 1.1.x).
 # Alpine 3.19+ pakai OpenSSL 3.x — harus konsisten antara builder dan runner.
-RUN apk add --no-cache openssl openssl-dev
+RUN apk upgrade --no-cache && apk add --no-cache openssl openssl-dev
 
 # Copy root manifests
 COPY package.json package-lock.json turbo.json ./
@@ -48,13 +48,21 @@ RUN mkdir -p /app/apps/api/node_modules
 # Production image — minimal, tanpa devDependencies
 # =============================================================================
 
-FROM node:20-alpine AS runner
+FROM node:22.24.0-alpine3.25@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS runner
 WORKDIR /app
 
 # OpenSSL 3.x diperlukan untuk Prisma engine binary linux-musl-openssl-3.0.x.
 # openssl-dev tidak perlu di runner (hanya header, tidak dibutuhkan runtime).
 # curl diperlukan untuk Docker healthcheck (CMD-SHELL: curl -f http://localhost:3001/health).
-RUN apk add --no-cache openssl curl
+RUN apk upgrade --no-cache && apk add --no-cache openssl curl
+
+# Upgrade the runtime npm bundle to remove vulnerable bundled packages.
+RUN npm pack npm@12.2.3 --ignore-scripts --silent --pack-destination /tmp \
+    && echo "a2f98d4517bbe89bdca7513a88e78f43a1fd66be1730eaea81f69e18d86d46f3f75d29762e8fdaf42d4de7f8d194b2ebb2a09e9bfa268067591e96796baca7d5  /tmp/npm-12.2.3.tgz" | sha512sum -c - \
+    && npm install --global /tmp/npm-12.2.3.tgz --ignore-scripts --no-audit --no-fund \
+    && rm /tmp/npm-12.2.3.tgz \
+    && npm cache clean --force \
+    && test "$(npm --version)" = "12.2.3"
 
 ENV NODE_ENV=production
 
