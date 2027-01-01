@@ -18,6 +18,9 @@ import time
 
 CONFIG = Path("/etc/diis/staging-oci-deploy")
 STATE = Path("/home/appuser/.local/state/diis-oci-deploy")
+PAIR_STATE = STATE.with_name("diis-staging-pair")
+IMAGE_APPROVALS = Path("/var/lib/diis/staging-oci/approvals")
+STAGING_CHECKOUT = Path("/opt/diis-staging/smart-ai-school")
 SOCKET = "/run/diis-staging-oci-deploy.sock"
 SSH_USER = "diis-stage-ssh"
 WORKER_USER = "appuser"
@@ -92,6 +95,34 @@ def run_lock(path):
         os.close(fd)
 
 
+def verify_active_pair(revision, receipt_digest, *, allow_inactive=False):
+    raw = root_file(IMAGE_APPROVALS / f"{receipt_digest}.json", 65536)
+    require(hashlib.sha256(raw).hexdigest() == receipt_digest, "active-pair-receipt-drift")
+    receipt = json.loads(raw, object_pairs_hook=unique_fields)
+    release = receipt["release"]
+    schema = receipt["schema"]
+    require(schema in ("diis-staging-verified-offline-v1", "diis-staging-verified-pull-v2")
+            and receipt["revision"] == revision
+            and re.fullmatch(rf"{revision[:12]}-[1-9][0-9]{{0,14}}-[1-9][0-9]{{0,3}}-[ab]", release),
+            "active-pair-receipt-mismatch")
+    active = PAIR_STATE / "gate/active"
+    require(not (PAIR_STATE / "journal.json").exists(), "active-pair-transition-pending")
+    if not (active.is_symlink() and os.readlink(active) == f"releases/{release}"):
+        require(allow_inactive, "approved-pair-not-active")
+        return False
+    pair = json.loads((PAIR_STATE / f"{release}.json").read_bytes(), object_pairs_hook=unique_fields)
+    images = receipt["images"]
+    # The inbox import requires containerd. Docker records the platform manifest ID.
+    expected = {name: (images[name]["platformDigest"] if schema == "diis-staging-verified-offline-v1"
+                       else images[name]["reference"].rsplit("@", 1)[-1]) for name in ("api", "web")}
+    require(pair["revision"] == revision and pair["key"] == release and pair["slot"] == release[-1]
+            and pair["sourceReceiptSha256"] == receipt_digest and pair["imageReferences"] == images
+            and all(re.fullmatch(r"sha256:[0-9a-f]{64}", digest) and pair["images"][name] == digest
+                    for name, digest in expected.items()),
+            "active-pair-image-mismatch")
+    return True
+
+
 def deploy(fields):
     worker = pwd.getpwnam(WORKER_USER)
     require(os.geteuid() == worker.pw_uid and worker.pw_uid != 0, "wrong-worker-user")
@@ -113,8 +144,10 @@ def deploy(fields):
         require(approval(plan, fields, fingerprint) == expected, "approval-changed")
         if done.exists():
             require(done.read_bytes() == serialized, "completed-request-mismatch")
+            verify_active_pair(revision, receipt)
             return
         require(not claim.exists(), "attempt-already-consumed")
+        already_active = verify_active_pair(revision, receipt, allow_inactive=True)
         env = {
             "PATH": "/usr/local/bin:/usr/bin:/bin",
             "HOME": worker.pw_dir,
@@ -134,9 +167,18 @@ def deploy(fields):
         sync_dir = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(sync_dir)
-            result = subprocess.run(["/bin/bash", "-s"], input=script, env=env, cwd=worker.pw_dir,
-                                    stdout=sys.stderr, timeout=RUN_TIMEOUT)
+            if already_active:
+                # Confirm an approved pair left serving after a lost or rejected acknowledgement.
+                controller = STAGING_CHECKOUT / "infrastructure/deploy/staging-pair-rollout.py"
+                result = subprocess.run(["/usr/bin/python3", "-IB", str(controller), "preflight"],
+                                        stdin=subprocess.DEVNULL, env=env, cwd=STAGING_CHECKOUT / "infrastructure/docker",
+                                        stdout=sys.stderr, timeout=60)
+            else:
+                # A command such as docker compose run can read stdin. Keep it separate from the program.
+                result = subprocess.run(["/bin/bash", "-c", script], stdin=subprocess.DEVNULL, env=env,
+                                        cwd=worker.pw_dir, stdout=sys.stderr, timeout=RUN_TIMEOUT)
             require(result.returncode == 0, "staging-worker-failed")
+            verify_active_pair(revision, receipt)
             os.replace(claim, done)
             os.fsync(sync_dir)
         finally:
