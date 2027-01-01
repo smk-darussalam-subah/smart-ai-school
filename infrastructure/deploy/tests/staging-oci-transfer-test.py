@@ -23,6 +23,7 @@ def load(name, path):
 
 transfer = load("transfer", DEPLOY / "staging_oci_transfer.py")
 pair = load("pair", DEPLOY / "staging-pair-rollout.py")
+gate = load("gate", DEPLOY / "staging-oci-deploy-gate.py")
 REVISION = "b" * 40
 TREE = "c" * 40
 RELEASE = REVISION[:12] + "-12345-1-b"
@@ -308,6 +309,119 @@ class TransferTests(unittest.TestCase):
                 pair.rollout(REVISION, "1", "1", [], (self.receipt, self.hash), self.inbox)
         for operation in (retain, persist, compose, stop, hold):
             operation.assert_not_called()
+
+
+@unittest.skipUnless(os.name == "posix" and os.geteuid() == 0, "requires disposable Linux filesystem and root approval")
+class DeployGateTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.config = self.root / "config"
+        self.approvals = self.config / "approvals"
+        self.approvals.mkdir(parents=True)
+        self.state = self.root / "state"
+        self.state.mkdir(mode=0o700)
+        self.pair_state = self.root / "pair"
+        (self.pair_state / "gate").mkdir(parents=True)
+        self.active = self.pair_state / "gate/active"
+        self.active.symlink_to("releases/old")
+        receipt, _, _ = fixtures(self.root)
+        parsed = json.loads(receipt.read_bytes())
+        self.images = parsed["images"]
+        # The runner passes the offline form of the receipt to the controller.
+        parsed["schema"] = "diis-staging-verified-offline-v1"
+        for image in self.images.values():
+            image["platformDigest"] = image.pop("reference").rsplit("@", 1)[-1]
+        raw_receipt = json.dumps(parsed).encode()
+        receipt = receipt.with_name(transfer.sha(raw_receipt) + ".json")
+        receipt.write_bytes(raw_receipt)
+        self.fields = (REVISION, "2027", "2", receipt.stem)
+        self.pair_record = self.pair_state / f"{RELEASE}.json"
+        self.pair_record.write_text(json.dumps({"revision": REVISION, "key": RELEASE, "slot": "b",
+                                                "sourceReceiptSha256": receipt.stem, "imageReferences": self.images,
+                                                "images": {name: image["platformDigest"] for name, image in self.images.items()}}))
+        self.done = self.state / "2027-2.done"
+        self.started = self.state / "2027-2.started"
+        for replacements in (
+            patch.multiple(gate, CONFIG=self.config, STATE=self.state,
+                           PAIR_STATE=self.pair_state, IMAGE_APPROVALS=receipt.parent, STAGING_CHECKOUT=self.root),
+            patch.object(gate.pwd, "getpwnam", return_value=type("Worker", (), {"pw_uid": 1000, "pw_dir": str(self.root)})()),
+            patch.object(gate.os, "geteuid", return_value=1000),
+            patch.object(gate, "directory"),
+            patch.object(gate, "run_lock", wraps=self.fixture_lock),
+        ):
+            replacements.start()
+            self.addCleanup(replacements.stop)
+
+    @staticmethod
+    def fixture_lock(path):
+        # The test worker runs as root only to construct trusted approval fixtures.
+        from contextlib import nullcontext
+        return nullcontext()
+
+    def worker(self, script):
+        raw = script.encode()
+        (self.config / "rollout.sh").write_bytes(raw)
+        revision, run, attempt, receipt = self.fields
+        (self.approvals / "2027-2.json").write_text(json.dumps({
+            "environment": "staging", "revision": revision, "run": run, "attempt": attempt,
+            "receipt": receipt, "workerSha256": transfer.sha(raw), "expiresUnix": int(gate.time.time()) + 120,
+        }))
+
+    def test_input_reader_cannot_consume_rollout_and_verified_retry_runs_once(self):
+        self.worker(f"set -eu\ncat >/dev/null\nln -sfn releases/{RELEASE} pair/gate/active\n"
+                    "printf 'applied\\n' >> counter\n")
+        gate.deploy(self.fields)
+        gate.deploy(self.fields)
+        self.assertTrue(self.done.exists())
+        self.assertFalse(self.started.exists())
+        self.assertEqual((self.root / "counter").read_text(), "applied\n")
+        self.active.unlink()
+        self.active.symlink_to("releases/old")
+        with self.assertRaisesRegex(gate.Rejected, "approved-pair-not-active"):
+            gate.deploy(self.fields)
+
+    def test_exit_zero_without_switch_has_no_success_marker(self):
+        self.worker("exit 0\n")
+        with self.assertRaisesRegex(gate.Rejected, "approved-pair-not-active"):
+            gate.deploy(self.fields)
+        self.assertTrue(self.started.exists())
+        self.assertFalse(self.done.exists())
+
+    def test_active_record_with_wrong_image_has_no_success_marker(self):
+        data = json.loads(self.pair_record.read_bytes())
+        data["images"]["api"] = self.images["api"]["configDigest"]
+        self.pair_record.write_text(json.dumps(data))
+        self.worker(f"ln -sfn releases/{RELEASE} pair/gate/active\n")
+        with self.assertRaisesRegex(gate.Rejected, "active-pair-image-mismatch"):
+            gate.deploy(self.fields)
+        self.assertFalse(self.done.exists())
+
+    def test_verified_active_pair_is_acknowledged_without_second_rollout(self):
+        self.active.unlink()
+        self.active.symlink_to(f"releases/{RELEASE}")
+        controller = self.root / "infrastructure/deploy/staging-pair-rollout.py"
+        controller.parent.mkdir(parents=True)
+        (self.root / "infrastructure/docker").mkdir()
+        controller.write_text("from pathlib import Path\nfrom sys import argv\n"
+                              "assert argv[1:] == ['preflight']\nPath('checked').touch()\n")
+        self.worker("touch rerolled\nexit 99\n")
+        gate.deploy(self.fields)
+        self.assertTrue(self.done.exists())
+        self.assertTrue((self.root / "infrastructure/docker/checked").exists())
+        self.assertFalse((self.root / "rerolled").exists())
+
+    def test_unhealthy_active_pair_is_not_acknowledged(self):
+        self.active.unlink()
+        self.active.symlink_to(f"releases/{RELEASE}")
+        (self.root / "infrastructure/docker").mkdir(parents=True)
+        self.worker("exit 0\n")
+        with patch.object(gate.subprocess, "run", return_value=type("Result", (), {"returncode": 1})()) as check:
+            with self.assertRaisesRegex(gate.Rejected, "staging-worker-failed"):
+                gate.deploy(self.fields)
+        self.assertEqual(check.call_args.args[0][-1], "preflight")
+        self.assertFalse(self.done.exists())
 
 
 if __name__ == "__main__":
