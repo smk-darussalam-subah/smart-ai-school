@@ -14,7 +14,8 @@ const lock: { packages: Record<string, { version?: string }> } = JSON.parse(
 
 describe('W10-D installed dependency security boundary', () => {
   it.each([
-    ['fastify', '5.12.1'],
+    ['fastify', '5.12.2'],
+    ['@nestjs/platform-fastify', '11.2.4'],
     ['postcss', '8.5.28'],
     ['pino', '9.14.0'],
     ['next-auth', '4.24.15'],
@@ -62,7 +63,7 @@ describe('W10-D installed dependency security boundary', () => {
     const adapter = new FastifyAdapter({ logger: false });
     const instance = adapter.getInstance();
     try {
-      expect(instance.version).toBe('5.12.1');
+      expect(instance.version).toBe('5.12.2');
       instance.post('/synthetic', async () => ({ accepted: true }));
       await instance.ready();
       const invalid = await instance.inject({
