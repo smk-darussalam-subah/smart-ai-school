@@ -1,9 +1,23 @@
 {
   "moduleFileExtensions": ["js", "json", "ts"],
   "rootDir": ".",
+  "transformIgnorePatterns": [
+    "^(?!.*[/\\\\]@fastify[/\\\\]middie[/\\\\]node_modules[/\\\\]path-to-regexp[/\\\\]dist[/\\\\]index\\.js$).*[/\\\\]node_modules[/\\\\]"
+  ],
   "testEnvironment": "node",
   "testMatch": ["<rootDir>/**/*.e2e-spec.ts"],
   "transform": {
+    "^.*[/\\\\]@fastify[/\\\\]middie[/\\\\]node_modules[/\\\\]path-to-regexp[/\\\\]dist[/\\\\]index\\.js$": [
+      "ts-jest",
+      {
+        "tsconfig": {
+          "allowJs": true,
+          "isolatedModules": true,
+          "module": "CommonJS",
+          "target": "ES2021"
+        }
+      }
+    ],
     "^.+\\.(t|j)s$": ["ts-jest", { "tsconfig": "<rootDir>/../tsconfig.e2e.json" }]
   },
   "testTimeout": 30000,
