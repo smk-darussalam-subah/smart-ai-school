@@ -56,13 +56,12 @@ WORKDIR /app
 # curl diperlukan untuk Docker healthcheck (CMD-SHELL: curl -f http://localhost:3001/health).
 RUN apk upgrade --no-cache && apk add --no-cache openssl curl
 
-# Upgrade the runtime npm bundle to remove vulnerable bundled packages.
-RUN npm pack npm@12.2.3 --ignore-scripts --silent --pack-destination /tmp \
-    && echo "a2f98d4517bbe89bdca7513a88e78f43a1fd66be1730eaea81f69e18d86d46f3f75d29762e8fdaf42d4de7f8d194b2ebb2a09e9bfa268067591e96796baca7d5  /tmp/npm-12.2.3.tgz" | sha512sum -c - \
-    && npm install --global /tmp/npm-12.2.3.tgz --ignore-scripts --no-audit --no-fund \
-    && rm /tmp/npm-12.2.3.tgz \
-    && npm cache clean --force \
-    && test "$(npm --version)" = "12.2.3"
+# The runtime and migrate service execute Node and the workspace Prisma CLI directly.
+# Remove npm/npx from the final filesystem; the builder keeps its toolchain.
+RUN rm -rf /usr/local/lib/node_modules/npm \
+    && rm -f /usr/local/bin/npm /usr/local/bin/npx \
+    && ! command -v npm \
+    && ! command -v npx
 
 ENV NODE_ENV=production
 
@@ -91,7 +90,9 @@ EXPOSE 3001
 # Startup script — handles migration + auto-baseline untuk existing DB.
 # Copy dari repo root build context.
 COPY apps/api/start.sh ./start.sh
-RUN chmod +x ./start.sh
+RUN chmod +x ./start.sh \
+    && test -x /app/node_modules/.bin/prisma \
+    && test "$(node --version)" = v22.24.0
 
 # start.sh:
 #   1. prisma migrate deploy
