@@ -37,6 +37,23 @@ assert.deepEqual(
   ['node_modules/rxjs'],
   'nested RxJS copy must not be locked',
 );
+// Keep both patched request-processing packages locked across all workspace installs.
+const fastifySecurityBaseline = '5.12.10';
+const nestFastifySecurityBaseline = '11.2.16';
+for (const [name, version] of [
+  ['fastify', fastifySecurityBaseline],
+  ['@nestjs/platform-fastify', nestFastifySecurityBaseline],
+]) {
+  const suffix = 'node_modules/' + name;
+  const entries = Object.entries(packages).filter(([path]) =>
+    path === suffix || path.endsWith('/' + suffix),
+  );
+  assert(entries.length > 0, name + ' must be locked');
+  for (const [path, entry] of entries) {
+    assert.equal(entry.version, version, path + ': unreviewed security version');
+  }
+}
+
 const thread = packages['node_modules/thread-stream'];
 
 assert.equal(thread?.version, '3.2.0', 'unexpected thread-stream version');
@@ -75,6 +92,10 @@ if (contexts.api) {
   // Nest normalizes async controllers using Observable constructor identity.
   const appRequire = createRequire(apiManifest);
   const coreRequire = createRequire(appRequire.resolve('@nestjs/core/package.json'));
+  const adapterManifest = appRequire.resolve('@nestjs/platform-fastify/package.json');
+  const adapterRequire = createRequire(adapterManifest);
+  assert.equal(appRequire('@nestjs/platform-fastify/package.json').version, nestFastifySecurityBaseline);
+  assert.equal(adapterRequire('fastify/package.json').version, fastifySecurityBaseline);
   const appRx = appRequire('rxjs');
   const coreRx = coreRequire('rxjs');
   assert.equal(
@@ -98,6 +119,8 @@ if (contexts.api) {
   );
   apiProof = {
     rxjs: appRequire('rxjs/package.json').version,
+    fastify: adapterRequire('fastify/package.json').version,
+    nestFastify: appRequire('@nestjs/platform-fastify/package.json').version,
     sharedObservableConstructor: true,
     resolvedRealRequire: actual.version,
     resolvedPath: relativePackage,
@@ -115,6 +138,8 @@ process.stdout.write(
     lockedSharp: packages['node_modules/sharp'].version,
     nextServerActionsSecurityBaseline,
     rxjs: apiProof?.rxjs ?? null,
+    fastify: apiProof?.fastify ?? null,
+    nestFastify: apiProof?.nestFastify ?? null,
     sharedObservableConstructor: apiProof?.sharedObservableConstructor ?? null,
     threadStream: thread.version,
     declaredRealRequire: thread.dependencies['real-require'],

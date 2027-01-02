@@ -69,20 +69,11 @@ RUN set -eu; \
     ln -s /usr/lib64/chromium-browser/headless_shell /usr/bin/chromium; \
     useradd -u 1000 -m -s /bin/sh node
 
-# Reuse the exact official glibc Node distribution tested in the private probe.
+# Reuse the exact official glibc Node binary. The standalone server does not use npm.
 COPY --from=node-base /usr/local/bin/node /usr/local/bin/node
-COPY --from=node-base /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
-RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
-    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
-    && test "$(node --version)" = 'v22.24.0'
-
-# Upgrade the runtime npm bundle to remove vulnerable bundled packages.
-RUN npm pack npm@12.2.3 --ignore-scripts --silent --pack-destination /tmp \
-    && echo "a2f98d4517bbe89bdca7513a88e78f43a1fd66be1730eaea81f69e18d86d46f3f75d29762e8fdaf42d4de7f8d194b2ebb2a09e9bfa268067591e96796baca7d5  /tmp/npm-12.2.3.tgz" | sha512sum -c - \
-    && npm install --global /tmp/npm-12.2.3.tgz --ignore-scripts --no-audit --no-fund \
-    && rm /tmp/npm-12.2.3.tgz \
-    && npm cache clean --force \
-    && test "$(npm --version)" = "12.2.3"
+RUN test "$(node --version)" = 'v22.24.0' \
+    && ! command -v npm \
+    && ! command -v npx
 WORKDIR /app
 
 ENV NODE_ENV=production
