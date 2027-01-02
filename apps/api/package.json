@@ -58,12 +58,26 @@
     "rootDir": "src",
     "testRegex": ".*\\.spec\\.ts$",
     "transform": {
+      "^.*[/\\\\]@fastify[/\\\\]middie[/\\\\]node_modules[/\\\\]path-to-regexp[/\\\\]dist[/\\\\]index\\.js$": [
+        "ts-jest",
+        {
+          "tsconfig": {
+            "allowJs": true,
+            "isolatedModules": true,
+            "module": "CommonJS",
+            "target": "ES2021"
+          }
+        }
+      ],
       "^.+\\.(t|j)s$": "ts-jest"
     },
     "collectCoverageFrom": [
       "**/*.(t|j)s"
     ],
     "coverageDirectory": "../coverage",
+    "transformIgnorePatterns": [
+      "^(?!.*[/\\\\]@fastify[/\\\\]middie[/\\\\]node_modules[/\\\\]path-to-regexp[/\\\\]dist[/\\\\]index\\.js$).*[/\\\\]node_modules[/\\\\]"
+    ],
     "testEnvironment": "node"
   }
 }
