@@ -45,8 +45,8 @@ function inspect(options: FixtureOptions = {}) {
       dependencies: { 'real-require': '^0.2.0' },
     },
     'node_modules/real-require': { version: '0.2.0' },
-    'node_modules/fastify': { version: options.lockedFastify ?? '5.12.2' },
-    'node_modules/@nestjs/platform-fastify': { version: options.lockedNestFastify ?? '11.2.4' },
+    'node_modules/fastify': { version: options.lockedFastify ?? '5.12.10' },
+    'node_modules/@nestjs/platform-fastify': { version: options.lockedNestFastify ?? '11.2.16' },
   };
   if (options.noNextLock) delete packages['node_modules/next'];
   if (options.nestedNext) packages['apps/web/node_modules/next'] = { version: options.nestedNext };
@@ -85,9 +85,9 @@ function inspect(options: FixtureOptions = {}) {
           };
         if (name === 'rxjs/package.json') return { version: '7.8.2' };
         if (name === 'fastify/package.json')
-          return { version: options.installedFastify ?? '5.12.2' };
+          return { version: options.installedFastify ?? '5.12.10' };
         if (name === '@nestjs/platform-fastify/package.json')
-          return { version: options.installedNestFastify ?? '11.2.4' };
+          return { version: options.installedNestFastify ?? '11.2.16' };
         return missing(name);
       },
       {
@@ -166,8 +166,8 @@ describe('dependency graph guard by build context', () => {
     expect(result.next).toBe('16.5.0');
     expect(result.sharp).toBe('0.35.5');
     expect(result.sharedObservableConstructor).toBe(true);
-    expect(result.fastify).toBe('5.12.2');
-    expect(result.nestFastify).toBe('11.2.4');
+    expect(result.fastify).toBe('5.12.10');
+    expect(result.nestFastify).toBe('11.2.16');
   });
   it('accepts API-only without trying to install or resolve Web modules', () => {
     const { result, accesses } = inspect({ web: false });
@@ -230,11 +230,11 @@ describe('dependency graph guard by build context', () => {
     ));
   it('rejects physical Fastify drift despite the patched lock', () =>
     expect(() => inspect({ web: false, installedFastify: '5.12.1' })).toThrow(
-      '5.12.2',
+      '5.12.10',
     ));
   it('rejects physical adapter drift despite the patched lock', () =>
     expect(() => inspect({ web: false, installedNestFastify: '11.2.3' })).toThrow(
-      '11.2.4',
+      '11.2.16',
     ));
   it('still rejects an unexpected thread-stream lock', () =>
     expect(() => inspect({ lockedThread: '3.1.0' })).toThrow('unexpected thread-stream'));

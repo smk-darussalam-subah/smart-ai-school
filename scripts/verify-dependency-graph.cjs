@@ -38,8 +38,8 @@ assert.deepEqual(
   'nested RxJS copy must not be locked',
 );
 // Keep both patched request-processing packages locked across all workspace installs.
-const fastifySecurityBaseline = '5.12.2';
-const nestFastifySecurityBaseline = '11.2.4';
+const fastifySecurityBaseline = '5.12.10';
+const nestFastifySecurityBaseline = '11.2.16';
 for (const [name, version] of [
   ['fastify', fastifySecurityBaseline],
   ['@nestjs/platform-fastify', nestFastifySecurityBaseline],
